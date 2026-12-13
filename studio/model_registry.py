@@ -227,6 +227,41 @@ MODEL_CATALOG: list[dict[str, Any]] = [
         "hf_repo": "sfumato-ai/MiniMax-H3-INT4",
         "hf_path": "dit/minimax-h3-image-int4.safetensors",
     },
+    # ---------- LOCAL ROCm IMAGE DIT (int8_convrot / w4a8, no CUDA-only quant required) ----------
+    {
+        "id": "dit_image_int8",
+        "name": "H3-Image 剪枝 INT8-ConvRot 底座 (本地 ROCm)",
+        "category": "diffusion_models",
+        "filename": "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "alt_filenames": ["minimax_h3_image_int8_convrot.safetensors"],
+        "size_gb": 19.54,
+        "group": "dit_int8",
+        "role": "image",
+        "precision": "int8",
+        "badge": "ROCm/INT8",
+        "desc": "H3-Image INT8 ConvRot · 6 步 PDD 出图",
+        "ms_repo": None,
+        "ms_path": None,
+        "hf_repo": None,
+        "hf_path": None,
+    },
+    {
+        "id": "dit_image_w4a8",
+        "name": "H3-Image 剪枝 W4A8 底座 (本地 ROCm · 4bit 权重)",
+        "category": "diffusion_models",
+        "filename": "minimax_h3_image_pruned_w4a8.safetensors",
+        "alt_filenames": ["minimax_h3_image_w4a8.safetensors"],
+        "size_gb": 11.69,
+        "group": "dit_int8",
+        "role": "image",
+        "precision": "w4a8",
+        "badge": "省显存/省 IO",
+        "desc": "H3-Image W4A8 · 4bit 权重按 GEMM 需要展开",
+        "ms_repo": None,
+        "ms_path": None,
+        "hf_repo": None,
+        "hf_path": None,
+    },
     # ---------- INT8 ORACLE / FULL DIT (Block-streaming supported on ALL 30/40/50 GPUs) ----------
     {
         "id": "dit_singularity_int8",
@@ -917,7 +952,9 @@ def inspect_safetensors_header(file_path: Path, gpu_cc: int = 0) -> dict[str, An
         precision = "fp8"
     elif "nvfp4" in name_low or has_nvfp4_scales:
         precision = "nvfp4"
-    elif "int4" in name_low or "w4a4" in name_low or "w4a8" in name_low or has_int4_qweight:
+    elif "w4a8" in name_low:
+        precision = "w4a8"
+    elif "int4" in name_low or "w4a4" in name_low or has_int4_qweight:
         precision = "int4"
     elif "int8" in name_low or "convrot" in name_low:
         precision = "int8"
@@ -943,8 +980,8 @@ def inspect_safetensors_header(file_path: Path, gpu_cc: int = 0) -> dict[str, An
         info["reason"] = f"Blackwell RTX 50 系专属 (sm_120+)，当前显卡 (sm_{gpu_cc}) 无法运行，请用 INT4 或 INT8"
         return info
 
-    if precision not in ("nvfp4", "int4", "int8", "bf16"):
-        info["reason"] = "未知量化格式，Tela 仅支持 NVFP4 / INT4 / INT8 / BF16"
+    if precision not in ("nvfp4", "int4", "w4a8", "int8", "bf16"):
+        info["reason"] = "未知量化格式，Tela 仅支持 NVFP4 / INT4 / W4A8 / INT8 / BF16"
         return info
 
     info["is_tela_compatible"] = True
@@ -1414,7 +1451,7 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
     prec = precision.lower().strip()
     if prec == "nvfp4" and gpu_cc > 0 and gpu_cc < 120:
         prec = "int4"
-    if prec not in ("nvfp4", "int4", "int8"):
+    if prec not in ("nvfp4", "int4", "int8", "w4a8"):
         prec = "nvfp4" if gpu_cc >= 120 else "int4"
 
     if prec == "nvfp4":
@@ -1422,6 +1459,7 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
     elif prec == "int4":
         text_enc_id = "qwen3vl_int4"
     else:
+        # w4a8 images still condition on the INT8-ConvRot text tower locally.
         text_enc_id = "qwen3vl_int8"
 
     chosen = {str(p).lower().strip() for p in (playstyles or []) if str(p).strip()}
@@ -1456,8 +1494,15 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
         ids.append("lora_pika_ref2va_6step")
 
     if "image" in base_playstyles:
-        # H3-Image has official NVFP4 (50-series) and universal INT4; INT8 mode uses universal INT4 H3-Image
-        ids.append("dit_image_nvfp4" if (prec == "nvfp4" and (gpu_cc == 0 or gpu_cc >= 120)) else "dit_image_int4")
+        # Local ROCm builds ship int8_convrot / w4a8 image DiTs; the CUDA packs ship nvfp4/int4.
+        if prec == "nvfp4" and (gpu_cc == 0 or gpu_cc >= 120):
+            ids.append("dit_image_nvfp4")
+        elif prec == "w4a8":
+            ids.append("dit_image_w4a8")
+        elif prec == "int8":
+            ids.append("dit_image_int8")
+        else:
+            ids.append("dit_image_int4")
 
     if "video" in base_playstyles:
         if prec == "nvfp4":
@@ -1725,7 +1770,11 @@ def scan_models_directory(
             else:
                 result["incompatible_dit"].append(rec)
 
-    prec_order = {"nvfp4": 0, "int4": 1, "int8": 2, "bf16": 3} if gpu_cc >= 120 else {"int4": 0, "int8": 1, "bf16": 2, "nvfp4": 9}
+    prec_order = (
+        {"nvfp4": 0, "int4": 1, "w4a8": 2, "int8": 3, "bf16": 4}
+        if gpu_cc >= 120
+        else {"int4": 0, "w4a8": 1, "int8": 2, "bf16": 3, "nvfp4": 9}
+    )
     role_order = {"ref2va": 0, "fl2va": 1, "remake_swap": 2, "remake_edit": 3, "general": 4, "image": 5}
     result["available_dit"].sort(
         key=lambda d: (role_order.get(d["role"], 9), prec_order.get(d["precision"], 9), d["filename"].lower())

@@ -230,10 +230,16 @@ class WindowsGbkUtf8Tests(unittest.TestCase):
                 encoding="utf-8",
                 newline="\n",
             )
+            engine = ROOT / "bin" / "tela.exe"
             try:
+                version = subprocess.run(
+                    [str(engine), "--version"], capture_output=True, timeout=15
+                )
+                if b"rocm" in (version.stdout + version.stderr).lower():
+                    self.skipTest("ROCm engine has no CUDA --dry-run/--shots surface")
                 proc = subprocess.run(
                     [
-                        str(ROOT / "bin" / "tela.exe"),
+                        str(engine),
                         "render",
                         "--dry-run",
                         "--shots",

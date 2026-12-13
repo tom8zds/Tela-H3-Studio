@@ -1,5 +1,7 @@
 # Tela Studio v0.4.14
 
+> **ROCm fork** — See [AMD setup and supported workflows](docs/ROCm.md) for the Rust/HIP H3 Image integration. The original CUDA instructions below describe the upstream release.
+
 [![Language: English | 简体中文 | 繁體中文](https://img.shields.io/badge/Language-EN%20%7C%20%E7%AE%80%E4%BD%93%20%7C%20%E7%B9%81%E9%AB%94-blue)](#language-support--多语言支持)
 [![Release: v0.4.14](https://img.shields.io/badge/Release-v0.4.14-2563EB)](https://github.com/panxxpan/Tela-H3-Studio/releases)
 [![Engine: tela v0.5.20 / main](https://img.shields.io/badge/Best%20Engine-tela%20v0.5.20%20%2F%20main-10B981)](https://github.com/sfumato-ai/tela/releases)

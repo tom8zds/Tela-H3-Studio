@@ -4558,5 +4558,15 @@
   "渲染后将裁回精确": "will trim back after render to exact",
   "起始秒": "Start second",
   "起完整取段": "full clip from start",
-  "重绘底板": "Inpaint canvas"
+  "重绘底板": "Inpaint canvas",
+  "剪枝": "Pruned",
+  "张量核": "tensor cores",
+  "分组旋转": "grouped rotation",
+  "出图": "renders",
+  "已端到端验证": "verified end to end",
+  "权重按": "weights",
+  "需要展开": "expanded on demand",
+  "显存与磁盘": "VRAM and disk",
+  "减半": "halved",
+  "本机采样": "local sampling"
 }

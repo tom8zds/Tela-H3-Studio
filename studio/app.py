@@ -1104,13 +1104,49 @@ def _win_short_path(path_str: str) -> str:
     return raw
 
 
+_ROCm_BINARY_CACHE: dict[str, Any] = {"path": "", "is_rocm": None}
+
+
+def _tela_binary_is_rocm() -> bool:
+    """True when bin/tela is a ROCm build, which needs no CUDA/cuBLAS DLLs.
+
+    ROCm engines answer `--version` with a "rocm" tag (e.g. "tela 0.1.0-rocm");
+    probing once keeps the CUDA-only gate from hiding a working AMD engine.
+    """
+    try:
+        stat = TELA_EXE.stat()
+    except OSError:
+        return False
+    key = (str(TELA_EXE), stat.st_mtime_ns, stat.st_size)
+    if _ROCm_BINARY_CACHE.get("path") == key and _ROCm_BINARY_CACHE.get("is_rocm") is not None:
+        return bool(_ROCm_BINARY_CACHE["is_rocm"])
+    is_rocm = False
+    try:
+        proc = subprocess.run(
+            [str(TELA_EXE), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        is_rocm = proc.returncode == 0 and "-rocm" in proc.stdout.lower()
+    except Exception:
+        is_rocm = False
+    _ROCm_BINARY_CACHE.update({"path": key, "is_rocm": is_rocm})
+    return is_rocm
+
+
 def _probe_tela_doctor_json(
     models_dir: str = "",
     device: int = 0,
     *,
     comfyui_fallback: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
-    if not (TELA_EXE.is_file() and check_cublas_installed()):
+    if not TELA_EXE.is_file():
+        return None, ""
+    if not (_tela_binary_is_rocm() or check_cublas_installed()):
         return None, ""
     inject_nvidia_cuda_paths()
     cli_models_dir = _win_short_path(models_dir) if models_dir else ""
@@ -1619,7 +1655,7 @@ def _probe_tela_cli_capabilities() -> dict[str, bool]:
     with _CLI_CAPS_CACHE_LOCK:
         if _CLI_CAPS_CACHE["sig"] == sig and isinstance(_CLI_CAPS_CACHE["caps"], dict):
             return dict(_CLI_CAPS_CACHE["caps"])
-    if not check_cublas_installed():
+    if not (_tela_binary_is_rocm() or check_cublas_installed()):
         return defaults
     inject_nvidia_cuda_paths()
     try:
@@ -1756,6 +1792,8 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
         "gpu_name": "未检测到 NVIDIA GPU",
         "gpu_cc": 0,
         "gpu_support": "unknown",
+        "backend": "cuda",
+        "capabilities": {},
         "gpu_unified": False,
         "cc_supported": True,
         "is_blackwell": False,
@@ -1821,6 +1859,10 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
                 info["models_write_dir"] = str(models_block["write_dir"])
             if isinstance(models_block.get("checkpoints"), list):
                 info["doctor_checkpoints"] = models_block["checkpoints"]
+        if data.get("backend"):
+            info["backend"] = str(data["backend"])
+        if isinstance(data.get("capabilities"), dict):
+            info["capabilities"] = dict(data["capabilities"])
         if "codec_gazer" in media:
             info["codec_gazer"] = bool(media.get("codec_gazer"))
         if gpu.get("name"):
@@ -1873,7 +1915,13 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
     cc = info["gpu_cc"]
     info["cc_supported"] = _is_gpu_cc_supported(cc, tela_version=tela_ver, tela_caps=info["tela_caps"])
     info["is_blackwell"] = cc >= 120
-    info["recommended_precision"] = "nvfp4" if cc >= 120 else "int4"
+    if str(info.get("backend") or "cuda") == "rocm":
+        # Use the precision formats advertised by the installed ROCm engine.
+        caps = info.get("capabilities") or {}
+        quants = [str(q) for q in (caps.get("dit_quant") or [])]
+        info["recommended_precision"] = "w4a8" if "w4a8" in quants else ("int8" if "int8" in quants else "int4")
+    else:
+        info["recommended_precision"] = "nvfp4" if cc >= 120 else "int4"
 
     total_vram = info["vram_total_gb"]
     if total_vram >= 20.0:
@@ -3094,7 +3142,9 @@ def infer_ckpt_precision(ckpt: str) -> str:
     low = (ckpt or "").lower()
     if "nvfp4" in low:
         return "nvfp4"
-    if "int4" in low or "w4a4" in low or "w4a8" in low:
+    if "w4a8" in low:
+        return "w4a8"
+    if "int4" in low or "w4a4" in low:
         return "int4"
     if "bf16" in low:
         return "bf16"
@@ -3450,6 +3500,13 @@ def resolve_auto_checkpoint_and_lora(
         cands = [d for d in dits if d["role"] == role]
         if prefer_precision:
             p_hit = next((d["filename"] for d in cands if d.get("precision") == prefer_precision), "")
+            if not p_hit:
+                # Header-based inference can lag the filename (e.g. W4A8 reads as int4);
+                # the filename marker is the operator's explicit choice, so honour it.
+                p_hit = next(
+                    (d["filename"] for d in cands if prefer_precision in str(d.get("filename", "")).lower()),
+                    "",
+                )
             if p_hit:
                 return p_hit
         return cands[0]["filename"] if cands else ""
@@ -3811,14 +3868,17 @@ def select_quant_and_lora_flags(
     ckpt_low = checkpoint.lower()
     is_nvfp4 = "nvfp4" in ckpt_low
     is_int4 = "int4" in ckpt_low
+    is_w4a8 = "w4a8" in ckpt_low and not is_int4
     is_bf16 = "bf16" in ckpt_low
-    is_lowbit = is_nvfp4 or is_int4
+    is_lowbit = is_nvfp4 or is_int4 or is_w4a8
 
     # 1. DiT quantization (strict v0.4.x vocabulary: nvfp4|nvfp4a8|w4a8|int8|bf16)
     dq = (dit_quant or "auto").strip().lower()
     if dq in ("", "auto"):
         if is_nvfp4:
             dq = "nvfp4"
+        elif is_w4a8:
+            dq = "w4a8"
         elif is_int4:
             dq = "w4a8"
         elif is_bf16:
@@ -4645,7 +4705,7 @@ def _plan_readiness(plan: dict[str, Any], task_kind: str) -> dict[str, Any]:
     reasons.extend(c["message"] for c in plan.get("model_conflicts", []))
     if not TELA_EXE.is_file():
         reasons.insert(0, "未找到 Tela 引擎")
-    elif not check_cublas_installed():
+    elif not (_tela_binary_is_rocm() or check_cublas_installed()):
         reasons.insert(0, "缺少 Tela 所需的 CUDA 运行库")
     if task_kind in ("swap", "upscale") and not (find_tool("ffmpeg") and find_tool("ffprobe")):
         reasons.append("缺少 FFmpeg 或 ffprobe")
@@ -8850,6 +8910,7 @@ def compile_image_plan(
         req.lora,
         prefer_role,
         gpu_cc=gpu_cc,
+        prefer_precision=str(doc.get("recommended_precision") or "") if str(doc.get("backend") or "") == "rocm" else "",
         allow_missing_for_preview=is_preview,
         extra_roots=extra_roots,
         tela_version=tela_ver,
@@ -9026,7 +9087,9 @@ def compile_image_plan(
 
     # P0-3: omit `--models` when ComfyUI fallback roots exist (see compile_video_plan).
     img_models_args: list[str] = (
-        [] if extra_roots else ["--models", models_dir]
+        ["--models", models_dir]
+        if (models_dir and (not extra_roots or str(doc.get("backend") or "") == "rocm"))
+        else []
     )
     cmd = [
         str(TELA_EXE),
@@ -10184,6 +10247,60 @@ def _cpu_percent() -> float:
     return 0.0
 
 
+_AMD_GPU_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _probe_amd_gpu() -> dict[str, Any] | None:
+    """Reads the AMD adapter name and real VRAM size from the Windows display-class registry.
+
+    ROCm hosts have no nvidia-smi, and Win32_VideoController.AdapterRAM saturates at 4 GiB
+    on 16 GiB cards. The display class key carries DriverDesc plus HardwareInformation.
+    qwMemorySize in bytes, so this needs no subprocess and never blocks the 3 s poll.
+    """
+    if os.name != "nt":
+        return None
+    now = time.monotonic()
+    cached = _AMD_GPU_CACHE.get("data")
+    if cached and (now - float(_AMD_GPU_CACHE.get("ts") or 0.0)) < 30.0:
+        return dict(cached)
+    try:
+        import winreg
+    except Exception:
+        return None
+    base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    best: dict[str, Any] | None = None
+    best_bytes = 0
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+            for i in range(16):
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                if not (len(sub) == 4 and sub.isdigit()):
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        desc = str(winreg.QueryValueEx(k, "DriverDesc")[0] or "")
+                        prov = str(winreg.QueryValueEx(k, "ProviderName")[0] or "")
+                        try:
+                            qw = int(winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")[0] or 0)
+                        except OSError:
+                            qw = 0
+                except OSError:
+                    continue
+                low = f"{prov} {desc}".lower()
+                if not any(tag in low for tag in ("advanced micro devices", "ati technologies", "radeon", "amd")):
+                    continue
+                if qw > best_bytes:
+                    best_bytes = qw
+                    best = {"name": desc, "mem_total_gb": round(qw / 1073741824.0, 1)}
+    except OSError:
+        return None
+    _AMD_GPU_CACHE.update({"ts": now, "data": best})
+    return dict(best) if best else None
+
+
 def _gpu_live(device: int = 0) -> dict[str, Any]:
     """Queries live GPU utilization/VRAM/temperature with a 1-second per-device cache."""
     dev = max(0, int(device or 0))
@@ -10243,6 +10360,15 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
                 })
         except Exception:
             pass
+    if not out["ok"]:
+        amd = _probe_amd_gpu()
+        if amd:
+            out.update({
+                "ok": True,
+                "vendor": "amd",
+                "name": amd["name"],
+                "mem_total_gb": amd["mem_total_gb"],
+            })
     with _HW_LOCK:
         _GPU_LIVE_CACHE[dev] = (now, dict(out))
     return out

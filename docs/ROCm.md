@@ -1,0 +1,39 @@
+# ROCm 图像引擎适配
+
+此分支在 [panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio) v0.4.14（`7f4cb79`）上开发。保留上游的版权声明与 [许可证](../LICENSE)。`main` 跟踪上游，AMD 适配在 `feat/rocm-engine` 独立维护。请使用 Git 管理这个副本，避免将上游发行包直接解压到已适配的目录。
+
+## 运行边界
+
+Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使用独立构建的 Rust + HIP 程序，Studio 的运行环境不承担模型推理。每次启动 `render` 都是新的进程，跨请求的参考图特征和文本条件缓存需由常驻服务或会话持有。
+
+目标验证环境为 Windows x64、Radeon RX 7900 GRE 和 ROCm 10.2。请将适配的引擎放在独立的测试目录中，保留现有安装和模型。引擎、模型、运行库、用户配置及生成内容均不随此分支分发。
+
+```powershell
+.\bin\tela.exe --version
+.\bin\tela.exe doctor --json --device 0 --models $env:TELA_MODELS
+.\bin\tela.exe render --help
+```
+
+`doctor` 应报告 `backend=rocm`、真实设备名称、`gpu.arch`、可用显存与 `capabilities`。设备编号为 HIP 可见序号。`gpu.cc=0` 表示没有 CUDA 架构编号。不要用 NVIDIA 的 SM 版本推断 AMD 功能。
+
+## 模型与验证
+
+- 目前联调 H3 Image 静帧文生图和多参考图编辑，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
+- 模型可按各自的目录或绝对路径选择。若工作流同时发现不同架构或精度的权重，请检查命令预览中的实际文件路径，并与 `doctor` 的模型能力交叉核对。保留其他模型文件。
+- 从 512×512、六步 Euler、CFG 1、固定种子开始。普通图通过后再验证单图编辑和多图合成。参考图顺序与提示词中的 Picture 编号对应。
+- 目前 Rust 引擎没有提供视频、换人、蒙版局部重绘、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
+
+## 对上游文件的修改
+
+本分支相对上游 v0.4.14 的界面集成改动如下，推理代码仍在独立的 Rust 引擎中。
+
+| 文件 | 改动 |
+|---|---|
+| `studio/app.py` | 检测 ROCm 版本标记，读取引擎声明的能力，识别 AMD 显存，选择图像权重并生成相应命令。 |
+| `studio/model_registry.py` | 添加本地图像 INT8、W4A8 模型条目，区分 W4A8 与其他 INT4 布局。 |
+| `studio/static/locales/en.json` | 为新增的模型条目补充翻译。 |
+| `requirements.txt` | 列出上游界面已经使用的 Pillow 和 NumPy。 |
+| `tests/test_encoding_gbk_utf8.py` | 对 ROCm 版本跳过依赖上游视频故事板后端的检查。 |
+| `README.md`、`README.zh-CN.md` | 添加分支说明和本页链接。 |
+
+只有当前界面层仍使用上游运行环境。Rust/HIP 引擎的普通生图、图片编辑和 HTTP 服务均不需要启动该界面。
