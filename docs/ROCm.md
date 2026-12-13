@@ -14,7 +14,7 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 .\bin\tela.exe render --help
 ```
 
-`doctor` 应报告 `backend=rocm`、真实设备名称、`gpu.arch`、可用显存与 `capabilities`。设备编号为 HIP 可见序号。`gpu.cc=0` 表示没有 CUDA 架构编号。不要用 NVIDIA 的 SM 版本推断 AMD 功能。
+`doctor` 应报告 `backend=rocm`、真实设备名称、`gpu.arch`、可用显存与 `capabilities`。`gpus` 列出 HIP 可见设备，`gpu_count` 为设备数，`gpu` 为选中设备。`gpu.arch` 来自运行时，`build.arch` 是编译目标。旧引擎只返回 `gpu` 时按一个已报告设备处理。设备编号为 HIP 可见序号。`gpu.cc=0` 表示没有 CUDA 架构编号。不要用 NVIDIA 的 SM 版本推断 AMD 功能。
 
 ## 模型与验证
 

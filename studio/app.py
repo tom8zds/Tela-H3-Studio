@@ -1766,14 +1766,31 @@ def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str,
     }
 
 
+def _rocm_devices(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use HIP ordinals verbatim. Older engines only report the selected GPU."""
+    devices = []
+    for gpu in report.get("gpus") or [report.get("gpu")]:
+        if not isinstance(gpu, dict) or not gpu.get("name"):
+            continue
+        devices.append({
+            "index": int(gpu.get("device", 0)), "name": str(gpu["name"]), "backend": "rocm",
+            "gpu_arch": str(gpu.get("arch") or ""), "gpu_cc": 0, "is_blackwell": False,
+            "cc_supported": True,
+            "vram_total_gb": round(float(gpu.get("vram_total_mb") or 0) / 1024, 1),
+            "vram_free_gb": round(float(gpu["vram_free_mb"]) / 1024, 1) if "vram_free_mb" in gpu else None,
+        })
+    return devices
+
+
 def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str, Any]:
     """Runs `tela doctor --json --device N` for the selected GPU and merges real Windows physical + commit memory stats."""
     mem = get_host_memory_info()
-    gpus = enumerate_nvidia_gpus()
+    rocm = _tela_binary_is_rocm()
+    gpus = [] if rocm else enumerate_nvidia_gpus()
     dev = get_active_gpu_device(gpus=gpus) if device is None else max(0, int(device))
     if gpus and dev >= len(gpus):
         dev = 0
-    cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    cuda_vis = "" if rocm else os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     tela_ver = get_tela_version()
     info: dict[str, Any] = {
         "tela_exists": TELA_EXE.is_file(),
@@ -1789,10 +1806,10 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
         "gpu_device": dev,
         "gpu_count": len(gpus),
         "cuda_visible_devices": cuda_vis,
-        "gpu_name": "未检测到 NVIDIA GPU",
+        "gpu_name": "未检测到 HIP GPU" if rocm else "未检测到 NVIDIA GPU",
         "gpu_cc": 0,
         "gpu_support": "unknown",
-        "backend": "cuda",
+        "backend": "rocm" if rocm else "cuda",
         "capabilities": {},
         "gpu_unified": False,
         "cc_supported": True,
@@ -1919,6 +1936,10 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
     info["is_blackwell"] = cc >= 120
     if str(info.get("backend") or "cuda") == "rocm":
         # Use the precision formats advertised by the installed ROCm engine.
+        info["gpus"] = _rocm_devices(data or {})
+        info["gpu_count"] = len(info["gpus"])
+        info["hip_device_ok"] = any(g["index"] == dev for g in info["gpus"])
+        info["cuda_visible_devices"] = ""
         caps = info.get("capabilities") or {}
         quants = _rocm_image_formats(caps)
         info["recommended_precision"] = quants[0] if quants else "auto"
@@ -9024,6 +9045,8 @@ def compile_image_plan(
 
         encoders = [te for te in scan_img.get("available_text_encoders", []) if te.get("precision") == "int8"]
         auto_text = req.text_encoder.strip() in ("", "auto")
+        require(doc.get("hip_device_ok") is not False, "rocm_device_missing",
+                "未找到所选 HIP 设备，请检查 ROCm 运行库和设备编号。")
         require(selected(final_ckpt, supported), "rocm_image_model",
                 "ROCm 需要已安装且引擎支持的 H3 Image W4A8 或 INT8 ConvRot 底座。")
         require(text_quant == "int8" and (bool(encoders) if auto_text else selected(req.text_encoder, encoders)),
@@ -10395,6 +10418,15 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
         "power": None,
         "power_limit": None,
     }
+    with _DOCTOR_CACHE_LOCK:
+        doctor = _DOCTOR_CACHE.get("data") or {}
+    if doctor.get("backend") == "rocm":
+        # Use reported capacity only. Free memory from doctor is a snapshot,
+        # so do not present it as live telemetry or query an unrelated NVIDIA GPU.
+        card = next((g for g in doctor.get("gpus", []) if g["index"] == dev), None)
+        if card:
+            out.update(ok=True, vendor="amd", name=card["name"], mem_total_gb=card["vram_total_gb"])
+        return out
     smi = _find_nvidia_smi()
     if smi:
         try:
@@ -10691,14 +10723,23 @@ def api_video_detect_cuts(req: DetectCutsReq) -> dict[str, Any]:
 def api_status() -> dict[str, Any]:
     cfg = load_config()
     models_path = Path(cfg["models_dir"]) if cfg.get("models_dir") else None
-    cuda_info = check_cuda_runtime_details()
-    gpus = enumerate_nvidia_gpus()
+    rocm = _tela_binary_is_rocm()
+    gpus = [] if rocm else enumerate_nvidia_gpus()
     active_dev = get_active_gpu_device(cfg, gpus=gpus)
-    drv_info = inspect_nvidia_driver(device=active_dev)
     ffmpeg_caps = probe_ffmpeg_capabilities()
     ffmpeg_path = ffmpeg_caps["ffmpeg_path"]
     ffprobe_path = ffmpeg_caps["ffprobe_path"]
     doctor = run_tela_doctor(cfg.get("models_dir", ""), device=active_dev)
+    if doctor.get("backend") == "rocm":
+        gpus = doctor.get("gpus", [])
+        active_dev = int(doctor.get("gpu_device", active_dev))
+        drv_info = {"has_gpu": bool(gpus), "gpu_count": len(gpus), "gpu_name": doctor.get("gpu_name"),
+                    "vram_total_gb": doctor.get("vram_total_gb"), "driver_ok": bool(gpus),
+                    "message": "ROCm / HIP", "driver_warn": ""}
+        cuda_info = {"ok": False, "toolkit": "", "missing_dlls": []}
+    else:
+        cuda_info = check_cuda_runtime_details()
+        drv_info = inspect_nvidia_driver(device=active_dev)
     scan = scan_models_directory(
         models_path,
         gpu_cc=doctor.get("gpu_cc", 0),
@@ -10707,6 +10748,8 @@ def api_status() -> dict[str, Any]:
     )
     if doctor.get("backend") == "rocm":
         _rocm_image_status(scan, doctor.get("capabilities") or {})
+        if doctor.get("hip_device_ok") is False:
+            scan["ready_for_image"] = False
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)
@@ -10765,7 +10808,7 @@ def api_status() -> dict[str, Any]:
             "driver": drv_info,
             "gpus": gpus,
             "active_gpu_device": active_dev,
-            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "").strip(),
+            "cuda_visible_devices": doctor.get("cuda_visible_devices", ""),
             "ffmpeg_ok": bool(ffmpeg_caps["ok"]),
             "ffmpeg_path": ffmpeg_path,
             "ffprobe_path": ffprobe_path,

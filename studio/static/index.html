@@ -5249,7 +5249,7 @@ function renderTopHardware() {
     return;
   }
   const isTuring = cc >= 75 && cc < 86;
-  const envOk = rocmImageEngine() || (env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false);
+  const envOk = rocmImageEngine() ? doc.hip_device_ok !== false : (env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false);
   const anyReady = models.ready_for_swap || models.ready_for_video || models.ready_for_image || models.ready_for_upscale;
 
   if (!envOk) {
@@ -12145,7 +12145,7 @@ function renderGpuOptions(selEl, gpus, activeDev) {
     return;
   }
   selEl.innerHTML = list.map(g => {
-    const ccStr = g.gpu_cc ? `sm_${g.gpu_cc}` : 'CUDA';
+    const ccStr = g.backend === 'rocm' ? `ROCm ${esc(g.gpu_arch || '')}` : (g.gpu_cc ? `sm_${g.gpu_cc}` : 'CUDA');
     const tag = g.is_blackwell ? ' · Blackwell' : (g.cc_supported === false ? ' · sm<86' : '');
     return `<option value="${g.index}" data-i18n-skip>GPU #${g.index} · ${esc(g.name)} (${g.vram_total_gb} GB · ${ccStr}${tag})</option>`;
   }).join('');

@@ -62,6 +62,9 @@ class RocmImageTests(unittest.TestCase):
             with self.subTest(cid=cid):
                 plan = self.plan(expert_override=True, **changes)
                 self.assertIn(cid, {c['id'] for c in plan['conflicts'] if c['hard'] and c['severity'] == 'error'})
+        self.doc['hip_device_ok'] = False
+        self.assertIn('rocm_device_missing', {c['id'] for c in self.plan()['conflicts']})
+        self.doc['hip_device_ok'] = True
         del self.doc['capabilities']['inpaint']
         self.assertIn('rocm_canvas_missing', {c['id'] for c in self.plan()['conflicts']})
         self.assertTrue(self.plan(canvas_path='', mask_path='')['ok'])
@@ -147,3 +150,27 @@ class RocmImageTests(unittest.TestCase):
             self.assertEqual(plan['conflicts'][0]['id'], 'rocm_workflow_missing')
             with self.assertRaises(studio.HTTPException):
                 studio._enqueue_render_batch(kind, studio.VideoGenReq(), {}, self.doc, source='mcp')
+
+    def test_hip_ordinals_survive_status_without_nvidia(self):
+        gpu0 = {'device': 0, 'arch': 'gfx1100', 'name': 'Radeon A', 'vram_total_mb': 16384}
+        gpu1 = {'device': 1, 'arch': 'gfx1100', 'name': 'Radeon B', 'vram_total_mb': 16384, 'vram_free_mb': 12288}
+        payload = {'backend': 'rocm', 'gpu': gpu1, 'gpus': [gpu0, gpu1], 'capabilities': self.doc['capabilities']}
+        self.assertEqual(studio._rocm_devices({'gpu': gpu1})[0]['index'], 1)
+        with patch.dict(studio._DOCTOR_CACHE), patch.dict(studio._GPU_LIVE_CACHE, clear=True), \
+             patch.object(studio, '_tela_binary_is_rocm', return_value=True), \
+             patch.object(studio, '_probe_tela_doctor_json', return_value=(payload, '')), \
+             patch.object(studio, 'enumerate_nvidia_gpus', side_effect=AssertionError('NVIDIA enumeration')), \
+             patch.object(studio, 'inspect_nvidia_driver', side_effect=AssertionError('NVIDIA driver')), \
+             patch.object(studio, 'load_config', return_value={'gpu_device': 1}), \
+             patch.object(studio, 'scan_models_directory', return_value=self.scan), \
+             patch.object(studio, 'get_tela_version', return_value='0.1.0-rocm'), \
+             patch.object(studio, 'compute_tela_capabilities', return_value={}):
+            env = studio.api_status()['env']
+            self.assertEqual(env['doctor']['gpu_count'], 2)
+            self.assertEqual(env['driver']['gpu_count'], 2)
+            self.assertEqual(env['active_gpu_device'], 1)
+            self.assertEqual(env['gpus'][1]['name'], 'Radeon B')
+            self.assertEqual(env['gpus'][1]['vram_free_gb'], 12.0)
+            self.assertIsNone(env['gpus'][0]['vram_free_gb'])
+            self.assertEqual(studio._device_cli_flags(env['doctor'], {}), ['--device', '1'])
+            self.assertEqual(studio._gpu_live(1)['name'], 'Radeon B')
