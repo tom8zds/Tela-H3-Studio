@@ -5248,7 +5248,7 @@ function renderTopHardware() {
     return;
   }
   const isTuring = cc >= 75 && cc < 86;
-  const envOk = env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false;
+  const envOk = rocmImageEngine() || (env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false);
   const anyReady = models.ready_for_swap || models.ready_for_video || models.ready_for_image || models.ready_for_upscale;
 
   if (!envOk) {
@@ -5342,12 +5342,27 @@ function buildGroupedLoraHtml(loras, wantRole, allowAuto, isNativeImage = false)
   return html;
 }
 
+function rocmImageEngine() {
+  return appStatus?.env?.doctor?.backend === 'rocm';
+}
+function rocmCanvas() {
+  return rocmImageEngine() && appStatus?.env?.doctor?.capabilities?.inpaint === true;
+}
+
+function rocmImageModels() {
+  const formats = appStatus?.env?.doctor?.capabilities?.dit_quant ?? ['w4a8','int8'];
+  return (appStatus?.models?.available_dit || []).filter(d => d.role === 'image' && d.compatible !== false
+    && ['w4a8','int8'].includes(d.precision) && formats.includes(d.precision));
+}
+
 function populateModelSelectors() {
   const m = appStatus?.models || {};
   const dits = m.available_dit || [];
   const videoDits = dits.filter(d => d.role !== 'image' && d.role !== 'remake_swap' && d.role !== 'remake_edit');
   const swapDits = dits.filter(d => d.role !== 'image');
-  const imgDits = dits.filter(d => d.role !== 'remake_swap' && d.role !== 'remake_edit');
+  const imgDits = rocmImageEngine()
+    ? rocmImageModels()
+    : dits.filter(d => d.role !== 'remake_swap' && d.role !== 'remake_edit');
   const loras = m.available_loras || [];
   const tes = m.available_text_encoders || [];
   const vaes = m.available_image_vaes || [];
@@ -5369,17 +5384,18 @@ function populateModelSelectors() {
   // L1 hard rule: Video & Image exclude Viggle Remake checkpoints; Video & Swap exclude image-only checkpoints
   fillKeep('pvCkpt', optDit(videoDits, '自动选择最佳视频底座'), 'auto');
   fillKeep('psCkpt', optDit(swapDits, '自动匹配当前换人/编辑底座'), 'auto');
-  fillKeep('piCkpt', optDit(imgDits, '自动（默认优先 H3-Image，未装时自动降级视频底座）'), 'auto');
+  fillKeep('piCkpt', optDit(imgDits, rocmImageEngine() ? 'ROCm · H3 Image (W4A8 / INT8)' : '自动（默认优先 H3-Image，未装时自动降级视频底座）'), 'auto');
 
-  const teHtml = `<option value="">默认 Qwen3-VL 32B INT8</option>` +
-    tes.map(t => `<option value="${esc(t.filename)}">${esc(t.label)} (${t.size_gb}G)</option>`).join('');
+  const teOptions = items => `<option value="">默认 Qwen3-VL 32B INT8</option>` +
+    items.map(t => `<option value="${esc(t.filename)}">${esc(t.label)} (${t.size_gb}G)</option>`).join('');
+  const teHtml = teOptions(tes);
   fillKeep('pvTextEnc', teHtml, '');
   fillKeep('psTextEnc', teHtml, '');
-  fillKeep('piTextEnc', teHtml, '');
+  fillKeep('piTextEnc', rocmImageEngine() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
 
-  const vaeHtml = `<option value="auto">自动（优先 Ostris 2D 去网格）</option>` +
+  const vaeHtml = (rocmImageEngine() ? '<option value="auto">Auto · H3 Image FP16</option>' : `<option value="auto">自动（优先 Ostris 2D 去网格）</option>`) +
     vaes.map(v => `<option value="${esc(v.filename)}">${esc(v.label)}</option>`).join('') +
-    `<option value="off">关闭（回退 3D Video VAE）</option>`;
+    (rocmImageEngine() ? '' : `<option value="off">关闭（回退 3D Video VAE）</option>`);
   fillKeep('piImgVae', vaeHtml, 'auto');
 
   const dwdHtml = `<option value="">不使用 DWD</option>` +
@@ -5552,7 +5568,7 @@ function refreshCompatibilitySelects() {
   const imgCkpt = document.getElementById('piCkpt')?.value || 'auto';
   const isImgInpaint = state.image.submode === 'inpaint';
   const isNativeImg = !isImgInpaint && (imgCkpt === 'auto' ? !!m.has_h3_image_dit : imgCkpt.toLowerCase().includes('image'));
-  const imgLoraHtml = isImgInpaint
+  const imgLoraHtml = rocmImageEngine() ? '<option value="none">LoRA off</option>' : isImgInpaint
     ? buildGroupedLoraHtml(loras, 'ref2va', true, false)
     : buildGroupedLoraHtml(loras, 'image', false, isNativeImg);
   fillKeep('bImgLora', imgLoraHtml, state.image.lora);
@@ -5647,20 +5663,40 @@ function refreshCompatibilitySelects() {
 function updateImgEngineBadge() {
   const m = appStatus?.models || {};
   const isInpaint = state.image.submode === 'inpaint';
+  const rocm = rocmImageEngine();
+  const native = isInpaint && rocmCanvas();
+  const unavailable = isInpaint && rocm && !native;
+  document.querySelectorAll('#bImgSubSeg [data-val="inpaint"], #pImgSubSeg [data-val="inpaint"]').forEach(btn => {
+    btn.disabled = rocm && !rocmCanvas();
+    btn.textContent = rocm ? '局部重绘' : '局部重绘 / FaceFix';
+    btn.title = btn.disabled ? '请更新 ROCm 引擎以启用局部重绘' : '';
+  });
+  for (const id of ['biFacefix','piFacefix','bImgColorMatch','piColorMatch']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = id.endsWith('Facefix') ? rocm : native;
+    if (rocm && id.endsWith('Facefix')) el.checked = false;
+    if (native && id.endsWith('ColorMatch')) el.value = 'off';
+    if (!native && id.endsWith('ColorMatch')) el.value = state.image.colorMatch || 'off';
+  }
+  if (rocm) state.image.facefix = false;
   const ckpt = document.getElementById('piCkpt')?.value || 'auto';
   const isAuto = ckpt === 'auto';
-  const hitsH3Img = !isInpaint && (isAuto ? !!m.has_h3_image_dit : ckpt.toLowerCase().includes('image'));
+  const hitsH3Img = !isInpaint && (rocm ? rocmImageModels().length > 0 : isAuto ? !!m.has_h3_image_dit : ckpt.toLowerCase().includes('image'));
   const hasAny = (m.available_dit || []).length > 0;
   ['bImgEngineBadge', 'pImgEngineBadge'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
-    if (isInpaint) {
+    if (unavailable) {
+      el.className = 'badge b-red';
+      el.textContent = '请更新 ROCm 引擎以启用局部重绘';
+    } else if (isInpaint) {
       el.className = 'badge b-blue';
-      el.textContent = '局部重绘 · Ref2VA + Pika';
+      el.textContent = native ? 'ROCm · H3 Image · 局部重绘' : '局部重绘 · Ref2VA + Pika';
     } else if (hitsH3Img) {
       el.className = 'badge b-green';
       el.textContent = '默认原生 H3-Image · 6步 PDD';
-    } else if (hasAny) {
+    } else if (!rocm && hasAny) {
       el.className = 'badge b-amber';
       el.textContent = isAuto ? '已自动降级：视频底座单帧' : '已手动指定：视频底座单帧';
     } else {
@@ -5671,9 +5707,12 @@ function updateImgEngineBadge() {
   ['bImgEngineNote', 'pImgEngineNote'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
-    if (isInpaint) {
+    if (unavailable || (rocm && !isInpaint)) {
+      el.style.color = unavailable ? 'var(--red)' : 'var(--ink-3)';
+      el.textContent = unavailable ? '请更新 ROCm 引擎以启用局部重绘' : 'ROCm · H3 Image · W4A8 / INT8 · Qwen3-VL INT8 · FP16 VAE';
+    } else if (isInpaint) {
       el.style.color = 'var(--blue)';
-      el.textContent = '静帧局部重绘 / FaceFix 自动匹配 Ref2VA 底座 + Pika LoRA。';
+      el.textContent = native ? '白色重绘，黑色保留，灰色渐变。关闭全图调色和 FaceFix。' : '静帧局部重绘 / FaceFix 自动匹配 Ref2VA 底座 + Pika LoRA。';
     } else if (hitsH3Img) {
       el.style.color = 'var(--ink-3)';
       el.innerHTML = '图像模式默认优先使用 <b>原生 H3-Image</b>（6 步极速 4–16MP）；仅在未安装 H3-Image 时才自动向下降级为视频底座出单帧。';
@@ -6135,7 +6174,8 @@ function setImgSubmode(sub) {
   document.querySelectorAll('#bImgSubSeg .seg-item, #pImgSubSeg .seg-item').forEach(b => b.classList.toggle('active', b.dataset.val === state.image.submode));
   document.getElementById('bi-inp-box')?.classList.toggle('hidden', state.image.submode !== 'inpaint');
   document.getElementById('pi-inp-box')?.classList.toggle('hidden', state.image.submode !== 'inpaint');
-  if (state.image.submode === 'inpaint' && state.image.lora === 'none') state.image.lora = 'auto';
+  if (rocmImageEngine()) state.image.lora = 'none';
+  else if (state.image.submode === 'inpaint' && state.image.lora === 'none') state.image.lora = 'auto';
   else if (state.image.submode === 'standard' && state.image.lora === 'auto') state.image.lora = 'none';
   updateImgEngineBadge();
   refreshCompatibilitySelects();
@@ -6939,7 +6979,7 @@ function syncImgField(field, val) {
   }
   if (field === 'loraStr') { state.image.loraStr = numOr(val, 0.8); document.getElementById('bImgLoraStr').value = val; document.getElementById('piLoraStr').value = val; }
   if (field === 'colorMatch') {
-    const cm = val === 'reinhard' ? 'reinhard' : 'off';
+    const cm = val === 'reinhard' && !(state.image.submode === 'inpaint' && rocmCanvas()) ? 'reinhard' : 'off';
     state.image.colorMatch = cm;
     const bCm = document.getElementById('bImgColorMatch');
     const pCm = document.getElementById('piColorMatch');
@@ -8272,7 +8312,7 @@ function syncInpaintField(kind, field, val) {
   else if (field === 'maskGrow') st.maskGrow = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskFeather') st.maskFeather = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskInvert') st.maskInvert = !!val;
-  else if (field === 'facefix') st.facefix = !!val;
+  else if (field === 'facefix') st.facefix = kind === 'image' && rocmImageEngine() ? false : !!val;
   else if (field === 'diffDiffusion') st.diffDiffusion = val || 'auto';
 
   const px = kind === 'video' ? ['bv', 'pv'] : ['bi', 'pi'];
@@ -9824,7 +9864,7 @@ function buildTaskPayload(forSubmit = false) {
     mask_feather: isImgInpaint ? (Number(state.image.maskFeather) || 0) : 0,
     denoise: isImgInpaint ? (Number(state.image.denoise) || 0.75) : 0.75,
     diff_diffusion: isImgInpaint ? (state.image.diffDiffusion || 'auto') : 'auto',
-    facefix: isImgInpaint ? !!state.image.facefix : false,
+    facefix: isImgInpaint && !rocmCanvas() ? !!state.image.facefix : false,
     refmods: _normalizeRefmodItems(state.image.refmods),
     steps: isPro ? Math.round(numOr(document.getElementById('piSteps').value, 0)) : 0,
     cfg: isPro ? (Number(document.getElementById('piCfg').value) || 1.0) : 1.0,
@@ -9839,7 +9879,7 @@ function buildTaskPayload(forSubmit = false) {
     upscaler_interval: Math.round(numOr(state.image.upscalerInterval, 15)),
     upscaler_color_fix: state.image.upscalerColorFix || 'lab',
     upscaler_tile: Math.round(numOr(state.image.upscalerTile, 0)),
-    color_match: state.image.colorMatch || 'off',
+    color_match: isImgInpaint && rocmCanvas() ? 'off' : (state.image.colorMatch || 'off'),
     dials: isPro ? _serializeDials('image') : [],
     extra_args: isPro ? document.getElementById('piExtra').value : '',
     expert_override: isPro && expertOverride
@@ -10332,6 +10372,7 @@ async function submitGeneration(skipWarningConfirm = false, queueMode = false) {
     }
     if (task === 'image') {
       if (state.image.submode === 'inpaint') {
+        if (rocmImageEngine() && !rocmCanvas()) return toast('请更新 ROCm 引擎以启用局部重绘');
         if (!state.image.canvasPath) {
           if (mode === 'pro') expandStep('pi-2');
           return toast('局部重绘模式请先上传待修改底图 (--canvas)');
@@ -12199,9 +12240,9 @@ function renderModelManager() {
 
   // Env warnings + FFmpeg status bar
   const issues = [];
-  if (!env.cublas_ok) issues.push('缺少 CUDA 运行库');
+  if (!rocmImageEngine() && !env.cublas_ok) issues.push('缺少 CUDA 运行库');
   if (!env.ffmpeg_ok) issues.push('缺少完整 FFmpeg');
-  if (env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || 'NVIDIA 驱动过旧');
+  if (!rocmImageEngine() && env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || 'NVIDIA 驱动过旧');
   const warnBox = document.getElementById('mgrEnvWarn');
   warnBox.classList.toggle('hidden', issues.length === 0);
   if (issues.length) document.getElementById('mgrEnvWarnTxt').textContent = '环境提示：' + issues.join(' · ');

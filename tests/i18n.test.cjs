@@ -1003,3 +1003,52 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
   vm.runInContext("applyUploadedFile('swapVid',{path:'/v10.mp4',url:'/u/v10.mp4',orig_name:'v10.mp4',meta:{duration:10.0}});",f.context);
   assert.equal(vm.runInContext("state.swap.startSec",f.context),4.5);
 });
+
+test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match settings',async()=>{
+  const f=await fixture(); const forms=new Map(); const buttons=[{},{}];
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{value:'auto',checked:true,style:{},classList:{toggle(){}}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.querySelectorAll=s=>s.includes('data-val="inpaint"')?buttons:[];
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
+  run(`task='image'; schedulePreview=()=>{};
+    appStatus={env:{doctor:{backend:'rocm',capabilities:{inpaint:true,dit_quant:['int8']}}},
+      models:{available_dit:[{role:'image',precision:'int8'},{role:'image',precision:'w4a8'},{role:'ref2va',precision:'int8'}]}};
+    Object.assign(state.image,{submode:'inpaint',canvasPath:'底图.png',maskPath:'遮罩.png',maskGrow:4,
+      maskFeather:8,maskInvert:true,diffDiffusion:'on',denoise:0.75,facefix:true,colorMatch:'reinhard',lora:'none'});
+    updateImgEngineBadge(); syncInpaintField('image','facefix',true);`);
+  assert.equal(run('rocmImageModels().length'),1);
+  assert.ok(buttons.every(b=>!b.disabled && !b.textContent.includes('FaceFix')));
+  for(const prefix of ['b','p']) {
+    assert.match(get(prefix+'ImgEngineBadge').textContent,/H3 Image/);
+    assert.equal(get(prefix+'iFacefix').checked,false);
+    assert.equal(get(prefix+'iFacefix').disabled,true);
+  }
+  for(const id of ['bImgColorMatch','piColorMatch']) {
+    assert.equal(get(id).value,'off'); assert.equal(get(id).disabled,true);
+  }
+  for(const ui of ['beginner','pro']) {
+    const p=run(`mode='${ui}'; buildTaskPayload(true)`);
+    assert.equal(p.facefix,false); assert.equal(p.color_match,'off'); assert.equal(p.lora,'none');
+    assert.equal(p.canvas_path,'底图.png'); assert.equal(p.mask_path,'遮罩.png');
+    assert.equal(p.mask_invert,true); assert.equal(p.mask_grow,4); assert.equal(p.mask_feather,8);
+    assert.equal(p.diff_diffusion,'on'); assert.equal(p.denoise,0.75);
+  }
+  run(`state.image.submode='standard'; updateImgEngineBadge()`);
+  assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
+  assert.equal(run('buildTaskPayload(true).mask_path'),'');
+  assert.equal(get('piColorMatch').disabled,false);
+  run(`state.image.submode='inpaint'; delete appStatus.env.doctor.capabilities.inpaint; updateImgEngineBadge()`);
+  assert.ok(buttons.every(b=>b.disabled));
+  assert.doesNotMatch(get('bImgEngineBadge').textContent,/Pika/);
+  run(`appStatus.env.doctor.backend='cuda'; updateImgEngineBadge(); syncInpaintField('image','facefix',true)`);
+  assert.match(get('pImgEngineBadge').textContent,/Ref2VA/);
+  assert.equal(get('piFacefix').disabled,false);
+  assert.equal(run('buildTaskPayload(true).facefix'),true);
+  assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
+});

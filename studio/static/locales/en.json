@@ -4568,5 +4568,14 @@
   "需要展开": "expanded on demand",
   "显存与磁盘": "VRAM and disk",
   "减半": "halved",
-  "本机采样": "local sampling"
+  "本机采样": "local sampling",
+  "白色重绘": "Edit white",
+  "黑色保留": "keep black",
+  "灰色渐变": "blend gray",
+  "关闭全图调色和": "Disable global color matching and",
+  "白色重绘，黑色保留，灰色渐变。关闭全图调色和 FaceFix。": "White edits, black protects, and gray blends. Global color matching and FaceFix are disabled.",
+  "请更新 ROCm 引擎以启用局部重绘": "Update the ROCm engine to enable inpainting",
+  "请更新": "Please update",
+  "引擎以启用局部重绘": "engine to enable inpainting",
+  "ROCm · H3 Image · 局部重绘": "ROCm · H3 Image · Inpainting"
 }

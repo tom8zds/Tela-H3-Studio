@@ -8896,7 +8896,13 @@ def compile_image_plan(
     if canvas_p and submode != "inpaint":
         submode = "inpaint"
     is_inpaint = submode == "inpaint"
-    prefer_role = "ref2va" if is_inpaint else "image"
+    rocm = doc.get("backend") == "rocm"
+    engine_caps = doc.get("capabilities") or {}
+    native_canvas = is_inpaint and rocm and engine_caps.get("inpaint") is True
+    prefer_role = "ref2va" if is_inpaint and not rocm else "image"
+    if rocm:
+        text_quant = "int8" if text_quant == "auto" else text_quant
+        text_int4 = text_quant == "int4"
 
     scan_img = scan_models_directory(
         Path(models_dir) if models_dir else None,
@@ -8904,17 +8910,28 @@ def compile_image_plan(
         extra_roots=extra_roots,
         tela_version=tela_ver,
     )
-    final_ckpt, final_lora = resolve_auto_checkpoint_and_lora(
-        models_dir,
-        req.checkpoint,
-        req.lora,
-        prefer_role,
-        gpu_cc=gpu_cc,
-        prefer_precision=str(doc.get("recommended_precision") or "") if str(doc.get("backend") or "") == "rocm" else "",
-        allow_missing_for_preview=is_preview,
-        extra_roots=extra_roots,
-        tela_version=tela_ver,
-    )
+    if rocm:
+        # Use the scanned layout and the installed engine's formats. The CUDA
+        # resolver can fall back to a video checkpoint or a Pika LoRA.
+        advertised = engine_caps.get("dit_quant", ["w4a8", "int8"])
+        formats = [q for q in ("w4a8", "int8") if q in advertised]
+        supported = [d for q in formats for d in scan_img.get("available_dit", [])
+                     if d.get("role") == "image" and d.get("precision") == q and d.get("compatible", True)]
+        final_ckpt = req.checkpoint.strip()
+        if final_ckpt in ("", "auto"):
+            final_ckpt = supported[0]["filename"] if supported else "auto"
+        final_lora = "none" if req.lora in ("", "auto") else req.lora
+    else:
+        final_ckpt, final_lora = resolve_auto_checkpoint_and_lora(
+            models_dir,
+            req.checkpoint,
+            req.lora,
+            prefer_role,
+            gpu_cc=gpu_cc,
+            allow_missing_for_preview=is_preview,
+            extra_roots=extra_roots,
+            tela_version=tela_ver,
+        )
     img_vae = (req.image_vae or "auto").strip()
     refs = [r.strip() for r in req.ref_images if r.strip()]
     if not refs and req.ref_image.strip():
@@ -8973,8 +8990,38 @@ def compile_image_plan(
 
     mask_p = (req.mask_path or "").strip()
     denoise_val = float(req.denoise if req.denoise is not None else 0.75)
+    if rocm:
+        def require(condition: bool, cid: str, detail: str) -> None:
+            if not condition:
+                _add_conflict(conflicts, cid=cid, layer="L0", severity="error", hard=True, message=detail)
+
+        def selected(name: str, entries: list[dict[str, Any]]) -> bool:
+            key = name.replace("\\", "/").casefold()
+            return any(key == str(item.get(field) or "").replace("\\", "/").casefold()
+                       for item in entries for field in ("filename", "abs_path"))
+
+        encoders = [te for te in scan_img.get("available_text_encoders", []) if te.get("precision") == "int8"]
+        auto_text = req.text_encoder.strip() in ("", "auto")
+        require(selected(final_ckpt, supported), "rocm_image_model",
+                "ROCm 需要已安装且引擎支持的 H3 Image W4A8 或 INT8 ConvRot 底座。")
+        require(text_quant == "int8" and (bool(encoders) if auto_text else selected(req.text_encoder, encoders)),
+                "rocm_image_text", "ROCm 需要 Qwen3-VL 32B INT8 文本编码器。")
+        require(img_vae.lower() != "off", "rocm_image_vae", "ROCm 生图需要 FP16 图像 VAE。")
+        require(len(refs) <= 4, "rocm_image_refs", "ROCm 最多支持 4 张参考图。")
+        require(final_lora in ("", "none") and not img_extra_loras, "rocm_image_lora", "ROCm H3 Image 暂不支持 LoRA。")
+        require(req.upscaler in ("", "off"), "rocm_image_upscale", "ROCm H3 Image 暂不支持串联超分。")
+        if is_inpaint:
+            require(native_canvas, "rocm_canvas_missing", "当前 ROCm 引擎未声明局部重绘能力，请更新引擎。")
+            require(not req.facefix, "rocm_no_facefix", "当前 ROCm 引擎不支持 FaceFix。")
+            require(req.color_match == "off", "rocm_no_color_match", "请关闭全图调色以保留遮罩保护区的原始颜色。")
+            require(min(tw, th) >= 64 and max(tw, th) <= 4096 and tw * th <= 4_194_304,
+                    "rocm_canvas_size", "ROCm 画布每边支持 64–4096 像素，总像素不能超过 4,194,304。")
+            require(0 <= req.mask_grow <= 512 and 0 <= req.mask_feather <= 512,
+                    "rocm_mask_radius", "遮罩膨胀与羽化半径需在 0–512 像素之间。")
+            require(req.diff_diffusion.strip().lower() in ("auto", "on", "off"),
+                    "rocm_mask_diffusion", "差分扩散只能选择 auto、on 或 off。")
     if is_inpaint:
-        if not tela_version_at_least(tela_ver, (0, 5, 0)):
+        if not rocm and not tela_version_at_least(tela_ver, (0, 5, 0)):
             _add_conflict(conflicts, cid="inpaint_requires_050", layer="L0", severity="error", hard=True, message=f"静帧局部重绘 (`--canvas`) 需 tela v0.5.0+（当前为 tela {tela_ver}）。")
         if not canvas_p and not is_preview:
             _add_conflict(conflicts, cid="inpaint_canvas_missing", layer="L1", severity="error", hard=True, message="静帧局部重绘模式请上传『待修改原图 (--canvas)』。")
@@ -8982,7 +9029,7 @@ def compile_image_plan(
             _add_conflict(conflicts, cid="facefix_mask_missing", layer="L1", severity="error", hard=True, message="启用高清人脸/局部精修 (`--facefix`) 必须上传『黑白遮罩 (--mask)』。")
         if not (0.0 < denoise_val <= 1.0):
             _add_conflict(conflicts, cid="invalid_denoise", layer="L3", severity="error", hard=True, message="重绘强度 (`--denoise`) 必须在 (0, 1] 范围内。", fix_label="设为 0.75", fix_patch={"denoise": 0.75})
-        if infer_ckpt_role(final_ckpt) == "image":
+        if not rocm and infer_ckpt_role(final_ckpt) == "image":
             _add_conflict(conflicts, cid="inpaint_image_requires_ref2va", layer="L3", severity="error", hard=False, message="静帧局部重绘 / FaceFix 需使用 `Ref2VA` 底座 + Pika LoRA，不能用 PDD H3-Image 底座。", fix_label="切回自动 Ref2VA 底座", fix_patch={"checkpoint": "auto", "lora": "auto"}, expert_override=bool(req.expert_override))
 
     if refmod_entries and not tela_version_at_least(tela_ver, (0, 5, 0)):
@@ -8990,11 +9037,12 @@ def compile_image_plan(
     if gpu_limit >= 10 and not tela_version_at_least(tela_ver, (0, 4, 25)):
         _add_conflict(conflicts, cid="gpu_limit_requires_0425", layer="L0", severity="warn", hard=False, message=f"GPU 功耗限流 (`--gpu-limit`) 需 tela v0.4.25+。")
 
-    resolved_img_te_name = (
-        req.text_encoder
-        if req.text_encoder and req.text_encoder.strip() not in ("", "auto")
-        else str(((scan_img.get("available_text_encoders") or [{}])[0]).get("filename") or "")
-    )
+    resolved_img_te_name = req.text_encoder.strip()
+    if resolved_img_te_name in ("", "auto"):
+        if rocm:
+            resolved_img_te_name = _resolve_quant_text_encoder_cli(scan_img, "int8")
+        else:
+            resolved_img_te_name = str(((scan_img.get("available_text_encoders") or [{}])[0]).get("filename") or "")
     vplan = evaluate_vram_and_window(
         vram_total_gb=vram_gb,
         vram_free_gb=vram_free_gb,
@@ -9028,7 +9076,10 @@ def compile_image_plan(
     cli_img_lora = resolve_model_cli_spec(final_lora, scan_img.get("available_loras", []))
     cli_img_lora2 = resolve_model_cli_spec(req.lora2, scan_img.get("available_loras", [])) if req.lora2.strip() else ""
     img_vaes = scan_img.get("available_image_vaes", [])
-    if img_vae in ("", "auto") and img_vaes:
+    if rocm and img_vae in ("", "auto") and img_vaes:
+        preferred = next((v for v in img_vaes if v["filename"].lower().endswith("minimax_h3_image_vae_fp16.safetensors")), img_vaes[0])
+        cli_img_vae = resolve_model_cli_spec(preferred["filename"], img_vaes)
+    elif img_vae in ("", "auto") and img_vaes:
         top_ivae = img_vaes[0]
         if top_ivae.get("from_fallback") or ("/" in str(top_ivae.get("filename") or "")):
             cli_img_vae = str(top_ivae.get("abs_path") or top_ivae["filename"])
@@ -9036,11 +9087,14 @@ def compile_image_plan(
             cli_img_vae = "auto"
     else:
         cli_img_vae = resolve_model_cli_spec(img_vae, img_vaes)
-    cli_img_te = (
-        resolve_model_cli_spec(req.text_encoder, scan_img.get("available_text_encoders", []))
-        if req.text_encoder and req.text_encoder.strip() not in ("", "auto")
-        else _resolve_auto_text_encoder_cli(scan_img, models_dir, text_quant, text_int4)
-    )
+    if rocm:
+        cli_img_te = resolve_model_cli_spec(resolved_img_te_name, scan_img.get("available_text_encoders", []))
+    else:
+        cli_img_te = (
+            resolve_model_cli_spec(req.text_encoder, scan_img.get("available_text_encoders", []))
+            if req.text_encoder and req.text_encoder.strip() not in ("", "auto")
+            else _resolve_auto_text_encoder_cli(scan_img, models_dir, text_quant, text_int4)
+        )
     cli_img_vvae = _resolve_effective_video_vae_cli(scan_img, models_dir)
     cli_img_avae = _resolve_nested_catalog_vae(scan_img, "audio_vae_fp32", models_dir)
     tela_caps_img = doc.get("tela_caps") if isinstance(doc.get("tela_caps"), dict) else compute_tela_capabilities(tela_ver, probe_cli=True)
@@ -9088,7 +9142,7 @@ def compile_image_plan(
     # P0-3: omit `--models` when ComfyUI fallback roots exist (see compile_video_plan).
     img_models_args: list[str] = (
         ["--models", models_dir]
-        if (models_dir and (not extra_roots or str(doc.get("backend") or "") == "rocm"))
+        if (models_dir and (not extra_roots or rocm))
         else []
     )
     cmd = [
@@ -14823,7 +14877,9 @@ def _worker_gen_image(
     final_ckpt = eff["checkpoint"]
     final_lora = eff["lora"]
     is_h3_img = "image" in final_ckpt.lower()
-    if is_h3_img:
+    if is_h3_img and eff["image_submode"] == "inpaint":
+        TASKS.log(f"执行 H3 Image 局部重绘 ({size}, 底座: {final_ckpt}, denoise={req.denoise:g}) ...")
+    elif is_h3_img:
         TASKS.log(f"执行超清生图 ({size}, 命中原生 H3-Image 底座: {final_ckpt}, 参考图={len(refs)}) ...")
     elif (req.image_submode or "standard").strip().lower() == "inpaint":
         TASKS.log(f"执行静帧局部重绘 / FaceFix ({size}, 底座: {final_ckpt}, denoise={req.denoise:g}) ...")

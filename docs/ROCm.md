@@ -18,10 +18,19 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 
 ## 模型与验证
 
-- 目前联调 H3 Image 静帧文生图和多参考图编辑，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
+- 目前联调 H3 Image 静帧文生图、多参考图编辑和画布局部重绘，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
 - 模型可按各自的目录或绝对路径选择。若工作流同时发现不同架构或精度的权重，请检查命令预览中的实际文件路径，并与 `doctor` 的模型能力交叉核对。保留其他模型文件。
 - 从 512×512、六步 Euler、CFG 1、固定种子开始。普通图通过后再验证单图编辑和多图合成。参考图顺序与提示词中的 Picture 编号对应。
-- 目前 Rust 引擎没有提供视频、换人、蒙版局部重绘、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
+- 目前 Rust 引擎没有提供视频、换人、FaceFix、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
+
+## 静帧局部重绘
+
+在简易或专业模式中选择「生图 → 局部重绘」。当 `doctor` 同时报告 `backend=rocm` 和 `capabilities.inpaint=true` 时，Studio 使用 H3 Image，将底图传入 `--canvas`，附加的 0–4 张参考图按顺序传入 `--ref`。旧版 ROCm 引擎需要先更新。CUDA 版本沿用 Ref2VA 与 Pika 流程。
+
+1. 建议先用 512×512 的无损底图和同尺寸遮罩，在自定义分辨率中设为相同尺寸。引擎会按目标尺寸居中裁切并缩放，原图尺寸不同会影响像素对比。目标边长需为 32 的倍数，每边不超过 4096，总像素不超过 4,194,304。
+2. 白色区域重绘，黑色区域保留，灰色区域混合。遮罩按亮度读取，先反选，再膨胀和羽化。需要严格保留原始黑色区域时将膨胀和羽化均设为 0。未上传遮罩时整张底图参与编辑。
+3. 保留自动步数和 CFG 1。默认强度 0.75 使用六步时间表的最后三个区间，细节变化较小。大幅材质替换可尝试强度 1.0，执行完整六步。专业模式可以设置差分扩散。
+4. ROCm 重绘时会禁用 FaceFix 和全图调色，保护最终遮罩中为黑色的 RGB 像素。命令预览应显示 H3 Image 底座、INT8 文本塔和图像 VAE。若显示 Ref2VA 或 Pika，请先核对运行的二进制和分支。
 
 ## 对上游文件的修改
 
@@ -31,7 +40,8 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 |---|---|
 | `studio/app.py` | 检测 ROCm 版本标记，读取引擎声明的能力，识别 AMD 显存，选择图像权重并生成相应命令。 |
 | `studio/model_registry.py` | 添加本地图像 INT8、W4A8 模型条目，区分 W4A8 与其他 INT4 布局。 |
-| `studio/static/locales/en.json` | 为新增的模型条目补充翻译。 |
+| `studio/static/index.html` 和 `studio/static/locales/` | 根据引擎能力控制图像选项、模型列表、设备提示和重绘说明，补充三语词条。 |
+| `tests/test_rocm_image.py` 和 `tests/i18n.test.cjs` | 覆盖引擎切换、模型选择、有序参考图、重绘参数及历史任务恢复。 |
 | `requirements.txt` | 列出上游界面已经使用的 Pillow 和 NumPy。 |
 | `tests/test_encoding_gbk_utf8.py` | 对 ROCm 版本跳过依赖上游视频故事板后端的检查。 |
 | `README.md`、`README.zh-CN.md` | 添加分支说明和本页链接。 |
