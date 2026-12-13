@@ -338,6 +338,31 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   const catHtml=forms.get('mgrCatalogList').innerHTML;
   assert.ok(catHtml.includes('cat-row cat-req'));
   assert.ok(catHtml.indexOf('Video VAE')<catHtml.indexOf('Optional'));
+  vm.runInContext(`
+    appStatus.env.doctor={backend:'rocm',gpu_arch:'gfx1100',cc_supported:true,vram_total_gb:16,
+      capabilities:{dit_quant:['w4a8','int8']}};
+    appStatus.env.cublas_ok=false;
+    appStatus.env.driver={driver_ok:false};
+    appStatus.models.catalog.push(
+      {id:'dit_image_w4a8',name:'Local Image',filename:'image.safetensors',installed:false,size_gb:11.7},
+      {id:'image_vae_2d',name:'Image VAE',installed:true,size_gb:1},
+      {id:'qwen3vl_int8',name:'Qwen INT8',installed:false,size_gb:27.1});
+    renderModelManager();
+  `,f.context);
+  assert.equal(vm.runInContext('imageReferenceLimit()',f.context),4);
+  assert.match(forms.get('mgrHwTitle').textContent,/ROCm gfx1100/);
+  assert.doesNotMatch(forms.get('mgrHwTitle').textContent,/CUDA|sm_/);
+  assert.match(forms.get('mgrPrecSeg').innerHTML,/W4A8/);
+  assert.doesNotMatch(forms.get('mgrPrecSeg').innerHTML,/INT4/);
+  assert.ok(forms.get('mgrQuantTools').classList.contains('hidden'));
+  assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
+  assert.match(forms.get('mgrPkgGrid').innerHTML,/H3 Image/);
+  assert.doesNotMatch(forms.get('mgrPkgGrid').innerHTML,/Ref2VA|Pika/);
+  assert.equal(forms.get('mgrDlTotal').textContent,'27.1 GB');
+  const amdHtml=forms.get('mgrCatalogList').innerHTML;
+  assert.match(amdHtml,/Local Image/);
+  assert.doesNotMatch(amdHtml,/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/);
+  assert.match(amdHtml,/downloadSingleModel\('qwen3vl_int8'\)/);
 });
 
 test('multi-item queue refreshes gallery on every intermediate completion and handles trailing failure cleanly',async()=>{

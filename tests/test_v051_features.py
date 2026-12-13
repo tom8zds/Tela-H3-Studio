@@ -1,10 +1,11 @@
 import json
+import ntpath
 import os
 import struct
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -445,10 +446,12 @@ class FfmpegAndPathInstallerTests(unittest.TestCase):
 
             with patch.dict("sys.modules", {"winreg": fake_winreg}), \
                  patch.dict(os.environ, {"PATH": r"C:\Windows\System32"}), \
-                 patch.object(studio_app.os, "name", "nt"):
+                 patch.object(studio_app.os, "name", "nt"), \
+                 patch.object(studio_app.os, "path", ntpath), \
+                 patch.object(studio_app, "Path", PureWindowsPath):
                 added = studio_app.add_dir_to_persistent_windows_path(fake_bin)
                 self.assertTrue(added)
-                self.assertIn(str(fake_bin), store["Path"][0])
+                self.assertIn(str(PureWindowsPath(fake_bin)), store["Path"][0].split(";"))
                 self.assertEqual(store["Path"][1], 2)
                 self.assertTrue(studio_app._is_dir_in_windows_user_path(fake_bin))
 

@@ -1446,9 +1446,13 @@ def flatten_subfolders_with_hardlinks(models_dir: Path) -> list[str]:
     return linked
 
 
-def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 0) -> list[str]:
+def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 0, *, rocm: bool = False) -> list[str]:
     """Resolves user-selected playstyles (swap/image/video/remake) + precision (nvfp4/int4/int8) to catalog IDs."""
     prec = precision.lower().strip()
+    if rocm:
+        if prec not in ("w4a8", "int8") or set(playstyles) != {"image"}:
+            raise ValueError("unsupported ROCm image bundle")
+        return ["qwen3vl_int8", "image_vae_2d", f"dit_image_{prec}"]
     if prec == "nvfp4" and gpu_cc > 0 and gpu_cc < 120:
         prec = "int4"
     if prec not in ("nvfp4", "int4", "int8", "w4a8"):

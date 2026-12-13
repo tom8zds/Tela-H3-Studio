@@ -847,7 +847,12 @@ class ControlNetDialsRefsSparkTests(unittest.TestCase):
                 "--dial", f"{dial_f}:1.3:hold",
                 "--ref", f"{ref_f}:match:prompt",
             ]
-            with patch.object(studio_app.os, "name", "nt"):
+            # Exercise the staging branch on the host filesystem, independent
+            # of Windows 8.3 settings and the host's pathlib implementation.
+            with patch.object(studio_app.os, "name", "nt"), \
+                 patch.object(studio_app, "Path", type(root)), \
+                 patch.object(studio_app, "_win_short_path", side_effect=lambda path: path), \
+                 patch.object(studio_app, "OUTPUT_DIR", root.parent):
                 staged_cmd, temp_files = studio_app._stage_tela_cmd_for_windows(cmd)
             try:
                 self.assertEqual(len(temp_files), 5)
@@ -961,7 +966,12 @@ class SeedAndFiveSecondDurationFixTests(unittest.TestCase):
 
             req1 = studio_app.VideoGenReq(prompt="single random test", seed=-1, batch_count=1)
             req4 = studio_app.VideoGenReq(prompt="quad random test", seed=-1, batch_count=4, batch_seed_mode="random")
-            with patch.object(studio_app.QUEUE_CTRL, "enqueue_render_batch", side_effect=fake_enqueue_batch), \
+            # The queue is mocked. Supply a local stand-in for the executable
+            # while retaining the real command compilation and model checks.
+            with patch.object(studio_app, "TELA_EXE", Path(__file__)), \
+                 patch.object(studio_app, "_tela_binary_is_rocm", return_value=False), \
+                 patch.object(studio_app, "check_cublas_installed", return_value=True), \
+                 patch.object(studio_app.QUEUE_CTRL, "enqueue_render_batch", side_effect=fake_enqueue_batch), \
                  patch.object(studio_app.QUEUE_CTRL, "snapshot", return_value={"active": None, "pending": []}):
                 studio_app._enqueue_render_batch("video", req1, cfg, doc, source="webui")
                 studio_app._enqueue_render_batch("video", req4, cfg, doc, source="webui")

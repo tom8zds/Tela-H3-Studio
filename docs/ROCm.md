@@ -23,6 +23,8 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 - 从 512×512、六步 Euler、CFG 1、固定种子开始。普通图通过后再验证单图编辑和多图合成。参考图顺序与提示词中的 Picture 编号对应。
 - 目前 Rust 引擎没有提供视频、换人、FaceFix、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
 
+在 ROCm 模式下，模型管家只推荐引擎支持的图像精度。W4A8 与 INT8 ConvRot 图像底座由用户关联本地目录，组合下载只包含缺少的 INT8 文本编码器和 2D 图像 VAE。目录中已有的其他权重仍会保留。下载图像模型不会触发 CUDA 或 FFmpeg 自动安装。视频、换人和超分在引擎尚未提供相应能力时会在入队前提示。
+
 ## 静帧局部重绘
 
 在简易或专业模式中选择「生图 → 局部重绘」。当 `doctor` 同时报告 `backend=rocm` 和 `capabilities.inpaint=true` 时，Studio 使用 H3 Image，将底图传入 `--canvas`，附加的 0–4 张参考图按顺序传入 `--ref`。旧版 ROCm 引擎需要先更新。CUDA 版本沿用 Ref2VA 与 Pika 流程。
@@ -43,6 +45,7 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 | `studio/static/index.html` 和 `studio/static/locales/` | 根据引擎能力控制图像选项、模型列表、设备提示和重绘说明，补充三语词条。 |
 | `tests/test_rocm_image.py` 和 `tests/i18n.test.cjs` | 覆盖引擎切换、模型选择、有序参考图、重绘参数及历史任务恢复。 |
 | `requirements.txt` | 列出上游界面已经使用的 Pillow 和 NumPy。 |
+| `tests/test_v051_features.py` 和 `tests/test_v0520_adaptation.py` | 在不同平台隔离 Windows 路径、8.3 文件名和队列测试的可执行文件依赖。 |
 | `tests/test_encoding_gbk_utf8.py` | 对 ROCm 版本跳过依赖上游视频故事板后端的检查。 |
 | `README.md`、`README.zh-CN.md` | 添加分支说明和本页链接。 |
 

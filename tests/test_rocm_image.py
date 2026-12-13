@@ -1,5 +1,7 @@
 """Test the Studio command compiler without a model, GPU or inference runtime."""
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from studio import app as studio
@@ -80,3 +82,68 @@ class RocmImageTests(unittest.TestCase):
         self.assertEqual(plan['effective']['ckpt_role'], 'ref2va')
         self.assertEqual(plan['effective']['lora'], 'pika_ref2va.safetensors')
         self.assertIn('--facefix', plan['cmd'])
+
+    def test_image_only_readiness_and_bundle(self):
+        caps = self.doc['capabilities']
+        self.scan.update(ready_for_video=True, ready_for_swap=True, ready_for_upscale=True, catalog=[])
+        studio._rocm_image_status(self.scan, caps)
+        self.assertTrue(self.scan['ready_for_image'])
+        for task in ('video', 'swap', 'upscale'):
+            self.assertFalse(self.scan['ready_for_' + task])
+        self.scan['available_text_encoders'].pop()
+        studio._rocm_image_status(self.scan, caps)
+        self.assertFalse(self.scan['ready_for_image'])
+        for prec in ('w4a8', 'int8'):
+            ids = studio.build_bundle_model_ids(prec, ['image'], rocm=True)
+            self.assertEqual(ids, ['qwen3vl_int8', 'image_vae_2d', 'dit_image_' + prec])
+        with self.assertRaises(ValueError):
+            studio.build_bundle_model_ids('int4', ['image'], rocm=True)
+
+    def test_local_dit_is_not_queued_or_counted_as_a_download(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, 'load_config', return_value={'models_dir': tmp}), \
+             patch.object(studio, 'save_config') as save, patch.object(studio, 'set_persistent_env_models'), \
+             patch.object(studio, 'run_tela_doctor', return_value=self.doc), \
+             patch.object(studio, 'scan_models_directory', return_value=self.scan), \
+             patch.object(studio.TASKS, 'start_task') as start:
+            with self.assertRaises(studio.HTTPException):
+                studio.api_download_models(studio.DownloadReq(model_ids=['dit_image_w4a8']))
+            with self.assertRaises(studio.HTTPException):
+                studio.api_download_bundle(studio.DownloadBundleReq(precision='int4', playstyles=['swap']))
+            save.assert_not_called()
+            start.assert_not_called()
+            result = studio.api_download_bundle(studio.DownloadBundleReq(precision='w4a8', playstyles=['image']))
+            self.assertEqual(result['local_model_ids'], ['dit_image_w4a8'])
+            self.assertEqual(result['model_ids'], ['qwen3vl_int8', 'image_vae_2d'])
+            self.assertEqual(start.call_args.args[3], result['model_ids'])
+
+    def test_no_cuda_install_or_model_overwrite_on_rocm(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(studio, '_tela_binary_is_rocm', return_value=True), \
+             patch.object(studio, '_worker_fix_cublas') as cuda, patch.object(studio, '_worker_fix_ffmpeg') as ffmpeg, \
+             patch.object(studio, '_ensure_download_sdks'), patch.object(studio, 'TASKS', studio.TaskManager()):
+            root = Path(tmp)
+            model = root / 'text_encoders' / 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+            model.parent.mkdir()
+            model.write_bytes(b'existing file')
+            with self.assertRaisesRegex(RuntimeError, '保留现有文件'):
+                studio._worker_download_models(['qwen3vl_int8'], root)
+            self.assertEqual(model.read_bytes(), b'existing file')
+            staged = root / 'staged'
+            staged.write_bytes(b'new file')
+            with self.assertRaises(FileExistsError):
+                studio._publish_download(staged, model, rocm=True)
+            self.assertEqual(model.read_bytes(), b'existing file')
+            self.assertEqual(staged.read_bytes(), b'new file')
+            studio._publish_download(staged, root / 'new-model', rocm=True)
+            self.assertEqual((root / 'new-model').read_bytes(), b'new file')
+            ffmpeg.assert_not_called()
+            studio._worker_fix_all_env()
+            cuda.assert_not_called()
+
+    def test_unsupported_workflows_do_not_reach_the_queue(self):
+        for kind in ('video', 'swap', 'upscale'):
+            plan = studio._preview_render_plan(studio.PreviewCmdReq(task=kind, params={}), {}, self.doc)
+            self.assertFalse(plan['readiness']['ready'])
+            self.assertEqual(plan['conflicts'][0]['id'], 'rocm_workflow_missing')
+            with self.assertRaises(studio.HTTPException):
+                studio._enqueue_render_batch(kind, studio.VideoGenReq(), {}, self.doc, source='mcp')

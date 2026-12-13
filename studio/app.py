@@ -1869,6 +1869,8 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
             info["gpu_name"] = str(gpu["name"])
         if gpu.get("cc") is not None:
             info["gpu_cc"] = int(gpu["cc"])
+        if gpu.get("arch"):
+            info["gpu_arch"] = str(gpu["arch"])
         if gpu.get("support"):
             info["gpu_support"] = str(gpu["support"])
         if "unified" in gpu:
@@ -1918,8 +1920,8 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
     if str(info.get("backend") or "cuda") == "rocm":
         # Use the precision formats advertised by the installed ROCm engine.
         caps = info.get("capabilities") or {}
-        quants = [str(q) for q in (caps.get("dit_quant") or [])]
-        info["recommended_precision"] = "w4a8" if "w4a8" in quants else ("int8" if "int8" in quants else "int4")
+        quants = _rocm_image_formats(caps)
+        info["recommended_precision"] = quants[0] if quants else "auto"
     else:
         info["recommended_precision"] = "nvfp4" if cc >= 120 else "int4"
 
@@ -8864,6 +8866,28 @@ def compile_swap_plan(
     }
 
 
+def _rocm_image_formats(caps: dict[str, Any]) -> list[str]:
+    advertised = caps.get("dit_quant", ["w4a8", "int8"])
+    return [q for q in ("w4a8", "int8") if q in advertised]
+
+
+def _rocm_image_dits(scan: dict[str, Any], caps: dict[str, Any]) -> list[dict[str, Any]]:
+    return [d for q in _rocm_image_formats(caps) for d in scan.get("available_dit", [])
+            if d.get("role") == "image" and d.get("precision") == q and d.get("compatible", True)]
+
+
+def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any]) -> None:
+    # Keep the complete inventory visible, including files for other engines.
+    # Only a supported image DiT, INT8 Qwen and the 2D VAE determine readiness.
+    dits = _rocm_image_dits(scan, caps)
+    text = any(te.get("precision") == "int8" for te in scan.get("available_text_encoders", []))
+    scan["core_ready"] = text and bool(scan.get("available_image_vaes"))
+    scan["has_h3_image_dit"] = bool(dits)
+    scan["ready_for_image"] = scan["core_ready"] and bool(dits)
+    for mode in ("video", "swap", "upscale"):
+        scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
+
+
 def compile_image_plan(
     req: "ImageGenReq",
     cfg: dict[str, Any],
@@ -8913,10 +8937,7 @@ def compile_image_plan(
     if rocm:
         # Use the scanned layout and the installed engine's formats. The CUDA
         # resolver can fall back to a video checkpoint or a Pika LoRA.
-        advertised = engine_caps.get("dit_quant", ["w4a8", "int8"])
-        formats = [q for q in ("w4a8", "int8") if q in advertised]
-        supported = [d for q in formats for d in scan_img.get("available_dit", [])
-                     if d.get("role") == "image" and d.get("precision") == q and d.get("compatible", True)]
+        supported = _rocm_image_dits(scan_img, engine_caps)
         final_ckpt = req.checkpoint.strip()
         if final_ckpt in ("", "auto"):
             final_ckpt = supported[0]["filename"] if supported else "auto"
@@ -10683,6 +10704,8 @@ def api_status() -> dict[str, Any]:
         extra_roots=_fallback_model_roots(cfg, doctor),
         tela_version=str(doctor.get("tela_version") or ""),
     )
+    if doctor.get("backend") == "rocm":
+        _rocm_image_status(scan, doctor.get("capabilities") or {})
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)
@@ -10788,6 +10811,14 @@ def api_preview_cmd(req: PreviewCmdReq) -> dict[str, Any]:
 def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
     raw = dict(req.params or {})
     task_kind = (req.task or "video").strip().lower()
+    if doc.get("backend") == "rocm" and task_kind in ("video", "swap", "upscale"):
+        if not (doc.get("capabilities") or {}).get(task_kind):
+            detail = f"当前 ROCm 引擎不支持 {task_kind} 工作流。"
+            conflicts = []
+            _add_conflict(conflicts, cid="rocm_workflow_missing", layer="L0", severity="error", hard=True, message=detail)
+            return {"ok": False, "has_errors": True, "has_hard_errors": True, "has_warnings": False,
+                    "cmd_display": "", "effective": {}, "vram_plan": {}, "conflicts": conflicts,
+                    "model_conflicts": [], "readiness": {"ready": False, "reasons": [detail]}}
     if task_kind == "video":
         raw.setdefault("prompt", "")
         vreq = VideoGenReq(**{k: v for k, v in raw.items() if k in VideoGenReq.model_fields})
@@ -11921,14 +11952,16 @@ def api_fix_ffmpeg(force: bool = Query(default=False)) -> dict[str, Any]:
 
 
 def _worker_fix_all_env() -> dict[str, Any]:
-    _worker_fix_cublas()
+    if not _tela_binary_is_rocm():
+        _worker_fix_cublas()
     _worker_fix_ffmpeg()
     return {"ok": True}
 
 
 @app.post("/api/fix-all-env")
 def api_fix_all_env() -> dict[str, Any]:
-    TASKS.start_task("env_fix", "一键自动补齐 CUDA 12 运行库与 FFmpeg", _worker_fix_all_env)
+    title = "自动配置 FFmpeg" if _tela_binary_is_rocm() else "一键自动补齐 CUDA 12 运行库与 FFmpeg"
+    TASKS.start_task("env_fix", title, _worker_fix_all_env)
     return {"ok": True}
 
 
@@ -11968,6 +12001,20 @@ def _is_valid_downloaded_model(file_path: Path, category: str, gpu_cc: int = 0) 
     return hdr is not None
 
 
+LOCAL_IMAGE_DITS = {"dit_image_w4a8", "dit_image_int8"}
+
+
+def _publish_download(staged: Path, target: Path, rocm: bool) -> None:
+    # A file may appear during a long download. Both paths use the same volume.
+    if not rocm:
+        os.replace(staged, target)
+    elif os.name == "nt":
+        os.rename(staged, target)  # Windows refuses to replace an existing target.
+    else:
+        os.link(staged, target)
+        staged.unlink()
+
+
 def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int = 0) -> dict[str, Any]:
     catalog_by_id = {m["id"]: m for m in MODEL_CATALOG}
     targets = [catalog_by_id[mid] for mid in dict.fromkeys(model_ids) if mid in catalog_by_id]
@@ -11977,10 +12024,11 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
              "models_dir": str(models_dir)}
             for item in targets
         ]
-    if not check_cuda_runtime_details()["ok"]:
+    rocm = _tela_binary_is_rocm()
+    if not rocm and not check_cuda_runtime_details()["ok"]:
         TASKS.log("▶ [前置自检 1/2] 检测到缺少 CUDA 12 运行库，正在自动补齐...")
         _worker_fix_cublas()
-    if not (find_tool("ffmpeg") and find_tool("ffprobe")):
+    if not rocm and not (find_tool("ffmpeg") and find_tool("ffprobe")):
         TASKS.log("▶ [前置自检 2/2] 检测到缺少 FFmpeg，正在自动配齐...")
         _worker_fix_ffmpeg()
     if not model_ids:
@@ -11988,6 +12036,8 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
         return {"ok": True, "completed": []}
     if not targets:
         raise RuntimeError("未选择有效的模型项")
+    if any(item["id"] in LOCAL_IMAGE_DITS for item in targets):
+        raise RuntimeError("ROCm 图像底座仅支持关联本地模型目录。")
     _ensure_download_sdks()
 
     total = len(targets)
@@ -12006,6 +12056,9 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
             TASKS.set_download_item(item["id"], state="installed")
             completed.append(item["filename"])
             continue
+        elif final_dst.is_file() and rocm:
+            TASKS.set_download_item(item["id"], state="failed")
+            raise RuntimeError(f"保留现有文件 {item['filename']}，请检查权重或选择其他目录。")
         elif final_dst.is_file():
             TASKS.log(f"[{idx}/{total}] ⚠ 检测到不完整残缺文件，将重新下载：{item['filename']}")
 
@@ -12041,7 +12094,7 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
                 if _is_valid_downloaded_model(cand_in_stage, item["category"], gpu_cc=gpu_cc):
                     if TASKS.cancel_flag:
                         raise RuntimeError("下载任务已取消")
-                    os.replace(cand_in_stage, final_dst)
+                    _publish_download(cand_in_stage, final_dst, rocm)
                     downloaded_ok = True
             if not downloaded_ok:
                 TASKS.set_download_item(item["id"], state="downloading")
@@ -12076,7 +12129,7 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
                     if _is_valid_downloaded_model(staged_file, item["category"], gpu_cc=gpu_cc):
                         if TASKS.cancel_flag:
                             raise RuntimeError("下载任务已取消")
-                        os.replace(staged_file, final_dst)
+                        _publish_download(staged_file, final_dst, rocm)
                     else:
                         TASKS.set_download_item(item["id"], state="downloading")
                         continue
@@ -12100,6 +12153,8 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
 
 @app.post("/api/download-models")
 def api_download_models(req: DownloadReq) -> dict[str, Any]:
+    if LOCAL_IMAGE_DITS.intersection(req.model_ids):
+        raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
     cfg = load_config()
     if not cfg.get("models_dir"):
         raise HTTPException(status_code=400, detail="请先完成模型存放目录设置")
@@ -12123,24 +12178,17 @@ def api_download_bundle(req: DownloadBundleReq) -> dict[str, Any]:
     if not raw:
         raise HTTPException(status_code=400, detail="请先选择模型存放目录")
     models_dir = Path(raw)
-    try:
-        for sub in ("diffusion_models", "text_encoders", "vae", "loras"):
-            (models_dir / sub).mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"无法创建目录 {models_dir}：{exc}") from exc
-
-    set_persistent_env_models(str(models_dir))
-    cfg["onboarding_done"] = True
-    cfg["models_dir"] = str(models_dir)
-    save_config(cfg)
-
     doc = run_tela_doctor(str(models_dir))
     gpu_cc = doc.get("gpu_cc", 0)
     prec = req.precision
     if prec == "auto":
         prec = doc.get("recommended_precision", "int4")
 
-    target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc)
+    rocm = doc.get("backend") == "rocm"
+    if rocm and (set(req.playstyles) != {"image"} or prec not in _rocm_image_formats(doc.get("capabilities") or {})):
+        raise HTTPException(status_code=400, detail="当前 ROCm 引擎仅支持 H3 Image W4A8 或 INT8 图像组合。")
+    target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc, rocm=rocm)
+    cfg["models_dir"] = str(models_dir)
     scan = scan_models_directory(
         models_dir,
         gpu_cc=gpu_cc,
@@ -12149,6 +12197,20 @@ def api_download_bundle(req: DownloadBundleReq) -> dict[str, Any]:
     )
     installed_map = {c["id"]: c["installed"] for c in scan["catalog"]}
     missing_ids = [mid for mid in target_ids if not installed_map.get(mid, False)]
+    local_ids = [mid for mid in missing_ids if mid in LOCAL_IMAGE_DITS]
+    missing_ids = [mid for mid in missing_ids if mid not in local_ids]
+    if local_ids and not missing_ids:
+        raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
+
+    try:
+        for sub in ("diffusion_models", "text_encoders", "vae", "loras"):
+            (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法创建目录 {models_dir}：{exc}") from exc
+
+    set_persistent_env_models(str(models_dir))
+    cfg["onboarding_done"] = True
+    save_config(cfg)
 
     TASKS.start_task(
         "download",
@@ -12158,7 +12220,7 @@ def api_download_bundle(req: DownloadBundleReq) -> dict[str, Any]:
         models_dir,
         gpu_cc,
     )
-    return {"ok": True, "models_dir": str(models_dir), "precision": prec, "queued_models": len(missing_ids), "model_ids": missing_ids}
+    return {"ok": True, "models_dir": str(models_dir), "precision": prec, "queued_models": len(missing_ids), "model_ids": missing_ids, "local_model_ids": local_ids}
 
 
 # ==============================================================================
@@ -15870,6 +15932,8 @@ def _enqueue_render_batch(
         "upscale": _worker_gen_upscale,
     }
     worker_fn = worker_map[kind]
+    if source != "webui" and doc.get("backend") == "rocm" and kind != "image" and not (doc.get("capabilities") or {}).get(kind):
+        raise HTTPException(status_code=400, detail=f"当前 ROCm 引擎不支持 {kind} 工作流。")
     if source == "webui":
         readiness = _preview_render_plan(PreviewCmdReq(task=kind, params=req.model_dump()), cfg, doc)["readiness"]
         if not readiness["ready"]:

@@ -1776,7 +1776,7 @@
           </div>
         </div>
         <div class="drop" onclick="pickFile('imgRef')">
-          <div style="font-size:13px;font-weight:600;">+ 点击上传参考图（可选 · 1–9 张）</div>
+          <div style="font-size:13px;font-weight:600;">+ 点击上传参考图（可选 · 1–<span data-image-ref-limit>9</span> 张）</div>
           <div class="sub">支持锁脸、换装或多人合影</div>
         </div>
         <div class="ref-list" id="bImgRefList"></div>
@@ -3183,7 +3183,7 @@
 
       <section class="card" id="pi-2">
         <div class="pipe-hd">
-          <div class="step-t"><span class="pipe-tag mono">02</span>模式、画面与参考 (1–9张)</div>
+          <div class="step-t"><span class="pipe-tag mono">02</span>模式、画面与参考 (1–<span data-image-ref-limit>9</span>张)</div>
           <div style="display:flex;gap:5px;">
             <button type="button" class="btn btn-sm" onclick="openPromptGuideModal('image')">提示词参考</button>
             <button class="btn btn-sm" onclick="fillImgTemplate()">摄影模板</button>
@@ -3210,14 +3210,14 @@
             </div>
           </div>
           <div>
-            <textarea id="pImgPrompt" rows="4" placeholder="中近景光学人像或商业海报描述，支持中英文及 <Picture 1..9>..." oninput="syncImgField('prompt', this.value)" onblur="captureDraftPrompt('image', this.value)"></textarea>
+            <textarea id="pImgPrompt" rows="4" placeholder="中近景光学人像或商业海报描述，支持中英文及 <Picture 1..N>..." oninput="syncImgField('prompt', this.value)" onblur="captureDraftPrompt('image', this.value)"></textarea>
             <details class="ph-fold" data-prompt-kind="image">
               <summary><span class="ph-sum-l">提示词复用 <span class="sub mono ph-cnt"></span></span><button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="event.preventDefault();event.stopPropagation();saveCurrentPrompt('image', this)">+ 保存当前</button></summary>
               <div class="ph-body"></div>
             </details>
           </div>
           <div class="drop" onclick="pickFile('imgRef')">
-            <div style="font-size:12.5px;font-weight:600;">+ 添加参考图 (1–9 张 · 单图锁脸 / 多图合拍)</div>
+            <div style="font-size:12.5px;font-weight:600;">+ 添加参考图 (1–<span data-image-ref-limit>9</span> 张 · 单图锁脸 / 多图合拍)</div>
           </div>
           <div class="ref-list" id="pImgRefList"></div>
           <div>
@@ -3786,8 +3786,8 @@
       <!-- 4 Playstyle Cards (2x2) -->
       <div>
         <div class="lbl" style="margin-bottom:8px;">
-          <span>勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）</span>
-          <button class="btn btn-sm" onclick="toggleAllPkgs()">全选全部功能</button>
+          <span id="mgrPkgTitle">勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）</span>
+          <button class="btn btn-sm" id="mgrAllPkgs" onclick="toggleAllPkgs()">全选全部功能</button>
         </div>
         <div class="pkg-grid" id="mgrPkgGrid"></div>
       </div>
@@ -3800,7 +3800,7 @@
           <div id="mgrIncompatBox" class="hidden" style="background:var(--red-s);border:1px solid var(--red-l);border-radius:9px;padding:10px;font-size:12px;color:var(--red);"></div>
           <div id="mgrCatalogList"></div>
           <!-- Local Quantizer -->
-          <div style="border-top:1px solid var(--line);padding-top:11px;display:flex;flex-direction:column;gap:8px;">
+          <div id="mgrQuantTools" style="border-top:1px solid var(--line);padding-top:11px;display:flex;flex-direction:column;gap:8px;">
             <div class="lbl" style="margin:0;"><span>本机 INT4 / NVFP4 压制（支持 DiT 主模型与 27G 文本编码器）</span></div>
             <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
               <select id="quantSrcSel" style="flex:2;min-width:200px;background:var(--surface);"></select>
@@ -4413,8 +4413,9 @@
             </tbody>
           </table>
           <ul>
-            <li><b>多图参考（1–9 张）</b>：使用 <code class="mono">&lt;Picture 1..N&gt;</code> 精准指代人物、服饰或场景参考，不要编造未上传序号；参考三视图或设定图时同样注明只生成单个统一角色。</li>
-            <li><b>局部重绘 / FaceFix</b>：该子模式自动选用 Ref2VA 底座，提示词只需描述遮罩区域重绘后的完成外观，并衔接周围光线、肤色与噪点颗粒；勾选 <code class="mono">--facefix</code> 时留空亦可自动精修面部。</li>
+            <li><b>多图参考（1–<span data-image-ref-limit>9</span> 张）</b>：使用 <code class="mono">&lt;Picture 1..N&gt;</code> 精准指代人物、服饰或场景参考，不要编造未上传序号；参考三视图或设定图时同样注明只生成单个统一角色。</li>
+            <li id="rocmImageGuide" class="hidden"><b>ROCm · H3 Image</b> 白色重绘，黑色保留，灰色渐变。关闭全图调色和 FaceFix。</li>
+            <li id="cudaImageGuide"><b>局部重绘 / FaceFix</b>：该子模式自动选用 Ref2VA 底座，提示词只需描述遮罩区域重绘后的完成外观，并衔接周围光线、肤色与噪点颗粒；勾选 <code class="mono">--facefix</code> 时留空亦可自动精修面部。</li>
             <li><b>CFG = 1.0 正向锁定</b>：生图同样遵循正向限定，避免使用 <code class="mono">no / never / without</code> 等否定词，直接正面写出干净背景与完整细节。</li>
           </ul>
         </div>
@@ -5349,10 +5350,17 @@ function rocmCanvas() {
   return rocmImageEngine() && appStatus?.env?.doctor?.capabilities?.inpaint === true;
 }
 
+function rocmImageFormats() {
+  const supported = appStatus?.env?.doctor?.capabilities?.dit_quant ?? ['w4a8','int8'];
+  return ['w4a8','int8'].filter(q => supported.includes(q));
+}
+function imageReferenceLimit() {
+  return rocmImageEngine() ? 4 : 9;
+}
 function rocmImageModels() {
-  const formats = appStatus?.env?.doctor?.capabilities?.dit_quant ?? ['w4a8','int8'];
+  const formats = rocmImageFormats();
   return (appStatus?.models?.available_dit || []).filter(d => d.role === 'image' && d.compatible !== false
-    && ['w4a8','int8'].includes(d.precision) && formats.includes(d.precision));
+    && formats.includes(d.precision));
 }
 
 function populateModelSelectors() {
@@ -5666,6 +5674,9 @@ function updateImgEngineBadge() {
   const rocm = rocmImageEngine();
   const native = isInpaint && rocmCanvas();
   const unavailable = isInpaint && rocm && !native;
+  document.getElementById('rocmImageGuide')?.classList.toggle('hidden', !rocm);
+  document.getElementById('cudaImageGuide')?.classList.toggle('hidden', rocm);
+  document.querySelectorAll('[data-image-ref-limit]').forEach(el => el.textContent = String(imageReferenceLimit()));
   document.querySelectorAll('#bImgSubSeg [data-val="inpaint"], #pImgSubSeg [data-val="inpaint"]').forEach(btn => {
     btn.disabled = rocm && !rocmCanvas();
     btn.textContent = rocm ? '局部重绘' : '局部重绘 / FaceFix';
@@ -5758,7 +5769,7 @@ function renderProRail() {
     ],
     image: [
       ['01', '生图底座', 'H3-Image · 2D VAE', 'pi-1'],
-      ['02', '画面与参考图', 'AI写词 · 1–9张合拍', 'pi-2'],
+      ['02', '画面与参考图', `AI写词 · 1–${imageReferenceLimit()}张合拍`, 'pi-2'],
       ['03', '像素与采样', '4K/5K · 步数 · 种子', 'pi-3'],
       ['04', '高清超分', 'RelayVSR · SeedVR2 · 直出', 'pi-4']
     ],
@@ -7903,7 +7914,8 @@ function applyUploadedFile(target, d) {
     refmodDraftRefs.push({ path: d.path, url: d.url, name: d.orig_name, media_type: d.media_type });
     renderRefmodDraftList();
   } else if (target === 'imgRef') {
-    if (state.image.refs.length < 9) state.image.refs.push({ path: d.path, url: d.url, name: d.orig_name });
+    if (state.image.refs.length >= imageReferenceLimit()) return toast(`最多支持 ${imageReferenceLimit()} 张参考图片`);
+    state.image.refs.push({ path: d.path, url: d.url, name: d.orig_name });
     renderImgRefList();
   } else if (target === 'vidControl') {
     state.video.controlMedia = d.path; state.video.controlName = d.orig_name;
@@ -9197,7 +9209,7 @@ function fillVidTemplate() {
 }
 function fillImgTemplate() {
   const sub = state.image.submode || 'standard';
-  const refsN = Array.isArray(state.image.refs) ? Math.min(9, state.image.refs.length) : 0;
+  const refsN = Array.isArray(state.image.refs) ? Math.min(imageReferenceLimit(), state.image.refs.length) : 0;
   if (sub === 'inpaint' && state.image.facefix) {
     syncImgField('prompt', 'Restore sharp natural facial features, clear eyes, and authentic skin pores inside the masked area, seamlessly matching the surrounding skin tone, directional lighting, and subtle film grain.');
     return;
@@ -12199,17 +12211,24 @@ function renderModelManager() {
   }
 
   // Precision options: 50-series gets NVFP4/INT4/INT8; 30/40-series gets INT4/INT8 (INT8 NEVER locked out!)
-  const opts = doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []);
+  const rocm = rocmImageEngine();
+  const opts = rocm ? rocmImageFormats() : (doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []));
+  const selectedPkgs = rocm ? new Set(['image']) : mgrPkgs;
+  document.getElementById('mgrAllPkgs').classList.toggle('hidden', rocm);
+  document.getElementById('mgrQuantTools').classList.toggle('hidden', rocm);
+  document.getElementById('mgrPkgTitle').textContent = rocm ? 'H3 Image · Qwen3-VL INT8 · FP16 VAE' : '勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）';
+  document.getElementById('mgrDetailsSum').textContent = rocm ? 'ROCm · H3 Image' : '展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具';
   if (opts.length && !opts.includes(mgrPrec)) mgrPrec = opts[0];
 
   const hwBox = document.getElementById('mgrHwBox');
   hwBox.className = 'hw-box' + (!doc.cc_supported ? ' err' : (vram > 0 && vram <= 12 ? ' warn' : ''));
   const tVer = doc.tela_version ? ` · tela ${doc.tela_version}` : '';
-  const tkTag = doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '';
+  const arch = rocm ? `ROCm ${doc.gpu_arch || ''}` : `sm_${cc || '?'}`;
+  const tkTag = !rocm && doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '';
   const devTag = gpus.length > 1 ? `GPU #${activeDev} · ` : '';
-  document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · sm_${cc || '?'}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
+  document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · ${arch}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
   const isTuringCard = doc.cc_supported && cc >= 75 && cc < 86;
-  document.getElementById('mgrHwDesc').textContent = !doc.cc_supported
+  document.getElementById('mgrHwDesc').textContent = rocm ? 'H3 Image · ' + opts.join(' / ').toUpperCase() : !doc.cc_supported
     ? '官方 Tela 预编译包仅支持 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 tela.exe v0.5.20+。'
     : (isTuringCard
         ? 'Turing 架构 (sm_75)：tela v0.5.20+ 源码已支持编译运行，但 GitHub 官方发布包仅含 sm_86/89/120。'
@@ -12217,14 +12236,17 @@ function renderModelManager() {
             ? 'RTX 50 系 Blackwell 架构：首选原生 NVFP4 (12.8G)，也支持 21G 魔搭直连原版 INT8 全块常驻。'
             : '支持 Tela 50 层按块流式：推荐轻量 INT4 (11.8G)，若需魔搭阿里云直连或原版画质也可自选 21G INT8！'));
 
-  const lbls = { nvfp4: 'NVFP4 (50系首选)', int4: 'INT4 轻量通用', int8: 'INT8 原版(魔搭)' };
+  const lbls = rocm ? {w4a8:'W4A8', int8:'INT8 ConvRot'} : { nvfp4: 'NVFP4 (50系首选)', int4: 'INT4 轻量通用', int8: 'INT8 原版(魔搭)' };
   document.getElementById('mgrPrecSeg').innerHTML = opts.map(o =>
     `<button class="seg-item ${mgrPrec === o ? 'active' : ''}" onclick="mgrPrec='${o}';renderModelManager()">${lbls[o]}</button>`
   ).join('');
 
   // Honest real-hardware OOM guidance
   const note = document.getElementById('mgrOomNote');
-  if (!doc.cc_supported) {
+  if (rocm) {
+    note.className = 'oom-bar';
+    note.textContent = '请关联本地 H3 Image 底座目录，下载仅包含缺少的文本编码器和图像 VAE。';
+  } else if (!doc.cc_supported) {
     note.className = 'oom-bar err';
     note.innerHTML = '<b>架构不兼容</b>：需 RTX 3060 及以上显卡。';
   } else {
@@ -12265,7 +12287,7 @@ function renderModelManager() {
   const telaVerTxt = document.getElementById('mgrTelaVerTxt');
   const tCaps = doc.tela_caps || {};
   if (telaVerBox && telaVerTxt) {
-    const showUpgrade = !!tCaps.needs_upgrade && !!doc.tela_version;
+    const showUpgrade = !rocm && !!tCaps.needs_upgrade && !!doc.tela_version;
     telaVerBox.classList.toggle('hidden', !showUpgrade);
     if (showUpgrade) {
       telaVerTxt.textContent = `当前本机引擎为 tela ${doc.tela_version}，建议升级 bin/tela.exe 至最佳兼容版 v${tCaps.best_version || tCaps.recommended_version || '0.5.1'} 以解锁 4-bit Qwen3-VL、多视频合拍、局部重绘、RefMod 与故事板。`;
@@ -12293,8 +12315,8 @@ function renderModelManager() {
   const catById = Object.fromEntries((m.catalog || []).map(c => [c.id, c]));
   const teNvfp4Ok = doc.is_blackwell || (!!tCaps.text_nvfp4_ampere && (doc.gpu_cc || 0) >= 86);
   const teId = (mgrPrec === 'nvfp4' && teNvfp4Ok) ? 'qwen3vl_nvfp4_awq' : (mgrPrec === 'int4' ? 'qwen3vl_int4' : 'qwen3vl_int8');
-  const coreIds = [teId, 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d'];
-  const pkgDefs = [
+  const coreIds = rocm ? ['qwen3vl_int8', 'image_vae_2d'] : [teId, 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d'];
+  const pkgDefs = rocm ? [{id:'image', title:'H3 Image', sub:`${mgrPrec.toUpperCase()} · 6-step PDD`, ids:[`dit_image_${mgrPrec}`]}] : [
     {
       id: 'swap', title: '视频换人 & 多参',
       sub: mgrPrec === 'nvfp4' ? 'Ref2VA NVFP4 + Pika 6步' : (mgrPrec === 'int8' ? 'Singularity v1.3 INT8 + Pika 6步' : 'Ref2VA INT4 + Pika 6步'),
@@ -12353,13 +12375,13 @@ function renderModelManager() {
   ];
 
   document.getElementById('mgrPkgGrid').innerHTML = pkgDefs.map(p => {
-    const on = mgrPkgs.has(p.id);
+    const on = selectedPkgs.has(p.id);
     const isAddonPkg = p.id.startsWith('upscale_') || p.id.startsWith('latent_upscaler') || p.id === 'controlnet_v2';
     const pkgIds = isAddonPkg ? p.ids : [...coreIds, ...p.ids];
     const allInst = pkgIds.every(id => catById[id]?.installed);
     const missGb = pkgIds.reduce((a, id) => a + (catById[id]?.installed ? 0 : (catById[id]?.size_gb || 0)), 0);
     return `
-      <div class="pkg ${on ? 'on' : ''}" onclick="togglePkg('${p.id}')">
+      <div class="pkg ${on ? 'on' : ''}" ${rocm ? '' : `onclick="togglePkg('${p.id}')"`}>
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong style="font-size:13.5px;">${p.title}</strong>
           <span class="badge ${allInst ? 'b-green' : (on ? 'b-blue' : '')}">${allInst ? '文件已齐' : (on ? '已选' : '未选')}</span>
@@ -12370,14 +12392,17 @@ function renderModelManager() {
   }).join('');
 
   // Total pending GB
-  const hasBasePkg = ['swap', 'image', 'video', 'remake'].some(id => mgrPkgs.has(id));
+  const hasBasePkg = ['swap', 'image', 'video', 'remake'].some(id => selectedPkgs.has(id));
   const wantIds = new Set(hasBasePkg ? coreIds : []);
-  pkgDefs.forEach(p => { if (mgrPkgs.has(p.id)) p.ids.forEach(id => wantIds.add(id)); });
-  const missingList = [...wantIds].filter(id => catById[id] && !catById[id].installed);
+  pkgDefs.forEach(p => { if (selectedPkgs.has(p.id)) p.ids.forEach(id => wantIds.add(id)); });
+  const localOnly = id => ['dit_image_w4a8','dit_image_int8'].includes(id);
+  const missing = [...wantIds].filter(id => catById[id] && !catById[id].installed);
+  const missingList = missing.filter(id => !localOnly(id));
   const totalGb = missingList.reduce((a, id) => a + (catById[id]?.size_gb || 0), 0);
   document.getElementById('mgrDlTotal').textContent = totalGb.toFixed(1) + ' GB';
   document.getElementById('mgrDlCount').textContent = missingList.length ? `共 ${missingList.length} 个未安装文件（支持断点续传与防残缺校验）` : '所选组合已全部就绪！';
-  document.getElementById('mgrDlBtn').disabled = !doc.cc_supported || missingList.length === 0;
+  if (missing.some(localOnly)) document.getElementById('mgrDlCount').textContent = '请关联本地 H3 Image 底座目录';
+  document.getElementById('mgrDlBtn').disabled = !doc.cc_supported || opts.length === 0 || missingList.length === 0;
 
   // Incompatible files box
   const inc = m.incompatible_dit || [];
@@ -12390,8 +12415,8 @@ function renderModelManager() {
 
   // Full catalog list: sort current bundle required models to top & auto-expand when missing (#14)
   const detailsFold = document.getElementById('mgrDetailsFold');
-  if (detailsFold && missingList.length > 0) detailsFold.open = true;
-  const sortedCat = [...(m.catalog || [])].sort((a, b) => {
+  if (detailsFold && missing.length > 0) detailsFold.open = true;
+  const sortedCat = (m.catalog || []).filter(c => !rocm || wantIds.has(c.id) || c.installed).sort((a, b) => {
     const ar = wantIds.has(a.id) ? 0 : 1;
     const br = wantIds.has(b.id) ? 0 : 1;
     if (ar !== br) return ar - br;
@@ -12411,7 +12436,7 @@ function renderModelManager() {
         <div><b>${esc(c.name)}</b> ${isReq ? '<span class="badge b-amber">本组合必需</span> ' : ''}<span class="badge ${c.installed ? 'b-green' : 'b-blue'}">${esc(label)}</span></div>
         <div class="sub mono" style="overflow:hidden;text-overflow:ellipsis;">${esc(c.category)}/${esc(c.filename)} · ${c.size_gb} GB</div>
       </div>
-      ${c.installed || dlActive ? '' : `<button class="btn btn-sm" onclick="downloadSingleModel('${esc(c.id)}')">单独下载</button>`}
+      ${c.installed || dlActive || localOnly(c.id) ? '' : `<button class="btn btn-sm" onclick="downloadSingleModel('${esc(c.id)}')">单独下载</button>`}
     </div>`;
   }).join('');
 
@@ -12575,7 +12600,7 @@ async function downloadSelectedBundle() {
   try {
     const res = await apiJson('/api/download-bundle', {
       method: 'POST',
-      body: JSON.stringify({ path, precision: mgrPrec, playstyles: [...mgrPkgs] })
+      body: JSON.stringify({ path, precision: mgrPrec, playstyles: rocmImageEngine() ? ['image'] : [...mgrPkgs] })
     });
     closeModal('modelsModal');
     startTaskWatch();
