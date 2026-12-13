@@ -2446,6 +2446,7 @@ class TaskManager:
                     merged_env[k] = v
 
         exec_cmd, staged_files = _stage_tela_cmd_for_windows(cmd)
+        stream = None
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             if capture_tela_hud:
@@ -2534,12 +2535,12 @@ class TaskManager:
 
             rc = proc.wait()
             self.log(f"[EXIT] 子进程退出码: {rc}")
-            with self.lock:
-                self.proc = None
             return rc
         finally:
             with self.lock:
                 self.proc = None
+            if stream is not None:
+                stream.close()
             for sf in staged_files:
                 try:
                     sf.unlink(missing_ok=True)

@@ -45,6 +45,7 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 | `studio/static/index.html` 和 `studio/static/locales/` | 根据引擎能力控制图像选项、模型列表、设备提示和重绘说明，补充三语词条。 |
 | `tests/test_rocm_image.py` 和 `tests/i18n.test.cjs` | 覆盖引擎切换、模型选择、有序参考图、重绘参数及历史任务恢复。 |
 | `requirements.txt` | 列出上游界面已经使用的 Pillow 和 NumPy。 |
+| `tests/test_hud_and_gallery.py` | 验证普通日志与 ANSI 预览任务结束后释放子进程输出流。 |
 | `tests/test_v051_features.py` 和 `tests/test_v0520_adaptation.py` | 在不同平台隔离 Windows 路径、8.3 文件名和队列测试的可执行文件依赖。 |
 | `tests/test_encoding_gbk_utf8.py` | 对 ROCm 版本跳过依赖上游视频故事板后端的检查。 |
 | `README.md`、`README.zh-CN.md` | 添加分支说明和本页链接。 |

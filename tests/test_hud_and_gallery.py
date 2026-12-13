@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 
@@ -13,6 +14,19 @@ from studio import app as studio_app
 
 
 class TelaHudAndGalleryTests(unittest.TestCase):
+    def test_command_output_is_closed_for_text_and_ansi_preview(self):
+        manager = studio_app.TaskManager()
+        for capture in (False, True):
+            with self.subTest(capture=capture), patch.object(studio_app.subprocess, "Popen") as popen, \
+                 patch.object(studio_app, "inject_nvidia_cuda_paths"), patch.object(manager, "log"):
+                output = io.BytesIO(b"Step 6/6\r\n") if capture else io.StringIO("Done\n")
+                proc = Mock(stdout=output)
+                proc.wait.return_value = 0
+                popen.return_value = proc
+                self.assertEqual(manager.run_cmd(["tela.exe", "render"], capture_tela_hud=capture), 0)
+                self.assertTrue(output.closed)
+                self.assertIsNone(manager.proc)
+
     def test_hud_parser_preserves_truecolor_frames_across_inplace_row_patches_and_redraws(self):
         hud_frames: list[list[str]] = []
         statuses: list[str] = []
