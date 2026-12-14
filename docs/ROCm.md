@@ -33,6 +33,15 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 - 任务执行时手动释放返回 409。停止任务会结束对应子进程，下一项自动重新加载。失败的请求不会自动重发。
 - `GET /api/rocm/session` 返回上一次任务的耗时、命中数和驻留字节数。`POST /api/rocm/session/free` 只关闭本实例启动的空闲进程。原始图片与模型文件保持原位。
 
+### 连续生成回归
+
+在单独的本机 Studio 测试目录启动服务，模型和 GPU 已就绪时，在同一目录的 Studio 界面环境执行以下命令。将端口替换为本次临时实例端口。测试会提交 9 张图，写入本机画廊和历史，最后释放该会话。无需提供图片或修改现有权重。测试包含种子复现、双图顺序、重绘保护和重新加载，需为主机缓存保留至少 2 GiB。
+
+```powershell
+$env:STUDIO_ROCM_TEST_PORT = '17864'
+python -m unittest discover -s tests -p test_rocm_generation.py -v
+```
+
 ## 静帧局部重绘
 
 在简易或专业模式中选择「生图 → 局部重绘」。当 `doctor` 同时报告 `backend=rocm` 和 `capabilities.inpaint=true` 时，Studio 使用 H3 Image，将底图传入 `--canvas`，附加的 0–4 张参考图按顺序传入 `--ref`。旧版 ROCm 引擎需要先更新。CUDA 版本沿用 Ref2VA 与 Pika 流程。
@@ -49,6 +58,7 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 | 文件 | 改动 |
 |---|---|
 | `studio/app.py` | 检测 ROCm 版本标记，读取引擎声明的能力，识别 AMD 显存，选择图像权重并生成相应命令。 |
+| `tests/test_rocm_generation.py` | 通过独立 Studio 实例执行真实队列与画廊回归。 |
 | `studio/rocm_session.py` 与 `tests/test_rocm_session.py` | 管理本机推理子进程，验证复用、取消、异常恢复、空闲退出和手动释放。 |
 | `studio/model_registry.py` | 添加本地图像 INT8、W4A8 模型条目，区分 W4A8 与其他 INT4 布局。 |
 | `studio/static/index.html` 和 `studio/static/locales/` | 根据引擎能力控制图像选项、模型列表、设备提示和重绘说明，补充三语词条。 |
