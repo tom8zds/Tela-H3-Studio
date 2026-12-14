@@ -100,6 +100,20 @@ class RocmVideoTests(unittest.TestCase):
         self.scan['available_dit']=[self.scan['available_dit'][-1]]
         self.assertFalse(self.plan(video_submode='multiref',ref_items=['ref.png'])['ok'])
 
+    def test_visual_video_reference_gating_and_size_only_payload(self):
+        self.doc['capabilities'].update(reference_to_video=True, video_reference_files=True)
+        p=self.plan(video_submode='multiref',ref_items=['guide.mp4','blue.png'])
+        self.assertTrue(p['ok'],p['conflicts'])
+        self.assertEqual(p['effective']['reference_videos'],1)
+        self.assertIn('--ffprobe',p['cmd'])
+        self.assertEqual([p['cmd'][i+1] for i,k in enumerate(p['cmd']) if k=='--ref'],['guide.mp4:0.23mp','blue.png:match'])
+        self.assertFalse(self.plan(video_submode='multiref',ref_items=['a.mp4','b.mp4'])['ok'])
+        self.assertFalse(self.plan(video_submode='multiref',ref_items=['guide.mp4'],audio_mode='forced')['ok'])
+        self.assertEqual(studio._rocm_output_size(studio.VideoGenReq(size='256x256')), '256x256')
+        self.assertEqual(self.plan(aspect='16:9',mp='0.98',size='256x256')['effective']['size'],'256x256')
+        self.assertFalse(self.plan(aspect='16:9',mp='0.98',size='bad')['ok'])
+        self.assertEqual(self.plan(aspect='16:9',mp='0.98',size='')['effective']['size'],'1312x736')
+
     def test_detect_mixed_roots(self):
         with tempfile.TemporaryDirectory() as root:
             p=Path(root)/'minimax-h3-ref2va-int4.safetensors'

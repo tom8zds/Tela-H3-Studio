@@ -5386,7 +5386,11 @@ function rocmT2V() {
   const caps = appStatus?.env?.doctor?.capabilities;
   return rocmImageEngine() && caps?.video === true && caps?.text_to_video === true;
 }
+function rocmVideoGuide() {
+  return rocmT2V() && appStatus?.env?.doctor?.capabilities?.video_reference_files === true;
+}
 function rocmVideoHint(sub) {
+  if (sub === 'multiref' && rocmVideoGuide()) return 'Ref2VA · 9 张图片和 1 段视频以内。<Video 1> 仅参考画面，输出音频可选生成或静音。';
   if (sub === 'multiref') return 'Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。';
   if (sub === 'fl2va') return 'FL2VA · 可单独上传首帧、尾帧，或同时上传两张。图片按目标画幅居中裁切。';
   return appStatus?.env?.doctor?.capabilities?.image_to_video
@@ -5406,7 +5410,7 @@ function setRocmVideoControls(initial) {
   for (const box of document.querySelectorAll('#bv-multi-box .drop,#pv-multi-box .drop')) {
     const label = box.firstElementChild;
     if (!label.dataset.original) label.dataset.original = label.textContent;
-    label.textContent = active ? '+ 添加参考图片（最多 9 张）' : label.dataset.original;
+    label.textContent = rocmVideoGuide() ? '+ 添加参考图片或视频' : active ? '+ 添加参考图片（最多 9 张）' : label.dataset.original;
     box.querySelector('.sub')?.classList.toggle('hidden',active);
   }
   const sound = !!appStatus?.env?.doctor?.capabilities?.video_audio;
@@ -7750,6 +7754,7 @@ function pickFile(target) {
   else if (target === 'vidMask') inp.accept = 'image/*,video/*';
   else if (target === 'vidAudio') inp.accept = '.wav,.mp3,.m4a,.flac,.ogg,audio/*';
   else if (target === 'upscaleInput' || target === 'vidControl' || target === 'swapControl') inp.accept = 'image/*,video/*';
+  else if (rocmVideoGuide() && target === 'vidMulti') inp.accept = '.png,.jpg,.jpeg,.webp,.mp4,.mov,.mkv,.webm,.avi';
   else if (rocmT2V() && ['vidSingle','vidFirst','vidLast','vidMulti'].includes(target)) inp.accept = '.png,.jpg,.jpeg,.webp';
   else if (target === 'vidMulti' || target === 'refmodSrc' || isShotRm) inp.accept = 'image/*,video/*,.wav,.mp3,.m4a,.flac,.ogg';
   else inp.accept = 'image/*';
@@ -7774,6 +7779,7 @@ function classifyDroppedFile(f) {
 
 function acceptDroppedFile(target, f) {
   const kind = classifyDroppedFile(f);
+  if (rocmVideoGuide() && target === 'vidMulti' && /\.(mp4|mov|mkv|webm|avi)$/i.test(f.name || '')) return '';
   if (rocmT2V() && ['vidSingle','vidFirst','vidLast','vidMulti'].includes(target)) return /\.(png|jpe?g|webp)$/i.test(f.name || '') ? '' : '请选择 PNG、JPEG 或 WebP 图片。';
   if (target === 'comfyJson') return kind === 'json' ? '' : '请拖入工作流配置文件';
   if (target === 'swapVid' || target === 'vidCanvas' || target === 'vidDetectCuts') return kind === 'video' ? '' : '该上传框仅支持视频文件';
@@ -7949,6 +7955,7 @@ function applyUploadedFile(target, d) {
     if (d.media_type === 'image' && imgCount >= 9) {
       toast('多参模式最多支持 9 张参考图片'); return;
     }
+    if (rocmT2V() && d.media_type === 'video' && (!rocmVideoGuide() || vidCount >= 1)) {toast('当前模式最多使用一段参考视频。'); return;}
     if (d.media_type === 'video' && vidCount >= 16) {
       toast('多视频参考上限为 16 个视频'); return;
     }

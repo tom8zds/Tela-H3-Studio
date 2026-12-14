@@ -7052,16 +7052,25 @@ def _rocm_video_inputs(req: 'VideoGenReq', caps: dict[str, Any], preview: bool, 
         require(caps.get('reference_to_video') is True, 'rocm_reference_video', '请更新支持 Ref2VA 图片参考的 ROCm 引擎。')
         limit = caps.get('video_max_reference_images')
         limit = min(limit, 9) if type(limit) is int and limit > 0 else 9
-        require(not (first or last or single) and 1 <= len(req.ref_items) <= limit,
-                'rocm_video_ref_count', f'Ref2VA 需要 1–{limit} 张有序图片，不能混用首尾帧。')
+        guides = sum(_is_video_path(v) for v in req.ref_items)
+        files_supported = caps.get('video_reference_files') is True
+        require(not (first or last or single) and bool(req.ref_items) and len(req.ref_items) - guides <= limit
+                and guides <= int(files_supported), 'rocm_video_ref_count',
+                f'Ref2VA 最多接受 {limit} 张参考图' + ('和 1 段视觉参考视频。' if files_supported else '，当前引擎不支持参考视频。'))
         for spec in req.ref_items:
             item = _parse_ref_item_modifiers(spec)
-            size = item['size_spec'] or 'match'
+            path = item['path']
+            video = _is_video_path(path)
+            size = item['size_spec'] or ('0.23mp' if video else 'match')
             valid_size = (size == 'match' or (size.endswith('mp') and _positive_video_area(size[:-2])) or
                           bool(re.fullmatch(r'[1-9]\d{0,3}x[1-9]\d{0,3}', size)))
-            require(image(item['path']) and not any((item['win_spec'], item['size_conflict'], item['prompt_only'])) and valid_size,
-                    'rocm_video_ref_format', 'Ref2VA 仅支持 PNG、JPEG、WebP 图片。尺寸可选 match、像素面积或宽高，暂不支持分窗或纯语义参考。')
-            flags += ['--ref', _format_ref_spec_with_modifiers(item['path'], size_spec=size)]
+            if video:
+                valid = files_supported and not path.startswith('--') and (preview or Path(path).is_file())
+            else:
+                valid = image(path)
+            require(valid and not any((item['win_spec'], item['size_conflict'], item['prompt_only'])) and valid_size,
+                    'rocm_video_ref_format', '参考素材或尺寸无效。暂不支持音频文件、分窗或纯语义参考。')
+            flags += ['--ref', _format_ref_spec_with_modifiers(path, size_spec=size)]
         return 'ref2va', flags, 'Ref2VA'
     if mode == 'fl2va':
         require(caps.get('video_keyframes') is True, 'rocm_video_keyframes', '请更新支持 FL2VA 首尾帧的 ROCm 引擎。')
@@ -7086,6 +7095,12 @@ def _positive_video_area(value: str) -> bool:
     except ValueError:
         return False
     return math.isfinite(number) and number > 0
+
+
+def _rocm_output_size(req: 'VideoGenReq') -> str:
+    # Browser presets submit an empty size. API users may supply only size,
+    # leaving the Pydantic defaults for aspect and mp in place.
+    return (_parse_custom_size(req.size, min_side=256, max_side=2560) if req.size else '') or resolve_video_size(req.aspect, req.mp, req.size)
 
 
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
@@ -7133,8 +7148,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     except ValueError as exc:
         require(False, 'rocm_video_seconds', str(exc))
         frames = 0
-    size = resolve_video_size(req.aspect, req.mp, req.size)
-    if req.aspect == 'custom':
+    size = _rocm_output_size(req)
+    if req.size or req.aspect == 'custom' or req.mp == 'custom':
         require(bool(_parse_custom_size(req.size, min_side=256, max_side=2560)), 'rocm_video_size', '自定义尺寸需填写宽和高。')
     w,h = map(int,size.split('x'))
     padded, _ = _calc_h3_tail_pad_frames(frames)
@@ -7172,6 +7187,11 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler','euler','--steps',str(steps),
             '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
+    guide_count = sum(_is_video_path(v) for v in req.ref_items)
+    if guide_count:
+        ffprobe = find_tool('ffprobe')
+        require(ffprobe, 'rocm_video_ffprobe', '视频参考需要 ffprobe 读取画幅和方向。')
+        cmd += ['--ffprobe', str(ffprobe or 'ffprobe')]
     cmd += visual_flags
     if caps.get('video_preview'):
         cmd += ['--preview', 'on']
@@ -7190,7 +7210,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['-o',output]
     summary = f'ROCm · {workflow} · {frames} 帧 · {padded} 帧采样 · 至少 {rows} 行 · Euler {steps} 步 · {budget or "VRAM auto"}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
-               lora='none',video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,
+               lora='none',video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
                size=size,frames=frames,padded_frames=padded,steps=steps,
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
                gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
@@ -15527,7 +15547,7 @@ def _worker_gen_video(
     actual_seed = _resolve_runtime_seed(raw_req_seed)
     run_req = req.model_copy(update={"seed": actual_seed}) if actual_seed != raw_req_seed else req
 
-    target_size = resolve_video_size(req.aspect, req.mp, req.size)
+    target_size = _rocm_output_size(req) if doc.get("backend") == "rocm" else resolve_video_size(req.aspect, req.mp, req.size)
     frames = _rocm_video_frames(req.seconds) if doc.get("backend") == "rocm" else seconds_to_h3_frames(req.seconds)
     sec_tag = f"{req.seconds:g}"
     ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
@@ -15808,7 +15828,8 @@ def _worker_gen_video(
     if doc.get("backend") == "rocm":
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
                           steps=eff["steps"], shift=eff["shift"], fps=24,
-                          rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0))
+                          rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0),
+                          reference_videos=eff.get("reference_videos", 0))
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
