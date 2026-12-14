@@ -4611,5 +4611,20 @@
   "请放入": "please place",
   "请确保导入文本": "make sure imported text",
   "运行时不可用": "runtime unavailable",
-  "非上游": "not upstream"
+  "非上游": "not upstream",
+  "上传首帧生成视频": "Upload a starting frame",
+  "可单独上传首帧": "Upload the starting frame",
+  "图片按目标画幅居中裁切": "Images are center-cropped to the output aspect ratio",
+  "张图片": " images",
+  "或同时上传两张": "or both frames",
+  "指定主体": "to identify each subject",
+  "按顺序使用": "in order, using",
+  "支持生成声音或静音": "Choose generated audio or mute",
+  "添加参考图片": "Add reference images",
+  "留空使用文字": "leave blank for text only",
+  "Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。": "Ref2VA · Use 1–9 images. Refer to them in order as <Picture 1>, <Picture 2>, etc.",
+  "FL2VA · 可单独上传首帧、尾帧，或同时上传两张。图片按目标画幅居中裁切。": "FL2VA · Upload a starting frame, an ending frame, or both. Images are center-cropped to the output aspect ratio.",
+  "FL2VA · 上传首帧生成视频，留空使用文字。支持生成声音或静音。": "FL2VA · Upload a starting frame or leave blank for text only. Choose generated audio or mute.",
+  "+ 添加参考图片（最多 9 张）": "+ Add reference images (up to 9)",
+  "请选择 PNG、JPEG 或 WebP 图片。": "Choose a PNG, JPEG or WebP image."
 }

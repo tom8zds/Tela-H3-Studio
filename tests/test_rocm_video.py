@@ -65,6 +65,41 @@ class RocmVideoTests(unittest.TestCase):
         self.doc['capabilities']['video']=False
         self.assertFalse(self.plan()['ok'])
 
+    def test_conditioned_plans_route_models_and_preserve_order(self):
+        self.doc['capabilities'].update(image_to_video=True, video_keyframes=True, reference_to_video=True,
+                                        video_max_reference_images=9)
+        cases = [
+            (dict(ref_image='开场.png'), 'I2VA', 'fl2va', ['--first-frame', '开场.png']),
+            (dict(video_submode='fl2va', last_frame='end.png'), 'L2VA', 'fl2va', ['--last-frame', 'end.png']),
+            (dict(video_submode='fl2va', first_frame='begin.png', last_frame='end.png'), 'FL2VA', 'fl2va',
+                ['--first-frame', 'begin.png', '--last-frame', 'end.png']),
+            (dict(video_submode='multiref', ref_items=['b.png', 'a.jpg:0.28mp']), 'Ref2VA', 'ref2va',
+                ['--ref','b.png:match','--ref','a.jpg:0.28mp']),
+        ]
+        for args, workflow, role, expected in cases:
+            with self.subTest(workflow=workflow):
+                p=self.plan(**args)
+                self.assertTrue(p['ok'],p['conflicts'])
+                self.assertEqual(p['effective']['rocm_workflow'],workflow)
+                self.assertEqual(p['effective']['ckpt_role'],role)
+                pos=p['cmd'].index(expected[0])
+                self.assertEqual(p['cmd'][pos:pos+len(expected)],expected)
+                self.assertEqual(p['effective']['visual_inputs'],len(expected)//2)
+                self.assertEqual(p['effective']['video_submode'],args.get('video_submode','standard'))
+                self.assertFalse(self.plan(**args, checkpoint='ref2va' if role=='fl2va' else 'fl2va')['ok'])
+
+    def test_conditioned_workflows_never_silently_fall_back(self):
+        self.doc['capabilities'].update(image_to_video=True,video_keyframes=True,reference_to_video=True)
+        for args in [dict(video_submode='fl2va'), dict(video_submode='multiref'),
+                     dict(ref_image='x.mp4'),dict(ref_image='a.png',first_frame='x.png'),
+                     dict(video_submode='multiref',ref_items=['a.png']*10),
+                     dict(video_submode='fl2va',last_frame='a.png',ref_items=['b.png'])]:
+            self.assertFalse(self.plan(**args)['ok'],args)
+        for invalid in ['v.mp4','a.wav','a.jpg:prompt','a.png:max','a.png:w0','a.png:0mp','a.png:0x128','a.png:match:0.5mp']:
+            self.assertFalse(self.plan(video_submode='multiref',ref_items=[invalid])['ok'],invalid)
+        self.scan['available_dit']=[self.scan['available_dit'][-1]]
+        self.assertFalse(self.plan(video_submode='multiref',ref_items=['ref.png'])['ok'])
+
     def test_detect_mixed_roots(self):
         with tempfile.TemporaryDirectory() as root:
             p=Path(root)/'minimax-h3-ref2va-int4.safetensors'

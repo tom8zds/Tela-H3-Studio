@@ -7037,9 +7037,60 @@ def _rocm_video_frames(seconds: float) -> int:
     return math.floor(seconds * 24 + 0.5)
 
 
+def _rocm_video_inputs(req: 'VideoGenReq', caps: dict[str, Any], preview: bool, require) -> tuple[str, list[str], str]:
+    """Resolve standard I2V, temporal anchors and ordered reference sheets separately."""
+    mode = req.video_submode
+    single, first, last = (v.strip() for v in (req.ref_image, req.first_frame, req.last_frame))
+    require(mode in ('standard', 'fl2va', 'multiref') and not any((req.canvas_path, req.mask_path,
+            req.facefix, req.shots, req.refmods, req.audio_file, req.control_media)),
+            'rocm_video_input', '当前 ROCm 视频支持文字、首尾帧或多张参考图片。请移除其他输入。')
+    flags = []
+    def image(path):
+        return (bool(path) and not path.startswith('--') and Path(path).suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp')
+                and (preview or Path(path).is_file()))
+    if mode == 'multiref':
+        require(caps.get('reference_to_video') is True, 'rocm_reference_video', '请更新支持 Ref2VA 图片参考的 ROCm 引擎。')
+        limit = caps.get('video_max_reference_images')
+        limit = min(limit, 9) if type(limit) is int and limit > 0 else 9
+        require(not (first or last or single) and 1 <= len(req.ref_items) <= limit,
+                'rocm_video_ref_count', f'Ref2VA 需要 1–{limit} 张有序图片，不能混用首尾帧。')
+        for spec in req.ref_items:
+            item = _parse_ref_item_modifiers(spec)
+            size = item['size_spec'] or 'match'
+            valid_size = (size == 'match' or (size.endswith('mp') and _positive_video_area(size[:-2])) or
+                          bool(re.fullmatch(r'[1-9]\d{0,3}x[1-9]\d{0,3}', size)))
+            require(image(item['path']) and not any((item['win_spec'], item['size_conflict'], item['prompt_only'])) and valid_size,
+                    'rocm_video_ref_format', 'Ref2VA 仅支持 PNG、JPEG、WebP 图片。尺寸可选 match、像素面积或宽高，暂不支持分窗或纯语义参考。')
+            flags += ['--ref', _format_ref_spec_with_modifiers(item['path'], size_spec=size)]
+        return 'ref2va', flags, 'Ref2VA'
+    if mode == 'fl2va':
+        require(caps.get('video_keyframes') is True, 'rocm_video_keyframes', '请更新支持 FL2VA 首尾帧的 ROCm 引擎。')
+        require(bool(first or last) and not (single or req.ref_items), 'rocm_video_frame_input',
+                '请至少选择一张首帧或尾帧图，不要混用多参考图。')
+    else:
+        require(not (first or last or req.ref_items), 'rocm_video_mixed_inputs', '请切换到首尾帧或多参合拍模式。')
+        if not single:
+            return '', [], 'T2V'
+        require(caps.get('image_to_video') is True, 'rocm_image_to_video', '请更新支持图生视频的 ROCm 引擎。')
+        first = single
+    for flag, path in [('--first-frame', first), ('--last-frame', last)]:
+        if path:
+            require(image(path), 'rocm_video_keyframe_file', '首尾帧需要有效的 PNG、JPEG 或 WebP 图片。')
+            flags += [flag, path]
+    return 'fl2va', flags, 'FL2VA' if first and last else ('I2VA' if first else 'L2VA')
+
+
+def _positive_video_area(value: str) -> bool:
+    try:
+        number = float(value)
+    except ValueError:
+        return False
+    return math.isfinite(number) and number > 0
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
-    """Only emit flags implemented by the installed native text-to-video engine."""
+    """Only emit flags implemented by the installed native H3 video engine."""
     conflicts = []
     def require(ok, cid, detail):
         if not ok:
@@ -7048,9 +7099,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     caps = doc.get('capabilities') or {}
     require(caps.get('video') and caps.get('text_to_video'), 'rocm_video_missing', '请更新支持文生视频的 ROCm 引擎。')
     require(doc.get('hip_device_ok') is not False, 'rocm_device_missing', '未找到所选 HIP 设备。')
-    require(req.video_submode == 'standard' and not any((req.ref_image, req.ref_items, req.first_frame, req.last_frame,
-            req.canvas_path, req.mask_path, req.facefix, req.shots, req.refmods, req.audio_file, req.control_media)),
-            'rocm_text_only', '当前 ROCm 视频仅支持纯文字输入，请移除参考素材、遮罩和故事板。')
+    role, visual_flags, workflow = _rocm_video_inputs(req, caps, preview, require)
     require(req.audio_mode in ('none', 'generate', 'auto'), 'rocm_video_audio', '音频模式仅支持生成或静音。')
     audio = 'none' if req.audio_mode == 'none' else 'generate'
     require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
@@ -7061,12 +7110,12 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             and req.spark_mode in ('auto', 'off') and req.window_mode in ('auto', 'off') and '||' not in req.prompt,
             'rocm_video_sampling', '请选择 Euler、整段生成，关闭自定义 Sigmas、分窗、Spark 和步间缓存。')
     require(req.upscaler in ('', 'off') and req.latent_upscaler in ('', 'off') and req.color_match == 'off',
-            'rocm_video_post', '文生视频暂不支持串联超分、潜空间二采或全图调色。')
+            'rocm_video_post', 'ROCm 视频暂不支持串联超分、潜空间二采或全图调色。')
     require(req.dit_quant in ('auto', 'w4a8', 'int4') and req.attn_quant in ('auto','bf16')
             and req.vae_dec_quant in ('auto','int8') and req.cuda_graph in ('off','auto')
             and _normalize_text_quant(cfg.get('text_quant') or 'auto') in ('auto','int8'),
             'rocm_video_precision', '请选择分组 INT4 底座、INT8 文本塔和 INT8 视频 VAE。')
-    require(not req.extra_args.strip(), 'rocm_video_extra', 'ROCm 文生视频请使用已支持的表单参数。')
+    require(not req.extra_args.strip(), 'rocm_video_extra', 'ROCm 视频请使用已支持的表单参数。')
     require(preview or req.prompt.strip(), 'rocm_video_prompt', '请输入视频提示词。')
     require(0 <= req.steps <= 1000 and math.isfinite(req.cfg) and req.cfg >= 1 and
             ((req.cfg > 1) == bool(req.prompt_neg.strip())), 'rocm_video_cfg',
@@ -7090,6 +7139,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     w,h = map(int,size.split('x'))
     padded, _ = _calc_h3_tail_pad_frames(frames)
     rows = ((padded - 5) // 17 * 5 + 2) * (w // 32) * (h // 32) + 2 * ((padded * 5 + 1) // 3)
+    if role == 'fl2va':
+        rows += len(visual_flags) // 2 * (w // 32) * (h // 32)
     require(rows <= 65023, 'rocm_video_rows', '视频序列超过当前引擎容量，请降低尺寸或时长。')
     models = cfg.get('models_dir', '')
     scan = scan_models_directory(Path(models) if models else None, gpu_cc=0,
@@ -7098,10 +7149,12 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         if name in ('','auto'):
             return records[0] if records else {}
         return next((r for r in records if name in (r.get('filename'),r.get('abs_path'))), {})
-    dit = select(req.checkpoint, _rocm_video_dits(scan))
+    video_dits = [d for d in _rocm_video_dits(scan) if not role or d['role'] == role]
+    dit = select(req.checkpoint, video_dits)
     te = select(req.text_encoder, [x for x in scan.get('available_text_encoders', []) if x.get('precision') == 'int8'])
     catalog = {c['id']: c for c in scan.get('catalog', []) if c.get('installed')}
-    require(dit, 'rocm_video_dit', '需要已安装的 FL2VA 或 Ref2VA 分组 INT4 视频底座。')
+    needed = {'fl2va': 'FL2VA', 'ref2va': 'Ref2VA'}.get(role, 'FL2VA 或 Ref2VA')
+    require(dit, 'rocm_video_dit', f'{workflow} 需要已安装的 {needed} 分组 INT4 视频底座，建议选择自动。')
     require(te, 'rocm_video_text', '需要已安装的 Qwen3-VL INT8 文本编码器。')
     require('video_vae_int8' in catalog, 'rocm_video_vae', '需要 INT8 ConvRot 视频 VAE。')
     require(audio == 'none' or 'audio_vae_fp32' in catalog, 'rocm_audio_vae', '有声视频需要 FP32 音频 VAE。')
@@ -7119,6 +7172,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler','euler','--steps',str(steps),
             '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
+    cmd += visual_flags
     if caps.get('video_preview'):
         cmd += ['--preview', 'on']
     if req.cfg > 1:
@@ -7134,9 +7188,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         cmd += ['--vram-budget',budget]
     cmd += compute_ram_budget_flags(cfg, spill_dir_supported=False)
     cmd += ['-o',output]
-    summary = f'ROCm · {frames} 帧 · {padded} 帧采样 · {rows} 行 · Euler {steps} 步 · {budget or "VRAM auto"}'
+    summary = f'ROCm · {workflow} · {frames} 帧 · {padded} 帧采样 · 至少 {rows} 行 · Euler {steps} 步 · {budget or "VRAM auto"}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
-               lora='none',video_submode='standard',size=size,frames=frames,padded_frames=padded,steps=steps,
+               lora='none',video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,
+               size=size,frames=frames,padded_frames=padded,steps=steps,
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
                gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
     return dict(ok=not conflicts, cmd=cmd,cmd_display=_format_cmd_display(cmd),effective=eff,
@@ -15752,7 +15807,8 @@ def _worker_gen_video(
     meta_extra: dict[str, Any] = {}
     if doc.get("backend") == "rocm":
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
-                          steps=eff["steps"], shift=eff["shift"], fps=24)
+                          steps=eff["steps"], shift=eff["shift"], fps=24,
+                          rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0))
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
