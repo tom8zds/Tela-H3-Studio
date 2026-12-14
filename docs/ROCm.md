@@ -1,4 +1,4 @@
-# ROCm 图像引擎适配
+# ROCm 图像与视频引擎适配
 
 此分支在 [panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio) v0.4.14（`7f4cb79`）上开发。保留上游的版权声明与 [许可证](../LICENSE)。`main` 跟踪上游，AMD 适配在 `feat/rocm-engine` 独立维护。请使用 Git 管理这个副本，避免将上游发行包直接解压到已适配的目录。
 
@@ -21,9 +21,22 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 - 目前联调 H3 Image 静帧文生图、多参考图编辑和画布局部重绘，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
 - 模型可按各自的目录或绝对路径选择。若工作流同时发现不同架构或精度的权重，请检查命令预览中的实际文件路径，并与 `doctor` 的模型能力交叉核对。保留其他模型文件。
 - 从 512×512、六步 Euler、CFG 1、固定种子开始。普通图通过后再验证单图编辑和多图合成。参考图顺序与提示词中的 Picture 编号对应。
-- 目前 Rust 引擎没有提供视频、换人、FaceFix、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
+- 目前 Rust 引擎没有提供图生视频、首尾帧、视频重绘、换人、FaceFix、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
 
 在 ROCm 模式下，模型管家只推荐引擎支持的图像精度。W4A8 与 INT8 ConvRot 图像底座由用户关联本地目录，组合下载只包含缺少的 INT8 文本编码器和 2D 图像 VAE。目录中已有的其他权重仍会保留。下载图像模型不会触发 CUDA 或 FFmpeg 自动安装。视频、换人和超分在引擎尚未提供相应能力时会在入队前提示。
+
+## 文生视频
+
+当引擎报告 `capabilities.video=true` 和 `text_to_video=true` 时，选择「视频生成 → 文生视频」，输入镜头描述后提交。新打开页面时默认 256×256、1 秒，专业模式可修改尺寸、时长、种子和采样参数。优先使用 FL2VA 分组 INT4，也可手动选择 Ref2VA 的纯文本模式。请在已有模型目录中关联以下文件，另配置 Qwen 2.5 分词器和含 libx264、AAC 的 FFmpeg。
+
+| 用途 | 文件 |
+|---|---|
+| 基础视频底座 | `minimax-h3-fl2va-int4.safetensors` 或 `minimax-h3-ref2va-int4.safetensors` |
+| 文本塔 | `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` |
+| 视频解码 | `minimax_h3_video_vae_int8_convrot.safetensors` |
+| 生成音频 | `minimax_h3_audio_vae_fp32.safetensors`，静音可省略 |
+
+基础模型默认 Euler 25 步、偏移 `6/3`、CFG 1，不加载外部加速 LoRA。CFG 大于 1 时须填写负向提示词。视频按 24 fps 输出，内部向上补齐到 `5 + 17n` 帧，再裁至目标帧数。选择「AI 生成 32kHz 立体声」可同时生成音轨，静音仅导出画面。视频任务开始前释放本实例的图像常驻缓存，单个视频的多步采样期间按显存预算保留 DiT 块。使用整段注意力，长片和高分辨率需要更多显存与计算时间。建议先验证短片。
 
 ## 常驻出图
 
@@ -58,6 +71,7 @@ python -m unittest discover -s tests -p test_rocm_generation.py -v
 | 文件 | 改动 |
 |---|---|
 | `studio/app.py` | 检测 ROCm 版本标记，读取引擎声明的能力，识别 AMD 显存，选择图像权重并生成相应命令。 |
+| `tests/test_rocm_video.py` | 核对有声与静音命令、时长、旧引擎、混用前缀和未支持参数。 |
 | `tests/test_rocm_generation.py` | 通过独立 Studio 实例执行真实队列与画廊回归。 |
 | `studio/rocm_session.py` 与 `tests/test_rocm_session.py` | 管理本机推理子进程，验证复用、取消、异常恢复、空闲退出和手动释放。 |
 | `studio/model_registry.py` | 添加本地图像 INT8、W4A8 模型条目，区分 W4A8 与其他 INT4 布局。 |

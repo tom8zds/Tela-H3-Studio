@@ -6910,6 +6910,122 @@ def _validate_and_format_ref_list(
     return out_specs
 
 
+def _rocm_video_dits(scan: dict[str, Any]) -> list[dict[str, Any]]:
+    return [d for role in ('fl2va', 'ref2va') for d in scan.get('available_dit', [])
+            if d.get('role') == role and d.get('precision') == 'int4' and d.get('rocm_video_int4')]
+
+
+def _rocm_video_frames(seconds: float) -> int:
+    if not math.isfinite(seconds) or not 0.5 <= seconds <= 600:
+        raise ValueError('视频时长需为 0.5–600 秒')
+    return math.floor(seconds * 24 + 0.5)
+
+
+def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
+                        output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
+    """Only emit flags implemented by the installed native text-to-video engine."""
+    conflicts = []
+    def require(ok, cid, detail):
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer='L0', severity='error', hard=True, message=detail)
+
+    caps = doc.get('capabilities') or {}
+    require(caps.get('video') and caps.get('text_to_video'), 'rocm_video_missing', '请更新支持文生视频的 ROCm 引擎。')
+    require(doc.get('hip_device_ok') is not False, 'rocm_device_missing', '未找到所选 HIP 设备。')
+    require(req.video_submode == 'standard' and not any((req.ref_image, req.ref_items, req.first_frame, req.last_frame,
+            req.canvas_path, req.mask_path, req.facefix, req.shots, req.refmods, req.audio_file, req.control_media)),
+            'rocm_text_only', '当前 ROCm 视频仅支持纯文字输入，请移除参考素材、遮罩和故事板。')
+    require(req.audio_mode in ('none', 'generate', 'auto'), 'rocm_video_audio', '音频模式仅支持生成或静音。')
+    audio = 'none' if req.audio_mode == 'none' else 'generate'
+    require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
+    require(req.lora in ('', 'auto', 'none') and req.lora2 in ('', 'none') and not req.extra_loras
+            and req.dwd_adapter in ('', 'none') and not req.dials and req.controlnet in ('', 'off'),
+            'rocm_video_adapter', 'ROCm 基础视频模型暂不支持外部 LoRA、DWD、Dial 或 ControlNet。')
+    require(req.sampler in ('', 'auto', 'euler') and not req.knots.strip() and req.step_cache in ('', 'off')
+            and req.spark_mode in ('auto', 'off') and req.window_mode in ('auto', 'off') and '||' not in req.prompt,
+            'rocm_video_sampling', '请选择 Euler、整段生成，关闭自定义 Sigmas、分窗、Spark 和步间缓存。')
+    require(req.upscaler in ('', 'off') and req.latent_upscaler in ('', 'off') and req.color_match == 'off',
+            'rocm_video_post', '文生视频暂不支持串联超分、潜空间二采或全图调色。')
+    require(req.dit_quant in ('auto', 'w4a8', 'int4') and req.attn_quant in ('auto','bf16')
+            and req.vae_dec_quant in ('auto','int8') and req.cuda_graph in ('off','auto')
+            and _normalize_text_quant(cfg.get('text_quant') or 'auto') in ('auto','int8'),
+            'rocm_video_precision', '请选择分组 INT4 底座、INT8 文本塔和 INT8 视频 VAE。')
+    require(not req.extra_args.strip(), 'rocm_video_extra', 'ROCm 文生视频请使用已支持的表单参数。')
+    require(preview or req.prompt.strip(), 'rocm_video_prompt', '请输入视频提示词。')
+    require(0 <= req.steps <= 1000 and math.isfinite(req.cfg) and req.cfg >= 1 and
+            ((req.cfg > 1) == bool(req.prompt_neg.strip())), 'rocm_video_cfg',
+            '步数须为 1–1000 或自动。CFG 大于 1 时请填写负向提示词，CFG 为 1 时请留空。')
+    require(0 <= req.crf <= 51 and req.pix_fmt in ('yuv420p','yuv444p'), 'rocm_video_format', '请检查 CRF 和色彩格式。')
+    shift = req.shift.strip() or '6/3'
+    try:
+        sv, sa = map(float, shift.split('/'))
+        valid_shift = all(math.isfinite(v) and v > 0 for v in (sv,sa))
+    except ValueError:
+        valid_shift = False
+    require(valid_shift, 'rocm_video_shift', '请填写两项正数偏移，例如 6/3。')
+    try:
+        frames = _rocm_video_frames(req.seconds)
+    except ValueError as exc:
+        require(False, 'rocm_video_seconds', str(exc))
+        frames = 0
+    size = resolve_video_size(req.aspect, req.mp, req.size)
+    if req.aspect == 'custom':
+        require(bool(_parse_custom_size(req.size, min_side=256, max_side=2560)), 'rocm_video_size', '自定义尺寸需填写宽和高。')
+    w,h = map(int,size.split('x'))
+    padded, _ = _calc_h3_tail_pad_frames(frames)
+    rows = ((padded - 5) // 17 * 5 + 2) * (w // 32) * (h // 32) + 2 * ((padded * 5 + 1) // 3)
+    require(rows <= 65023, 'rocm_video_rows', '视频序列超过当前引擎容量，请降低尺寸或时长。')
+    models = cfg.get('models_dir', '')
+    scan = scan_models_directory(Path(models) if models else None, gpu_cc=0,
+            extra_roots=_fallback_model_roots(cfg, doc), tela_version=doc.get('tela_version', ''))
+    def select(name, records):
+        if name in ('','auto'):
+            return records[0] if records else {}
+        return next((r for r in records if name in (r.get('filename'),r.get('abs_path'))), {})
+    dit = select(req.checkpoint, _rocm_video_dits(scan))
+    te = select(req.text_encoder, [x for x in scan.get('available_text_encoders', []) if x.get('precision') == 'int8'])
+    catalog = {c['id']: c for c in scan.get('catalog', []) if c.get('installed')}
+    require(dit, 'rocm_video_dit', '需要已安装的 FL2VA 或 Ref2VA 分组 INT4 视频底座。')
+    require(te, 'rocm_video_text', '需要已安装的 Qwen3-VL INT8 文本编码器。')
+    require('video_vae_int8' in catalog, 'rocm_video_vae', '需要 INT8 ConvRot 视频 VAE。')
+    require(audio == 'none' or 'audio_vae_fp32' in catalog, 'rocm_audio_vae', '有声视频需要 FP32 音频 VAE。')
+    ffmpeg = find_tool('ffmpeg')
+    require(ffmpeg, 'rocm_video_ffmpeg', '请安装包含 libx264 与 AAC 的 FFmpeg。')
+    def spec(item):
+        return str(item.get('abs_path') or item.get('matched_file') or item.get('filename') or 'auto')
+    steps = req.steps or 25
+    cmd = [str(TELA_EXE),'render',*_device_cli_flags(doc,cfg)]
+    if models:
+        cmd += ['--models', models]
+    cmd += ['--checkpoint',spec(dit),'--text-encoder',spec(te),'--video-vae',spec(catalog.get('video_vae_int8',{}))]
+    if audio == 'generate':
+        cmd += ['--audio-vae',spec(catalog.get('audio_vae_fp32',{}))]
+    cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler','euler','--steps',str(steps),
+            '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
+            '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
+    if req.cfg > 1:
+        cmd += ['--prompt-neg',negative or '@negative.txt']
+    policy = cfg.get('vram_policy','auto')
+    mode = cfg.get('vram_budget_mode','recommended')
+    budget = ''
+    if mode == 'custom' and cfg.get('vram_budget_custom_gb'):
+        budget = _format_vram_budget_gb(float(cfg['vram_budget_custom_gb']))
+    elif mode == 'low' or policy == 'low_vram':
+        budget = compute_vram_budget_presets(float(doc.get('vram_total_gb') or 0))['low_flag']
+    if budget:
+        cmd += ['--vram-budget',budget]
+    cmd += compute_ram_budget_flags(cfg, spill_dir_supported=False)
+    cmd += ['-o',output]
+    summary = f'ROCm · {frames} 帧 · {padded} 帧采样 · {rows} 行 · Euler {steps} 步 · {budget or "VRAM auto"}'
+    eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
+               lora='none',video_submode='standard',size=size,frames=frames,padded_frames=padded,steps=steps,
+               audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
+               gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
+    return dict(ok=not conflicts, cmd=cmd,cmd_display=_format_cmd_display(cmd),effective=eff,
+                vram_plan={'summary':summary,'level':'err' if conflicts else 'ok','vram_budget':budget},
+                conflicts=conflicts,model_conflicts=[],has_errors=bool(conflicts),has_hard_errors=bool(conflicts),has_warnings=False)
+
+
 def compile_video_plan(
     req: "VideoGenReq",
     cfg: dict[str, Any],
@@ -6923,6 +7039,8 @@ def compile_video_plan(
     is_preview: bool = False,
 ) -> dict[str, Any]:
     """Single source of truth for Video generation (L0 -> L6 priority compiler + preview + execution)."""
+    if doc.get("backend") == "rocm":
+        return _compile_rocm_video(req,cfg,doc,out_path_str,prompt_arg,neg_prompt_arg,is_preview)
     models_dir = cfg.get("models_dir", "")
     extra_roots = _fallback_model_roots(cfg, doc)
     target_size = resolve_video_size(req.aspect, req.mp, req.size)
@@ -8914,6 +9032,9 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any]) -> None:
     scan["core_ready"] = text and bool(scan.get("available_image_vaes"))
     scan["has_h3_image_dit"] = bool(dits)
     scan["ready_for_image"] = scan["core_ready"] and bool(dits)
+    if caps.get("video") and caps.get("text_to_video"):
+        scan["ready_for_video"] = bool(text and _rocm_video_dits(scan) and any(
+            c.get("id") == "video_vae_int8" and c.get("installed") for c in scan.get("catalog", [])))
     for mode in ("video", "swap", "upscale"):
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
 
@@ -10761,6 +10882,7 @@ def api_status() -> dict[str, Any]:
         _rocm_image_status(scan, doctor.get("capabilities") or {})
         if doctor.get("hip_device_ok") is False:
             scan["ready_for_image"] = False
+            scan["ready_for_video"] = False
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)
@@ -15204,7 +15326,7 @@ def _worker_gen_video(
     run_req = req.model_copy(update={"seed": actual_seed}) if actual_seed != raw_req_seed else req
 
     target_size = resolve_video_size(req.aspect, req.mp, req.size)
-    frames = seconds_to_h3_frames(req.seconds)
+    frames = _rocm_video_frames(req.seconds) if doc.get("backend") == "rocm" else seconds_to_h3_frames(req.seconds)
     sec_tag = f"{req.seconds:g}"
     ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
     auto_name = f"vid_{ts}_{sec_tag}s_{target_size}.mp4"
@@ -16021,7 +16143,7 @@ def _enqueue_render_batch(
     worker_fn = worker_map[kind]
     if source != "webui" and doc.get("backend") == "rocm" and kind != "image" and not (doc.get("capabilities") or {}).get(kind):
         raise HTTPException(status_code=400, detail=f"当前 ROCm 引擎不支持 {kind} 工作流。")
-    if source == "webui":
+    if source == "webui" or (kind == "video" and doc.get("backend") == "rocm"):
         readiness = _preview_render_plan(PreviewCmdReq(task=kind, params=req.model_dump()), cfg, doc)["readiness"]
         if not readiness["ready"]:
             raise HTTPException(status_code=400, detail="；".join(readiness["reasons"]))

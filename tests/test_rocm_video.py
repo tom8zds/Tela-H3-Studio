@@ -1,0 +1,78 @@
+"""Studio's ROCm video plan must match the narrower native CLI."""
+import json
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from studio import app as studio
+
+
+class RocmVideoTests(unittest.TestCase):
+    def setUp(self):
+        self.doc = dict(backend='rocm', hip_device_ok=True, gpu_count=1, gpu_device=0, vram_total_gb=16,
+                        capabilities=dict(video=True, text_to_video=True, video_audio=True))
+        self.scan = dict(available_dit=[
+            dict(filename='other-int4', role='ref2va', precision='int4'),
+            dict(filename='ref2va', role='ref2va', precision='int4', rocm_video_int4=True),
+            dict(filename='fl2va', role='fl2va', precision='int4', rocm_video_int4=True, abs_path='extra/视频.safetensors')],
+            available_text_encoders=[dict(filename='wrong',precision='w4a8'),dict(filename='int8',precision='int8')],
+            catalog=[dict(id='video_vae_int8',installed=True,abs_path='vae/video.safetensors'),
+                     dict(id='audio_vae_fp32',installed=True,abs_path='extra/audio.safetensors')])
+        self.cfg = dict(models_dir='models',text_quant='auto',comfyui_fallback=False)
+
+    def plan(self, **kwargs):
+        data = dict(prompt='一只猫', aspect='custom', size='256x256', seconds=1,seed=12345)
+        with patch.object(studio, 'scan_models_directory',return_value=self.scan), \
+             patch.object(studio, 'find_tool',return_value='ffmpeg'):
+            return studio.compile_video_plan(studio.VideoGenReq(**(data | kwargs)),self.cfg,self.doc,is_preview=True)
+
+    def test_base_plan(self):
+        p = self.plan()
+        self.assertTrue(p['ok'],p['conflicts'])
+        cmd = p['cmd']
+        for flag,value in [('--checkpoint','extra/视频.safetensors'),('--text-encoder','int8'),
+                           ('--audio-vae','extra/audio.safetensors'),('--video-vae','vae/video.safetensors'),
+                           ('--frames','24'),('--seed','12345'),('--shift','6/3'),('--steps','25'),
+                           ('--sampler','euler'),('--audio','generate'),('--size','256x256')]:
+            self.assertEqual(cmd[cmd.index(flag)+1],value)
+        self.assertEqual(p['effective']['padded_frames'],39)
+        self.assertFalse(set(cmd) & {'--lora','--spark','--step-cache','--cuda-graph','--window-frames'})
+        studio._rocm_image_status(self.scan,self.doc['capabilities'])
+        self.assertTrue(self.scan['ready_for_video'])
+        self.assertFalse(self.scan['ready_for_image'])
+
+    def test_silent_needs_no_audio_model(self):
+        self.scan['catalog'].pop()
+        self.assertFalse(self.plan()['ok'])
+        p = self.plan(audio_mode='none',checkpoint='ref2va',cfg=2,prompt_neg='blur',seconds=1.625)
+        self.assertTrue(p['ok'],p['conflicts'])
+        self.assertEqual(p['effective']['frames'],39)
+        self.assertIn('--prompt-neg',p['cmd'])
+        self.assertNotIn('--audio-vae',p['cmd'])
+
+    def test_unsupported_options_and_legacy_build(self):
+        for changes in [dict(ref_image='x'),dict(video_submode='shots'),dict(last_frame='y'),dict(lora='pika'),
+                        dict(dit_quant='int8'),dict(extra_args='--spark on'),dict(step_cache='tea'),
+                        dict(cfg=2),dict(shift='bad'),dict(text_encoder='wrong'),dict(checkpoint='other-int4'),
+                        dict(seconds=0),dict(sampler='lcm'),dict(audio_mode='forced'),dict(upscaler='relayvsr')]:
+            with self.subTest(**changes):
+                p=self.plan(expert_override=True,**changes)
+                self.assertTrue(p['has_hard_errors'])
+                with self.assertRaises(RuntimeError):
+                    studio._raise_if_plan_blocked(p)
+        self.doc['capabilities']['video']=False
+        self.assertFalse(self.plan()['ok'])
+
+    def test_detect_mixed_roots(self):
+        with tempfile.TemporaryDirectory() as root:
+            p=Path(root)/'minimax-h3-ref2va-int4.safetensors'
+            header={'model.diffusion_model.adaln_t_table':{},'model.diffusion_model.final_layer.audio_out.weight':{}}
+            for name in ['q_weight','smooth_scale','w_scale','lora_up','lora_down']:
+                header['blocks.0.attn.qkv_proj.'+name]={}
+            for expected in [True,False]:
+                raw=json.dumps(header).encode()
+                p.write_bytes(struct.pack('<Q',len(raw))+raw)
+                self.assertEqual(studio.inspect_safetensors_header(p)['rocm_video_int4'],expected)
+                header.pop('blocks.0.attn.qkv_proj.smooth_scale',None)

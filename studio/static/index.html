@@ -1212,6 +1212,17 @@
   html[data-theme="dark"] .ref-pop .ri .tg { background: var(--soft); color: #93C5FD; }
   html[data-theme="dark"] .rcard.active,
   html[data-theme="dark"] .vtcard.active { color: #FFFFFF; }
+/* Keep text-to-video controls available without showing unsupported reference inputs. */
+.rocm-t2v #pv-1 .recipe-strip, .rocm-t2v #pv-1 .fold,
+.rocm-t2v #pv-5, .rocm-t2v #pv-6, .rocm-t2v #pvCnFold,
+.rocm-t2v #pv-4 .sigma-box, .rocm-t2v #pv-4 .fold,
+.rocm-t2v #bVidRefmodWrap, .rocm-t2v #pVidRefmodWrap,
+.rocm-t2v #bv-std-box, .rocm-t2v #pv-std-box,
+.rocm-t2v #b-video div:has(> :is(#bVidLatentUpscaler,#bVidUpscaler,#bVidRecipe)),
+.rocm-t2v #b-video div:has(> div > #bVidLora),
+.rocm-t2v #pv-1 div:has(> div > #pvLora), .rocm-t2v #pv-3 div.g2:has(#pvWinMode),
+.rocm-t2v #pv-4 div.g3:has(#pvSpark), .rocm-t2v #pv-4 div:has(> #pvStepCache),
+.rocm-t2v #pv-4 div:has(> #pvExtra) { display:none !important; }
 </style>
 <link rel="stylesheet" href="/static/i18n.css" />
 <script src="/static/i18n.js"></script>
@@ -5016,6 +5027,7 @@ async function loadStatus() {
     }
     renderTopHardware();
     populateModelSelectors();
+    setRocmVideoControls(!wasBooted);
     setSwapEngine(state.swap.engine || 'ref2va', { preserveMp: true, preserveCkpt: true, silent: true });
     if (!wasBooted) {
       if (appStatus.config?.expert_override_default) {
@@ -5365,6 +5377,45 @@ function rocmCanvas() {
   return rocmImageEngine() && appStatus?.env?.doctor?.capabilities?.inpaint === true;
 }
 
+function rocmT2V() {
+  const caps = appStatus?.env?.doctor?.capabilities;
+  return rocmImageEngine() && caps?.video === true && caps?.text_to_video === true;
+}
+function setRocmVideoControls(initial) {
+  const active = rocmT2V();
+  document.documentElement.classList.toggle('rocm-t2v', active);
+  for (const btn of document.querySelectorAll('#bVidSubSeg .seg-item,#pVidSubSeg .seg-item')) {
+    btn.disabled = active && btn.dataset.val !== 'standard';
+    if (btn.dataset.val === 'standard') btn.textContent = active ? '文生视频' : '文生 / 单图';
+  }
+  const sound = !!appStatus?.env?.doctor?.capabilities?.video_audio;
+  for (const id of ['bVidAudio','pVidAudio']) {
+    const el = document.getElementById(id);
+    for (const opt of el.options) opt.disabled = active && opt.value !== 'none' && !(sound && opt.value === 'generate');
+  }
+  for (const id of ['pvKnots','pvSpark','pvTau','pvWarm','pvMinRows','pvStepCache','pvWinMode','pvCudaGraph','pvRefCache','pvRefVlmDrop','pvExtra','pvAttnQuant','pvDitQuant']) {
+    const el = document.getElementById(id);
+    if (el && (active || el.dataset.rocmDisabled)) {
+      el.disabled = active;
+      if (active) el.dataset.rocmDisabled = '1'; else delete el.dataset.rocmDisabled;
+    }
+  }
+  if (!active) return;
+  if (initial) {
+    // Avoid the upstream 36k-token default on the first short-clip render.
+    Object.assign(state.video,{customW:256,customH:256,lora:'none'});
+    syncVidField('aspect','custom');
+    syncVidField('seconds',1,{keepCustom:true});
+    syncVidField('audio',sound ? 'generate' : 'none');
+    for (const [id,val] of Object.entries({pvSampler:'euler',pvSteps:'25',pvShift:'6/3',pvSpark:'off',pvStepCache:'off',pvWinMode:'off'})) {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    }
+  }
+  for (const id of ['bVidSubmodeHint','pVidSubmodeHint']) {
+    document.getElementById(id).textContent = 'ROCm · FL2VA / Ref2VA INT4 · Euler · 24 fps · H.264';
+  }
+}
 function rocmImageFormats() {
   const supported = appStatus?.env?.doctor?.capabilities?.dit_quant ?? ['w4a8','int8'];
   return ['w4a8','int8'].filter(q => supported.includes(q));
@@ -5381,7 +5432,7 @@ function rocmImageModels() {
 function populateModelSelectors() {
   const m = appStatus?.models || {};
   const dits = m.available_dit || [];
-  const videoDits = dits.filter(d => d.role !== 'image' && d.role !== 'remake_swap' && d.role !== 'remake_edit');
+  const videoDits = rocmT2V() ? dits.filter(d => d.rocm_video_int4 && ['fl2va','ref2va'].includes(d.role) && d.precision === 'int4') : dits.filter(d => d.role !== 'image' && d.role !== 'remake_swap' && d.role !== 'remake_edit');
   const swapDits = dits.filter(d => d.role !== 'image');
   const imgDits = rocmImageEngine()
     ? rocmImageModels()
@@ -5412,7 +5463,7 @@ function populateModelSelectors() {
   const teOptions = items => `<option value="">默认 Qwen3-VL 32B INT8</option>` +
     items.map(t => `<option value="${esc(t.filename)}">${esc(t.label)} (${t.size_gb}G)</option>`).join('');
   const teHtml = teOptions(tes);
-  fillKeep('pvTextEnc', teHtml, '');
+  fillKeep('pvTextEnc', rocmT2V() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
   fillKeep('psTextEnc', teHtml, '');
   fillKeep('piTextEnc', rocmImageEngine() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
 
@@ -5578,7 +5629,7 @@ function refreshCompatibilitySelects() {
 
   // Group LoRAs by matching role in BOTH Beginner & Pro!
   const vidRole = inferVideoTargetRoleJs();
-  const vidLoraHtml = buildGroupedLoraHtml(loras, vidRole, true, false);
+  const vidLoraHtml = rocmT2V() ? '<option value="none">LoRA off</option>' : buildGroupedLoraHtml(loras, vidRole, true, false);
   fillKeep('bVidLora', vidLoraHtml, state.video.lora);
   fillKeep('pvLora', vidLoraHtml, state.video.lora);
   state.video.lora = document.getElementById('pvLora')?.value || 'auto';
@@ -5767,7 +5818,7 @@ function mountStage() {
 
 function renderProRail() {
   const rails = {
-    video: [
+    video: rocmT2V() ? [['01','主模型','FL2VA / Ref2VA','pv-1'],['02','提示词','32 kHz · AAC','pv-2'],['03','画幅','24 fps','pv-3'],['04','采样','Euler · CFG','pv-4']] : [
       ['01', '流派与底座', '配方 · DiT · LoRA', 'pv-1'],
       ['02', '素材与剧本', '参考 · AI写词 · 音轨', 'pv-2'],
       ['03', '画布与滑窗', '官方像素 · 长视频', 'pv-3'],
@@ -5967,7 +6018,7 @@ function setTask(t) {
     document.getElementById('b-' + k)?.classList.toggle('hidden', k !== t);
     document.getElementById('p-' + k)?.classList.toggle('hidden', k !== t);
   });
-  const ctas = { swap: getSwapCtaLabel(), video: '开始生成有声视频', image: '生成超清大图', upscale: '开始原生高清超分' };
+  const ctas = { swap: getSwapCtaLabel(), video: rocmT2V() ? '生成视频' : '开始生成有声视频', image: '生成超清大图', upscale: '开始原生高清超分' };
   document.getElementById('bCta').textContent = ctas[t] || '开始生成';
   document.getElementById('pCta').textContent = ctas[t] || '开始生成';
   mountStage();
@@ -6289,7 +6340,7 @@ function setVidSubmode(sub) {
   };
   ['bVidSubmodeHint', 'pVidSubmodeHint'].forEach(hid => {
     const hEl = document.getElementById(hid);
-    if (hEl) hEl.textContent = subHints[sub] || '';
+    if (hEl) hEl.textContent = rocmT2V() && sub === 'standard' ? 'ROCm · FL2VA / Ref2VA INT4 · Euler · 24 fps · H.264' : subHints[sub] || '';
   });
   const map = { std: 'standard', multi: 'multiref', fl: 'fl2va', inp: 'inpaint', shots: 'shots' };
   Object.keys(map).forEach(k => {
@@ -6709,7 +6760,7 @@ function enforceManualFoolproofing() {
       const verBlocked = (v === 'res_multistep' && caps.res_multistep === false) ||
         (v === 'res_2s' && caps.res_2s === false) ||
         (['euler_ancestral', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'].includes(v) && caps.multistep_samplers === false);
-      let dis = verBlocked;
+      let dis = verBlocked || (rocmT2V() && !['auto','euler'].includes(v));
       if (!dis && !expertOverride && v !== 'auto') {
         if (hasDwd && v !== 'piflow') dis = true;
         else if (!hasDwd && fam === 'pika' && v !== 'lcm') dis = true;
@@ -6725,7 +6776,7 @@ function enforceManualFoolproofing() {
     else if (fam === 'anyflow2') sampHint = 'AnyFlow2 推荐 euler';
     else if (winMode === 'manual' && multistepList.includes(curSamp)) sampHint = '多步求解器分窗需配 --window-blend pin';
     else if (fam === 'none') sampHint = '原生支持 euler / dpmpp / er_sde 等';
-    setFieldHint('pvSamplerHint', !expertOverride ? sampHint : '');
+    setFieldHint('pvSamplerHint', rocmT2V() ? 'ROCm · Euler' : (!expertOverride ? sampHint : ''));
   }
 
   // 2. pvStepCache: disable TeaCache on <=8-step distilled pipelines when !expertOverride
@@ -6763,7 +6814,7 @@ function enforceManualFoolproofing() {
   const mpSec = mpNum * (state.video.seconds || 5);
   const spVal = document.getElementById('pvSpark')?.value || 'auto';
   const warmVal = Number(document.getElementById('pvWarm')?.value || 0);
-  if (mpSec >= 6.0 && (spVal === 'off' || warmVal >= 0.1)) {
+  if (!rocmT2V() && mpSec >= 6.0 && (spVal === 'off' || warmVal >= 0.1)) {
     setFieldHint('pvSparkHint', `⚠ 当前 ${state.video.mp}MP × ${state.video.seconds}s 属于高负载，关闭 Spark 或 warmup=${warmVal} 会让前几步走 Dense 注意力大幅抬高显存与耗时。`, 'warn');
   } else {
     setFieldHint('pvSparkHint', '');
@@ -6981,13 +7032,13 @@ function syncVidField(field, val, opts = {}) {
   if (field === 'loraStr') { state.video.loraStr = numOr(val, 1.0); document.getElementById('bVidLoraStr').value = val; document.getElementById('pvLoraStr').value = val; }
 
   const sz = getActiveCanvasSize('video');
-  const f = secToFrames(state.video.seconds);
+  const f = rocmT2V() ? Math.round(state.video.seconds * 24) : secToFrames(state.video.seconds);
   const realSec = (f / 24).toFixed(2);
   document.getElementById('bVidSizePill').textContent = `${sz} · ${f}f (${realSec}s)`;
   const bSnap = document.getElementById('bVidCustomSnapLbl');
   if (bSnap) bSnap.textContent = `→ ${f}f (${realSec}s)`;
   document.getElementById('pvGeoInfo').textContent = `${sz} · ${state.video.aspect === 'custom' ? '自定义' : state.video.mp + 'MP'} · ${f} 帧 (${realSec}s)`;
-  document.getElementById('pVidCustomFramesLbl').textContent = `目标 ${state.video.seconds}s → 贴合最近 17k+5 网格：${f} 帧 (实际 ${realSec}s)`;
+  document.getElementById('pVidCustomFramesLbl').textContent = rocmT2V() ? `${f}f · ${realSec}s · 24 fps` : `目标 ${state.video.seconds}s → 贴合最近 17k+5 网格：${f} 帧 (实际 ${realSec}s)`;
   _refreshCustomSizeUi('video');
   _refreshChainedUpscaleUi('video');
   schedulePreview();

@@ -944,6 +944,10 @@ def inspect_safetensors_header(file_path: Path, gpu_cc: int = 0) -> dict[str, An
     has_audio_proj = any("audio_proj" in k or "audio_out" in k for k in keys)
     pdd_steps = int(meta.get("pdd_steps") or 0) if str(meta.get("pdd_steps", "")).isdigit() else 0
 
+    info["rocm_video_int4"] = has_audio_proj and any(
+        all(f"{root}blocks.0.attn.qkv_proj.{field}" in header for field in
+            ("q_weight", "w_scale", "smooth_scale", "lora_down", "lora_up"))
+        for root in ("", "model.diffusion_model.", "diffusion_model."))
     info["has_adaln_table"] = has_adaln_table
     info["is_pdd_image"] = (pdd_steps > 1 and not has_audio_proj) or ("image" in name_low and not has_audio_proj)
 
@@ -1764,6 +1768,7 @@ def scan_models_directory(
                 "role": role,
                 "precision": h["precision"],
                 "compatible": h["is_tela_compatible"],
+                "rocm_video_int4": h.get("rocm_video_int4", False),
                 "reason": h["reason"],
                 "from_fallback": is_fb,
                 "source_root": str(root),

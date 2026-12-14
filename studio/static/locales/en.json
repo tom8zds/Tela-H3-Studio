@@ -4591,5 +4591,7 @@
   "分钟后自动释放": "minutes before automatic release",
   "释放缓存": "Release cache",
   "当前无常驻进程": "No resident worker",
-  "正在生成": "Rendering"
+  "正在生成": "Rendering",
+  "采样": "Sampling",
+  "生成视频": "Generate video"
 }
