@@ -916,6 +916,27 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
   assert.ok(!getEl('hwDock').classList.contains('collapsed'));
   assert.equal(getEl('hwDockArrow').textContent,'›');
 
+  const savedFetch=f.context.fetch;
+  const amd={ok:true,vendor:'amd',name:'Radeon',util:null,mem_used_gb:null,mem_total_gb:16,mem_shared_gb:null};
+  f.context.fetch=async()=>({ok:true,json:async()=>({ok:true,gpu:amd})});
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwGpu').textContent,'--');
+  assert.equal(getEl('hwDockMini').textContent,'--');
+  assert.equal(getEl('hwVram').textContent,'--/16.0G');
+  assert.equal(getEl('hwSharedRow').hidden,false);
+  assert.equal(getEl('hwShared').textContent,'--');
+  Object.assign(amd,{util:0,mem_used_gb:0,mem_shared_gb:0.25});
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwGpu').textContent,'0%');
+  assert.equal(getEl('hwVram').textContent,'0.0/16.0G');
+  assert.equal(getEl('hwShared').textContent,'0.25G');
+  amd.mem_used_gb=12;
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwVramBar').style.width,'75.0%');
+  f.context.fetch=savedFetch;
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwSharedRow').hidden,true);
+
   // A2: logPanel auto-collapses on non-error completion
   getEl('logPanel').classList.remove('hidden');
   vm.runInContext("startTaskWatch(false);",f.context);

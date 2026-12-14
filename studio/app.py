@@ -44,7 +44,7 @@ from pydantic import BaseModel
 import requests
 
 from studio.i18n import message, request_language
-from studio import rocm_session
+from studio import rocm_memory, rocm_session
 from studio.h3_prompt_skill import (
     H3_MAX_TOKENS,
     H3_TEMPERATURE,
@@ -1890,6 +1890,7 @@ def _rocm_devices(report: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         devices.append({
             "index": int(gpu.get("device", 0)), "name": str(gpu["name"]), "backend": "rocm",
+            "adapter_luid": str(gpu.get("adapter_luid") or ""),
             "gpu_arch": str(gpu.get("arch") or ""), "gpu_cc": 0, "is_blackwell": False,
             "cc_supported": True,
             "vram_total_gb": round(float(gpu.get("vram_total_mb") or 0) / 1024, 1),
@@ -10664,7 +10665,7 @@ class StorageDedupReq(BaseModel):
 
 _HW_LOCK = threading.Lock()
 _CPU_LAST: dict[str, tuple[int, int, int]] = {}
-_GPU_LIVE_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_GPU_LIVE_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
 _LAST_RUN: dict[str, Any] = {}
 
 
@@ -10759,8 +10760,14 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
     """Queries live GPU utilization/VRAM/temperature with a 1-second per-device cache."""
     dev = max(0, int(device or 0))
     now = time.monotonic()
+    with _DOCTOR_CACHE_LOCK:
+        doctor = _DOCTOR_CACHE.get("data") or {}
+    rocm = doctor.get("backend") == "rocm"
+    cards = (doctor.get("gpus") or []) if rocm else []
+    card = next((g for g in cards if g["index"] == dev), None)
+    cache_key = (dev, rocm, (card or {}).get("adapter_luid"), (card or {}).get("name"), len(cards))
     with _HW_LOCK:
-        cached = _GPU_LIVE_CACHE.get(dev)
+        cached = _GPU_LIVE_CACHE.get(cache_key)
         if cached and (now - cached[0]) < 1.0:
             return dict(cached[1])
     out: dict[str, Any] = {
@@ -10773,14 +10780,14 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
         "power": None,
         "power_limit": None,
     }
-    with _DOCTOR_CACHE_LOCK:
-        doctor = _DOCTOR_CACHE.get("data") or {}
-    if doctor.get("backend") == "rocm":
-        # Use reported capacity only. Free memory from doctor is a snapshot,
-        # so do not present it as live telemetry or query an unrelated NVIDIA GPU.
-        card = next((g for g in doctor.get("gpus", []) if g["index"] == dev), None)
+    if rocm:
+        # Only the capacity is static. Do not pass doctor's stale free-memory
+        # snapshot off as live WDDM telemetry or query an unrelated NVIDIA GPU.
         if card:
-            out.update(ok=True, vendor="amd", name=card["name"], mem_total_gb=card["vram_total_gb"])
+            out.update(ok=True, vendor="amd", name=card["name"], mem_total_gb=card["vram_total_gb"], mem_shared_gb=None)
+            out.update(rocm_memory.live(card.get("adapter_luid") or "", len(cards) == 1))
+        with _HW_LOCK:
+            _GPU_LIVE_CACHE[cache_key] = (now, dict(out))
         return out
     smi = _find_nvidia_smi()
     if smi:
@@ -10833,7 +10840,7 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
                 "mem_total_gb": amd["mem_total_gb"],
             })
     with _HW_LOCK:
-        _GPU_LIVE_CACHE[dev] = (now, dict(out))
+        _GPU_LIVE_CACHE[cache_key] = (now, dict(out))
     return out
 
 

@@ -108,6 +108,7 @@
   .hw-dock-list { display: flex; flex-direction: column; gap: 7px; }
   .hw-meter { display: flex; flex-direction: column; gap: 3px; }
   .hw-m-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+  .hw-m-top[hidden] { display: none; }
   .hw-k { color: var(--ink-3); font-weight: 700; font-size: 10.5px; letter-spacing: 0.03em; }
   .hw-val { color: var(--ink); font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; white-space: nowrap; }
   .hw-track { width: 100%; height: 8px; border-radius: 99px; background: var(--bg); border: 1px solid rgba(15, 23, 42, 0.06); overflow: hidden; }
@@ -1291,6 +1292,7 @@
       <div class="hw-meter">
         <div class="hw-m-top"><span class="hw-k">VRAM</span><span class="hw-val" id="hwVram">--</span></div>
         <div class="hw-track"><div class="hw-fill hw-fill-vram" id="hwVramBar"></div></div>
+        <div class="hw-m-top" id="hwSharedRow" hidden><span class="hw-k">GPU 共享内存</span><span class="hw-val" id="hwShared">--</span></div>
       </div>
       <div class="hw-meter">
         <div class="hw-m-top"><span class="hw-k">CPU</span><span class="hw-val" id="hwCpu">--</span></div>
@@ -4947,28 +4949,28 @@ async function refreshHw() {
       }
       return pct;
     };
-    const gpuPct = setBar('hwGpuBar', g.ok ? Number(g.util || 0) : 0);
+    const valid = v => g.ok && v != null && Number.isFinite(Number(v)) && Number(v) >= 0;
+    const hasUtil = valid(g.util);
+    const gpuPct = setBar('hwGpuBar', hasUtil ? Number(g.util) : 0);
     if (gpuEl) {
-      if (g.ok) {
-        const parts = [`${Math.round(Number(g.util || 0))}%`];
-        if (g.temp != null) parts.push(`${Math.round(Number(g.temp))}°C`);
-        if (g.power != null) parts.push(`${Math.round(Number(g.power))}W`);
-        gpuEl.textContent = parts.join(' · ');
-        gpuEl.title = g.device || '';
-      } else {
-        gpuEl.textContent = 'N/A';
-      }
+      const parts = [hasUtil ? `${Math.round(gpuPct)}%` : '--'];
+      if (valid(g.temp)) parts.push(`${Math.round(Number(g.temp))}°C`);
+      if (valid(g.power)) parts.push(`${Math.round(Number(g.power))}W`);
+      gpuEl.textContent = parts.join(' · ');
+      gpuEl.title = g.name || String(g.device ?? '');
     }
-    if (miniEl) miniEl.textContent = g.ok ? `${Math.round(gpuPct)}%` : '--';
-    const vramPctRaw = (g.ok && Number(g.mem_total_gb || 0) > 0)
-      ? (Number(g.mem_used_gb || 0) * 100 / Number(g.mem_total_gb))
-      : 0;
-    const vramPct = setBar('hwVramBar', vramPctRaw);
+    if (miniEl) miniEl.textContent = hasUtil ? `${Math.round(gpuPct)}%` : '--';
+    const hasTotal = valid(g.mem_total_gb) && Number(g.mem_total_gb) > 0;
+    const hasUsed = valid(g.mem_used_gb);
+    const vramPct = setBar('hwVramBar', hasTotal && hasUsed ? g.mem_used_gb * 100 / g.mem_total_gb : 0);
     if (vramEl) {
-      vramEl.textContent = g.ok && g.mem_total_gb
-        ? `${Number(g.mem_used_gb || 0).toFixed(1)}/${Number(g.mem_total_gb).toFixed(1)}G`
-        : '--';
+      const used = hasUsed ? Number(g.mem_used_gb).toFixed(1) : '--';
+      vramEl.textContent = hasTotal ? `${used}/${Number(g.mem_total_gb).toFixed(1)}G` : '--';
     }
+    const sharedRow = document.getElementById('hwSharedRow');
+    const sharedEl = document.getElementById('hwShared');
+    if (sharedRow) sharedRow.hidden = !g.ok || g.vendor !== 'amd';
+    if (sharedEl) sharedEl.textContent = valid(g.mem_shared_gb) ? `${Number(g.mem_shared_gb).toFixed(2)}G` : '--';
     const cpuVal = (d.cpu && d.cpu.pct != null) ? Number(d.cpu.pct) : 0;
     setBar('hwCpuBar', cpuVal);
     if (cpuEl) {

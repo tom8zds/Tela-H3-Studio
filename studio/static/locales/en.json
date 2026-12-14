@@ -4133,6 +4133,8 @@
   "参考手册": "Guide",
   "展开硬件监控": "Expand hardware monitor",
   "折叠硬件监控": "Collapse hardware monitor",
+  "共享内存": "Shared memory",
+  "GPU 共享内存": "GPU shared",
   "硬件监控": "Hardware",
   "打开 MiniMax H3 提示词编写参考手册": "Open MiniMax H3 Prompt Reference Guide",
   "结构模板": "Template",

@@ -16,6 +16,9 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 
 `doctor` 应报告 `backend=rocm`、真实设备名称、`gpu.arch`、可用显存与 `capabilities`。`gpus` 列出 HIP 可见设备，`gpu_count` 为设备数，`gpu` 为选中设备。`gpu.arch` 来自运行时，`build.arch` 是编译目标。旧引擎只返回 `gpu` 时按一个已报告设备处理。设备编号为 HIP 可见序号。`gpu.cc=0` 表示没有 CUDA 架构编号。不要用 NVIDIA 的 SM 版本推断 AMD 功能。
 
+Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是所选显卡**全卡**的专用显存使用量/容量；`GPU 共享内存` 是 WDDM 给该卡计入的共享系统内存，不能再加到 VRAM 或 RAM 上。`RAM` 显示整机物理内存。数值按 1024 进制显示，不等同于单个任务的进程峰值。新引擎通过 `doctor.gpus[].adapter_luid` 匹配 Windows 适配器；无标识时只接受 HIP 和系统计数器都仅有一张卡的情形。多卡歧义、缺少计数器或 GPU 利用率读不到时显示 `--`，不把启动时的空闲显存当作实时值。无需安装额外监控程序。
+
+
 ## 模型与验证
 
 - 目前联调 H3 Image 静帧文生图、多参考图编辑和画布局部重绘，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
