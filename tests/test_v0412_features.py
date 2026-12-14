@@ -165,9 +165,9 @@ class ExtraModelsDirsTests(unittest.TestCase):
             )
             with patch.object(studio_app, "load_config", return_value=saved_cfg), \
                     patch.object(studio_app, "check_cuda_runtime_details", return_value={"ok": True, "toolkit": "cu12", "missing_dlls": []}), \
-                    patch.object(studio_app, "enumerate_nvidia_gpus", return_value=[]), \
+                    patch.object(studio_app, "enumerate_gpus", return_value=[]), \
                     patch.object(studio_app, "get_active_gpu_device", return_value=0), \
-                    patch.object(studio_app, "inspect_nvidia_driver", return_value={"ok": True}), \
+                    patch.object(studio_app, "inspect_gpu_driver", return_value={"ok": True}), \
                     patch.object(studio_app, "probe_ffmpeg_capabilities", return_value={"ffmpeg_path": "", "ffprobe_path": "", "ok": True, "version": "7.0", "is_full_build": True, "in_user_path": True, "needs_upgrade": False, "has_libx264": True}), \
                     patch.object(studio_app, "run_tela_doctor", return_value=_dummy_doc()), \
                     patch.object(studio_app, "compute_vram_budget_presets", return_value={"min_custom_gb": 3.0, "max_custom_gb": 30.0}), \

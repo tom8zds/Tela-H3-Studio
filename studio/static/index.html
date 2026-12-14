@@ -5267,21 +5267,25 @@ function renderTopHardware() {
   const cudaTag = cudaVis ? ` · CVD=${cudaVis}` : '';
   const commitAvail = env.commit_avail_gb || 0;
   const telaVer = doc.tela_version ? ` · tela ${doc.tela_version}` : '';
+  // AMD/ROCm engines report a gfx arch and hipBLAS, so no CUDA toolkit or sm_ gating applies.
+  const isRocm = (env.backend || doc.backend) === 'rocm';
+  const archStr = isRocm ? (doc.gpu_arch || 'ROCm') : `sm_${cc}`;
+  const archTag = isRocm ? ` · ${archStr}` : '';
 
-  if (!doc.cc_supported) {
+  if (!doc.cc_supported && !isRocm) {
     dot.className = 'dot err';
     txt.textContent = `${gpuPrefix}${gpu} (sm_${cc})${cudaTag} · 架构不支持`;
     bT.textContent = `${gpuPrefix}显卡架构暂不支持 (sm_${cc})`;
     bS.textContent = '官方 Tela 预编译包需 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 v0.5.20+';
     return;
   }
-  const isTuring = cc >= 75 && cc < 86;
+  const isTuring = !isRocm && cc >= 75 && cc < 86;
   const envOk = rocmImageEngine() ? doc.hip_device_ok !== false : (env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false);
   const anyReady = models.ready_for_swap || models.ready_for_video || models.ready_for_image || models.ready_for_upscale;
 
   if (!envOk) {
     dot.className = 'dot warn';
-    txt.textContent = `${gpuPrefix}${gpu} (${vram}G)${telaVer}${cudaTag} · 需补齐运行库`;
+    txt.textContent = `${gpuPrefix}${gpu} (${vram}G)${telaVer}${cudaTag}${archTag} · 需补齐运行库`;
   } else if (isTuring) {
     dot.className = 'dot warn';
     txt.textContent = `${gpuPrefix}${gpu} (sm_${cc} Turing · ${vram}G)${telaVer}${cudaTag} · 需自编译内核`;
@@ -12211,8 +12215,9 @@ function renderGpuOptions(selEl, gpus, activeDev) {
     return;
   }
   selEl.innerHTML = list.map(g => {
-    const ccStr = g.backend === 'rocm' ? `ROCm ${esc(g.gpu_arch || '')}` : (g.gpu_cc ? `sm_${g.gpu_cc}` : 'CUDA');
-    const tag = g.is_blackwell ? ' · Blackwell' : (g.cc_supported === false ? ' · sm<86' : '');
+    const isAmd = g.vendor === 'amd' || g.backend === 'rocm';
+    const ccStr = isAmd ? (g.gpu_arch || 'ROCm') : (g.gpu_cc ? `sm_${g.gpu_cc}` : 'CUDA');
+    const tag = isAmd ? ' · ROCm' : (g.is_blackwell ? ' · Blackwell' : (g.cc_supported === false ? ' · sm<86' : ''));
     return `<option value="${g.index}" data-i18n-skip>GPU #${g.index} · ${esc(g.name)} (${g.vram_total_gb} GB · ${ccStr}${tag})</option>`;
   }).join('');
   selEl.value = list.some(g => g.index === activeDev) ? String(activeDev) : String(list[0].index);
@@ -12259,6 +12264,8 @@ function renderModelManager() {
   const gpus = env.gpus || [];
   const activeDev = Number(env.active_gpu_device ?? doc.gpu_device ?? 0);
   const cudaVis = env.cuda_visible_devices || '';
+  const isRocm = (env.backend || doc.backend) === 'rocm';
+  const archStr = isRocm ? (doc.gpu_arch || 'ROCm') : `sm_${cc || '?'}`;
 
   // Multi-GPU selector row (visible when multiple GPUs are present or CUDA_VISIBLE_DEVICES is set)
   const gpuRow = document.getElementById('mgrGpuRow');
@@ -12276,7 +12283,7 @@ function renderModelManager() {
     }
   }
 
-  // Precision options: 50-series gets NVFP4/INT4/INT8; 30/40-series gets INT4/INT8 (INT8 NEVER locked out!)
+  // Precision options: ROCm ships local int8_convrot / w4a8; 50-series gets NVFP4/INT4/INT8; 30/40-series gets INT4/INT8.
   const rocm = rocmImageEngine();
   const opts = rocm ? rocmImageFormats() : (doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []));
   const selectedPkgs = rocm ? new Set(['image']) : mgrPkgs;
@@ -12287,22 +12294,25 @@ function renderModelManager() {
   if (opts.length && !opts.includes(mgrPrec)) mgrPrec = opts[0];
 
   const hwBox = document.getElementById('mgrHwBox');
-  hwBox.className = 'hw-box' + (!doc.cc_supported ? ' err' : (vram > 0 && vram <= 12 ? ' warn' : ''));
+  hwBox.className = 'hw-box' + (!doc.cc_supported && !isRocm ? ' err' : (vram > 0 && vram <= 12 ? ' warn' : ''));
   const tVer = doc.tela_version ? ` · tela ${doc.tela_version}` : '';
-  const arch = rocm ? `ROCm ${doc.gpu_arch || ''}` : `sm_${cc || '?'}`;
-  const tkTag = !rocm && doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '';
+  const tkTag = isRocm ? ' · ROCm' : (doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '');
   const devTag = gpus.length > 1 ? `GPU #${activeDev} · ` : '';
-  document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · ${arch}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
-  const isTuringCard = doc.cc_supported && cc >= 75 && cc < 86;
-  document.getElementById('mgrHwDesc').textContent = rocm ? 'H3 Image · ' + opts.join(' / ').toUpperCase() : !doc.cc_supported
-    ? '官方 Tela 预编译包仅支持 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 tela.exe v0.5.20+。'
-    : (isTuringCard
-        ? 'Turing 架构 (sm_75)：tela v0.5.20+ 源码已支持编译运行，但 GitHub 官方发布包仅含 sm_86/89/120。'
-        : (doc.is_blackwell
-            ? 'RTX 50 系 Blackwell 架构：首选原生 NVFP4 (12.8G)，也支持 21G 魔搭直连原版 INT8 全块常驻。'
-            : '支持 Tela 50 层按块流式：推荐轻量 INT4 (11.8G)，若需魔搭阿里云直连或原版画质也可自选 21G INT8！'));
+  document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · ${archStr}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
+  const isTuringCard = !isRocm && doc.cc_supported && cc >= 75 && cc < 86;
+  document.getElementById('mgrHwDesc').textContent = isRocm
+    ? 'AMD / ROCm 后端：int8×int8 张量核 + 分组旋转，支持 W4A8 与 INT8 图像底座，50 层按块常驻或流式。'
+    : (!doc.cc_supported
+        ? '官方 Tela 预编译包仅支持 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 tela.exe v0.5.20+。'
+        : (isTuringCard
+            ? 'Turing 架构 (sm_75)：tela v0.5.20+ 源码已支持编译运行，但 GitHub 官方发布包仅含 sm_86/89/120。'
+            : (doc.is_blackwell
+                ? 'RTX 50 系 Blackwell 架构：首选原生 NVFP4 (12.8G)，也支持 21G 魔搭直连原版 INT8 全块常驻。'
+                : '支持 Tela 50 层按块流式：推荐轻量 INT4 (11.8G)，若需魔搭阿里云直连或原版画质也可自选 21G INT8！')));
 
-  const lbls = rocm ? {w4a8:'W4A8', int8:'INT8 ConvRot'} : { nvfp4: 'NVFP4 (50系首选)', int4: 'INT4 轻量通用', int8: 'INT8 原版(魔搭)' };
+  const lbls = rocm
+    ? { w4a8: 'W4A8 4bit (本地推荐)', int8: 'INT8 ConvRot' }
+    : { nvfp4: 'NVFP4 (50系首选)', int4: 'INT4 轻量通用', int8: 'INT8 原版(魔搭)' };
   document.getElementById('mgrPrecSeg').innerHTML = opts.map(o =>
     `<button class="seg-item ${mgrPrec === o ? 'active' : ''}" onclick="mgrPrec='${o}';renderModelManager()">${lbls[o]}</button>`
   ).join('');
@@ -12328,9 +12338,9 @@ function renderModelManager() {
 
   // Env warnings + FFmpeg status bar
   const issues = [];
-  if (!rocmImageEngine() && !env.cublas_ok) issues.push('缺少 CUDA 运行库');
+  if (!env.cublas_ok && !isRocm) issues.push('缺少 CUDA 运行库');
   if (!env.ffmpeg_ok) issues.push('缺少完整 FFmpeg');
-  if (!rocmImageEngine() && env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || 'NVIDIA 驱动过旧');
+  if (env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || (isRocm ? 'ROCm 运行时不可用' : 'NVIDIA 驱动过旧'));
   const warnBox = document.getElementById('mgrEnvWarn');
   warnBox.classList.toggle('hidden', issues.length === 0);
   if (issues.length) document.getElementById('mgrEnvWarnTxt').textContent = '环境提示：' + issues.join(' · ');
@@ -12390,8 +12400,12 @@ function renderModelManager() {
     },
     {
       id: 'image', title: '16MP 超清生图',
-      sub: (mgrPrec === 'nvfp4' && doc.is_blackwell) ? '真 H3-Image NVFP4 (6步 PDD)' : '真 H3-Image INT4 (6步 PDD)',
-      ids: [(mgrPrec === 'nvfp4' && doc.is_blackwell) ? 'dit_image_nvfp4' : 'dit_image_int4']
+      sub: isRocm
+        ? (mgrPrec === 'w4a8' ? 'H3-Image 剪枝 W4A8 (6步 PDD · 本地)' : 'H3-Image 剪枝 INT8-ConvRot (6步 PDD · 本地)')
+        : ((mgrPrec === 'nvfp4' && doc.is_blackwell) ? '真 H3-Image NVFP4 (6步 PDD)' : '真 H3-Image INT4 (6步 PDD)'),
+      ids: [isRocm
+        ? (mgrPrec === 'w4a8' ? 'dit_image_w4a8' : 'dit_image_int8')
+        : ((mgrPrec === 'nvfp4' && doc.is_blackwell) ? 'dit_image_nvfp4' : 'dit_image_int4')]
     },
     {
       id: 'video', title: '文生视频 & 首尾帧',
@@ -13252,7 +13266,9 @@ function renderUpdateModal() {
   const telaCard = document.getElementById('updTelaCard');
   const telaBadge = document.getElementById('updTelaBadge');
   telaCard.className = 'upd-card';
+  const isRocmEngine = tc.backend === 'rocm';
   const stMap = {
+    rocm_local: { cls: 'ok', bcls: 'b-green', lbl: 'ROCm 本机引擎' },
     optimal: { cls: 'ok', bcls: 'b-green', lbl: '最佳兼容' },
     compatible_upgradable: { cls: 'info', bcls: 'b-blue', lbl: '已兼容 · 可选升级' },
     upgrade_required: { cls: 'warn', bcls: 'b-amber', lbl: '建议升级引擎' },
@@ -13264,11 +13280,15 @@ function renderUpdateModal() {
   telaBadge.className = 'badge ' + m.bcls;
   telaBadge.textContent = m.lbl;
   document.getElementById('updTelaLocal').textContent = tc.tela_exists ? (tc.local_version ? 'v' + tc.local_version : '未知') : '未安装';
-  document.getElementById('updTelaBest').textContent = 'v' + (tc.best_version || '0.5.18');
-  document.getElementById('updTelaMin').textContent = 'v' + (tc.min_version || '0.5.1');
+  // A self-built ROCm engine has no upstream 0.5.x target: show it as not applicable instead of "needs v0.5.18".
+  document.getElementById('updTelaBest').textContent = isRocmEngine ? '不适用（自研后端）' : 'v' + (tc.best_version || '0.5.18');
+  document.getElementById('updTelaMin').textContent = isRocmEngine ? '不适用' : 'v' + (tc.min_version || '0.5.1');
   document.getElementById('updTelaSummary').textContent = tc.summary || '正在核对本机 Tela 引擎版本...';
   const tLink = document.getElementById('updTelaLink');
-  if (tLink && tc.releases_url) tLink.href = tc.releases_url;
+  if (tLink) {
+    tLink.classList.toggle('hidden', isRocmEngine);
+    if (!isRocmEngine && tc.releases_url) tLink.href = tc.releases_url;
+  }
 
   // Local Backups for 1-click Rollback
   const backups = info.backups || localMeta.backups || [];

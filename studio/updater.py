@@ -361,6 +361,7 @@ def evaluate_tela_compatibility(
     *,
     min_tela_version: str,
     best_tela_version: str,
+    backend: str = "cuda",
 ) -> dict[str, Any]:
     min_v = (min_tela_version or "0.4.21").strip().lstrip("vV")
     best_v = (best_tela_version or min_v).strip().lstrip("vV")
@@ -370,6 +371,28 @@ def evaluate_tela_compatibility(
     local_parsed = parse_semver(local_v)
     min_parsed = parse_semver(min_v) or (0, 4, 21)
     best_parsed = parse_semver(best_v) or min_parsed
+
+    if backend == "rocm":
+        # The fork versions itself independently ("0.1.0-rocm"); upstream 0.5.x compatibility
+        # numbers mean nothing here, so report the local build as the target.
+        if not tela_exists:
+            status, summary = "missing", "未检测到 bin/tela.exe，请放入 ROCm 版 tela.exe。"
+        else:
+            status, summary = (
+                "rocm_local",
+                f"本机为自研 ROCm 引擎 tela v{local_v or '?'}（非上游 v0.5.x 版本线），"
+                "能力以引擎 `doctor --json` 报告为准，无需升级到上游版本。",
+            )
+        return {
+            "local_version": local_v,
+            "tela_exists": bool(tela_exists),
+            "min_version": "",
+            "best_version": "",
+            "backend": "rocm",
+            "releases_url": "",
+            "status": status,
+            "summary": summary,
+        }
 
     if not tela_exists:
         status = "missing"
@@ -392,6 +415,7 @@ def evaluate_tela_compatibility(
         "tela_exists": bool(tela_exists),
         "min_version": min_v,
         "best_version": best_v,
+        "backend": backend,
         "releases_url": TELA_RELEASES_URL,
         "status": status,
         "summary": summary,

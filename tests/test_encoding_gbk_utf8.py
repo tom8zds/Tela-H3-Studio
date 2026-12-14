@@ -191,7 +191,9 @@ class WindowsGbkUtf8Tests(unittest.TestCase):
                 for sf in staged_files:
                     sf.unlink(missing_ok=True)
 
-    def test_last_tela_error_appends_actionable_gbk_utf8_hint(self):
+    # The CUDA engine's hint nudges to BEST_TELA_VERSION; on a ROCm host the hint drops that.
+    @patch.object(studio_app, "_tela_binary_is_rocm", return_value=False)
+    def test_last_tela_error_appends_actionable_gbk_utf8_hint(self, _is_rocm):
         tm = studio_app.TaskManager()
         tm.log("tela: No mapping for the Unicode character exists in the target multi-byte code page.")
         err = tm.last_tela_error()

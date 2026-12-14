@@ -633,7 +633,10 @@ class AntiRepetitionAndReleaseV041Tests(unittest.TestCase):
 
 
 class ReleaseV043AndTela058Tests(unittest.TestCase):
-    def test_v058_capabilities_doctor_build_and_cuda13_detection(self):
+    # These assertions describe the CUDA engine's version policy, so pin the backend regardless
+    # of which binary happens to sit in bin/ on the machine running the suite.
+    @patch.object(studio_app, "_tela_binary_is_rocm", return_value=False)
+    def test_v058_capabilities_doctor_build_and_cuda13_detection(self, _is_rocm):
         caps_058 = studio_app.compute_tela_capabilities("0.5.8")
         for key in (
             "res_multistep",
@@ -1130,7 +1133,8 @@ class ReleaseV047UpscalerAndAuditFixesTests(unittest.TestCase):
             )
             self.assertFalse(plan["vram_plan"]["commit_tight"], plan["vram_plan"])
 
-    def test_v047_cuda13_path_and_comfyui_models_preservation(self):
+    @patch.object(studio_app, "_tela_binary_is_rocm", return_value=False)
+    def test_v047_cuda13_path_and_comfyui_models_preservation(self, _is_rocm):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cu13_bin = root / "Lib" / "site-packages" / "nvidia" / "cu13" / "bin" / "x86_64"
