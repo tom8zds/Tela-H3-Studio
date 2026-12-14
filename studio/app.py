@@ -22,6 +22,7 @@ import secrets
 import shlex
 import shutil
 import site
+import atexit
 import socket
 import struct
 import subprocess
@@ -43,6 +44,7 @@ from pydantic import BaseModel
 import requests
 
 from studio.i18n import message, request_language
+from studio import rocm_session
 from studio.h3_prompt_skill import (
     H3_MAX_TOKENS,
     H3_TEMPERATURE,
@@ -467,6 +469,7 @@ def load_config() -> dict[str, Any]:
         "vram_policy": "auto",  # auto | quality | speed | low_vram
         "vram_budget_mode": "recommended",  # recommended | low | high | custom
         "vram_budget_custom_gb": 0.0,
+        "rocm_resident": True,
         "ram_budget_mode": "auto",  # auto | custom
         "ram_budget_custom_gb": 0.0,
         "spill_dir": "",
@@ -2321,6 +2324,8 @@ class TaskManager:
         kind = str(item.get("kind") or "generate")
         target_fn = item.get("_fn")
         target_args = item.get("_args") or ()
+        if kind != "image":
+            IMAGE_SESSION.release()
         self._begin_task_runtime("generate", title, preserve_debug_log=bool(item.get("_pump_continuing")))
         self._broadcast({"queue_event": "start", "task_id": item.get("id", ""), "title": title})
         self.log(f"▶ 开始任务：{title} (类型={kind})")
@@ -2376,6 +2381,7 @@ class TaskManager:
             if self.running:
                 QUEUE_CTRL.release_system_task()
                 raise HTTPException(status_code=409, detail=f"当前正在执行任务：{self.title}，请等待完成或先点击停止。")
+        IMAGE_SESSION.release(after_task=True)
         self._begin_task_runtime(task_type, title)
 
         def wrapper() -> None:
@@ -2602,6 +2608,8 @@ class TaskManager:
                     pass
 
 
+IMAGE_SESSION = rocm_session.ImageSession()
+atexit.register(IMAGE_SESSION.shutdown)
 TASKS = TaskManager()
 TASK_HISTORY = TaskHistoryStore(TASK_HISTORY_FILE, max_items=500)
 _LAST_BROADCAST_COMP_SEQ = 0
@@ -9286,6 +9294,7 @@ def compile_image_plan(
             "lora_family": infer_lora_family(final_lora),
             "extra_loras": [{"file": x["file"], "strength": x["strength"], "mode": x["mode"]} for x in img_extra_loras],
             "image_submode": submode,
+            "rocm_resident": rocm_session.enabled(cfg, doc),
             "upscaler": upscaler_spec,
             "upscaler_family": upscaler_fam,
             "dials": dial_specs_img,
@@ -9869,6 +9878,7 @@ class SettingsReq(BaseModel):
     vram_policy: str | None = None
     vram_budget_mode: str | None = None  # recommended | low | high | custom
     vram_budget_custom_gb: float | None = None
+    rocm_resident: bool | None = None
     ram_budget_mode: str | None = None  # auto | custom
     ram_budget_custom_gb: float | None = None
     spill_dir: str | None = None
@@ -10604,6 +10614,7 @@ def api_hw() -> dict[str, Any]:
     return {
         "ok": True,
         "gpu": gpu,
+        "rocm_session": IMAGE_SESSION.status(),
         "cpu": {"pct": cpu_pct},
         "ram": {"used_gb": ram_used, "total_gb": ram_tot, "pct": ram_pct},
         "task": {
@@ -10818,6 +10829,7 @@ def api_status() -> dict[str, Any]:
             "ffmpeg_needs_upgrade": ffmpeg_caps["needs_upgrade"],
             "ffmpeg_has_libx264": ffmpeg_caps["has_libx264"],
             "doctor": doctor,
+            "rocm_session": IMAGE_SESSION.status(),
             "vram_presets": compute_vram_budget_presets(
                 float(doctor.get("vram_total_gb") or 0.0),
                 float(doctor.get("vram_free_gb") or 0.0),
@@ -10886,6 +10898,18 @@ def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str,
     plan.pop("stage2_tmp_path", None)
     plan["readiness"] = _plan_readiness(plan, task_kind)
     return plan
+
+
+@app.get("/api/rocm/session")
+def api_rocm_session() -> dict[str, Any]:
+    return IMAGE_SESSION.status()
+
+
+@app.post("/api/rocm/session/free")
+def api_rocm_free() -> dict[str, Any]:
+    if not IMAGE_SESSION.release():
+        raise HTTPException(status_code=409, detail="请等待当前图像任务完成或先取消任务。")
+    return IMAGE_SESSION.status()
 
 
 @app.get("/api/task")
@@ -11194,6 +11218,11 @@ def api_setup_newbie(req: NewbieSetupReq) -> dict[str, Any]:
 @app.post("/api/settings")
 def api_save_settings(req: SettingsReq) -> dict[str, Any]:
     cfg = load_config()
+    session_keys = ("models_dir", "extra_models_dirs", "gpu_device", "rocm_resident", "ram_budget_mode",
+                    "ram_budget_custom_gb", "comfyui_fallback", "vram_budget_mode", "vram_budget_custom_gb", "vram_policy")
+    previous = [cfg.get(k) for k in session_keys]
+    if req.rocm_resident is not None:
+        cfg["rocm_resident"] = req.rocm_resident
     if req.models_dir is not None and req.models_dir.strip():
         mdir = _resolve_comfy_models_dir(req.models_dir)
         prev_mdir = str(cfg.get("models_dir") or "").strip()
@@ -11356,6 +11385,8 @@ def api_save_settings(req: SettingsReq) -> dict[str, Any]:
     if cfg.get("mcp_lan_enabled") and not str(cfg.get("mcp_lan_token") or "").strip():
         cfg["mcp_lan_token"] = generate_mcp_token()
     save_config(cfg)
+    if previous != [cfg.get(k) for k in session_keys]:
+        IMAGE_SESSION.release(after_task=True)
     mcp_res = _sync_mcp_server_from_config(cfg) if mcp_touched else _build_mcp_status(cfg)
     safe_cfg = dict(cfg)
     safe_cfg["has_llm_key"] = bool((cfg.get("llm_api_key") or "").strip())
@@ -11647,6 +11678,7 @@ def _schedule_server_exit(exit_code: int, delay_sec: float = 0.35) -> None:
             sys.stderr.flush()
         except Exception:
             pass
+        IMAGE_SESSION.shutdown()
         os._exit(int(exit_code))
 
     threading.Thread(target=_trigger, daemon=True).start()
@@ -14992,8 +15024,17 @@ def _worker_gen_image(
     else:
         TASKS.log(f"执行超清生图 ({size}, 底座: {final_ckpt}, 参考图={len(refs)}) ...")
     TASKS.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
+    stats = None
     try:
-        rc = TASKS.run_cmd(plan["cmd"], env=_tela_runtime_env(cfg), capture_tela_hud=True)
+        if eff.get("rocm_resident"):
+            # Rust reads UTF-8 paths directly. Keep model paths stable across requests.
+            TASKS.log(f"[CMD] {plan['cmd_display']}")
+            parser = TelaHudParser(on_hud=TASKS.update_hud, on_status=TASKS.update_hud_status, on_log=TASKS.log)
+            stats = IMAGE_SESSION.render(TASKS, plan["cmd"], BIN_DIR, _tela_runtime_env(cfg), parser)
+            rc = 0
+        else:
+            IMAGE_SESSION.release()
+            rc = TASKS.run_cmd(plan["cmd"], env=_tela_runtime_env(cfg), capture_tela_hud=True)
         if rc == 0:
             _finalize_render_out_path(tela_out_path, out_path, is_staged)
     finally:
@@ -15017,6 +15058,7 @@ def _worker_gen_image(
     )
     _write_output_meta(out_path, {
         "kind": "image",
+        **({"rocm_session": stats} if stats is not None else {}),
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "checkpoint": final_ckpt,
         "lora": final_lora,
@@ -15037,6 +15079,7 @@ def _worker_gen_image(
     _record_last_run("image", checkpoint=final_ckpt, lora=final_lora, size=actual_size, quant=str(cfg.get("text_quant") or ""), name=out_path.stem)
     return {
         "kind": "image",
+        **({"rocm_session": stats} if stats is not None else {}),
         "path": str(out_path),
         "url": out_url,
         "name": out_path.name,
@@ -16756,6 +16799,7 @@ def main() -> None:
     try:
         server.run()
     finally:
+        IMAGE_SESSION.shutdown()
         try:
             MCP_SERVER.stop()
         except Exception:

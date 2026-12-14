@@ -3908,6 +3908,17 @@
     </div>
     <div class="modal-b">
       <div class="cfg-pane" id="cfgPane-models">
+      <div class="cfg-section hidden" id="cfgRocmSession">
+        <div class="sw-row">
+          <span>ROCm 图像模型常驻</span>
+          <label class="sw"><input type="checkbox" id="cfgRocmResident" checked /><span class="sw-bg"></span></label>
+        </div>
+        <div class="sub">连续出图复用模型和提示词缓存，空闲 5 分钟后自动释放。</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="sub mono" id="cfgRocmStats" role="status"></span>
+          <button type="button" class="btn btn-sm" id="cfgRocmFree" onclick="freeRocmSession()" disabled>释放缓存</button>
+        </div>
+      </div>
       <div>
         <div class="lbl">模型目录 (TELA_MODELS)</div>
         <div style="display:flex;gap:7px;">
@@ -4904,6 +4915,10 @@ async function refreshHw() {
   try {
     const d = await apiJson('/api/hw');
     if (!d || d.ok === false) return;
+    if (appStatus?.env && d.rocm_session) {
+      appStatus.env.rocm_session = d.rocm_session;
+      renderRocmSession(d.rocm_session);
+    }
     const g = d.gpu || {};
     const gpuEl = document.getElementById('hwGpu');
     const vramEl = document.getElementById('hwVram');
@@ -12796,6 +12811,25 @@ function switchSettingsTab(tab) {
   });
 }
 
+function renderRocmSession(session) {
+  const el = document.getElementById('cfgRocmStats');
+  const free = document.getElementById('cfgRocmFree');
+  if (!el || !free) return;
+  const last = session?.last || {};
+  const gib = bytes => (Number(bytes || 0) / 1073741824).toFixed(2);
+  el.textContent = !session?.running ? '当前无常驻进程' : session.busy ? '正在生成' :
+    `PID ${session.pid} · DiT ${gib(last.dit_vram_bytes)} GiB · RAM ${gib(last.host_resident_bytes)} GiB`;
+  free.disabled = !session?.running || !!session.busy;
+}
+
+async function freeRocmSession() {
+  try {
+    const session = await apiJson('/api/rocm/session/free', {method:'POST'});
+    appStatus.env.rocm_session = session;
+    renderRocmSession(session);
+  } catch (err) { toast(err.message); }
+}
+
 function fillSettingsModal() {
   switchSettingsTab(activeSettingsTab || 'models');
   syncThemeControls();
@@ -12817,6 +12851,11 @@ function fillSettingsModal() {
       : '尚未配置完整版 FFmpeg';
   }
   refreshSettingsGpuAndVram();
+  const showSession = rocmImageEngine() && env.doctor?.capabilities?.studio_session === 1;
+  document.getElementById('cfgRocmSession')?.classList.toggle('hidden', !showSession);
+  const resident = document.getElementById('cfgRocmResident');
+  if (resident) resident.checked = c.rocm_resident !== false;
+  if (showSession) renderRocmSession(env.rocm_session);
   const rMode = c.ram_budget_mode === 'custom' ? 'custom' : 'auto';
   const rModeEl = document.getElementById('cfgRamBudgetMode');
   if (rModeEl) rModeEl.value = rMode;
@@ -13009,6 +13048,8 @@ async function saveSettings() {
       vram_budget_custom_gb: cfgVramBudgetMode === 'custom'
         ? customGbVal
         : (Number.isFinite(customGbVal) && customGbVal >= minG && customGbVal <= maxG ? customGbVal : 0),
+      ...(rocmImageEngine() && appStatus?.env?.doctor?.capabilities?.studio_session === 1
+        ? {rocm_resident: document.getElementById('cfgRocmResident').checked} : {}),
       ram_budget_mode: ramMode,
       ram_budget_custom_gb: ramMode === 'custom' ? ramGbVal : (Number.isFinite(ramGbVal) && ramGbVal >= 4 && ramGbVal <= maxRam ? ramGbVal : 0),
       spill_dir: (document.getElementById('cfgSpillDir')?.value || '').trim(),

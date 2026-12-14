@@ -4,7 +4,7 @@
 
 ## 运行边界
 
-Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使用独立构建的 Rust + HIP 程序，Studio 的运行环境不承担模型推理。每次启动 `render` 都是新的进程，跨请求的参考图特征和文本条件缓存需由常驻服务或会话持有。
+Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使用独立构建的 Rust + HIP 程序，Studio 的运行环境不承担模型推理。支持 `capabilities.studio_session=1` 的引擎默认保持一个本地 `tela.exe --studio-session` 子进程。未提供该能力或关闭常驻时沿用单次 `render`。
 
 目标验证环境为 Windows x64、Radeon RX 7900 GRE 和 ROCm 10.2。请将适配的引擎放在独立的测试目录中，保留现有安装和模型。引擎、模型、运行库、用户配置及生成内容均不随此分支分发。
 
@@ -25,6 +25,14 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 
 在 ROCm 模式下，模型管家只推荐引擎支持的图像精度。W4A8 与 INT8 ConvRot 图像底座由用户关联本地目录，组合下载只包含缺少的 INT8 文本编码器和 2D 图像 VAE。目录中已有的其他权重仍会保留。下载图像模型不会触发 CUDA 或 FFmpeg 自动安装。视频、换人和超分在引擎尚未提供相应能力时会在入队前提示。
 
+## 常驻出图
+
+在「全局设置 → 模型与显存」可以关闭「ROCm 图像模型常驻」或点击「释放缓存」。任务完成后，面板显示 PID、DiT 驻留显存与主机缓存有效载荷。这些数值不包含全部进程内存。连续任务通过本地管道顺序提交，无需另开 HTTP 服务。命令预览仍显示等价的单次 `render` 参数。
+
+- 默认空闲 5 分钟退出。切换模型或设备会重建会话。临时文件、提示词、尺寸、种子、参考图和遮罩按请求读取。
+- 任务执行时手动释放返回 409。停止任务会结束对应子进程，下一项自动重新加载。失败的请求不会自动重发。
+- `GET /api/rocm/session` 返回上一次任务的耗时、命中数和驻留字节数。`POST /api/rocm/session/free` 只关闭本实例启动的空闲进程。原始图片与模型文件保持原位。
+
 ## 静帧局部重绘
 
 在简易或专业模式中选择「生图 → 局部重绘」。当 `doctor` 同时报告 `backend=rocm` 和 `capabilities.inpaint=true` 时，Studio 使用 H3 Image，将底图传入 `--canvas`，附加的 0–4 张参考图按顺序传入 `--ref`。旧版 ROCm 引擎需要先更新。CUDA 版本沿用 Ref2VA 与 Pika 流程。
@@ -41,6 +49,7 @@ Studio 提供界面与任务队列，`bin/tela.exe` 提供推理。AMD 路径使
 | 文件 | 改动 |
 |---|---|
 | `studio/app.py` | 检测 ROCm 版本标记，读取引擎声明的能力，识别 AMD 显存，选择图像权重并生成相应命令。 |
+| `studio/rocm_session.py` 与 `tests/test_rocm_session.py` | 管理本机推理子进程，验证复用、取消、异常恢复、空闲退出和手动释放。 |
 | `studio/model_registry.py` | 添加本地图像 INT8、W4A8 模型条目，区分 W4A8 与其他 INT4 布局。 |
 | `studio/static/index.html` 和 `studio/static/locales/` | 根据引擎能力控制图像选项、模型列表、设备提示和重绘说明，补充三语词条。 |
 | `tests/test_rocm_image.py` 和 `tests/i18n.test.cjs` | 覆盖引擎切换、模型选择、有序参考图、重绘参数及历史任务恢复。 |

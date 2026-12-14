@@ -4583,5 +4583,13 @@
   "底座目录": "checkpoint directory",
   "下载仅包含缺少的文本编码器和图像": "Downloads cover only the missing text encoder and image",
   "请关联本地 H3 Image 底座目录": "Link the local H3 Image checkpoint directory",
-  "请关联本地 H3 Image 底座目录，下载仅包含缺少的文本编码器和图像 VAE。": "Link the local H3 Image checkpoint directory. Only the missing text encoder and image VAE will be downloaded."
+  "请关联本地 H3 Image 底座目录，下载仅包含缺少的文本编码器和图像 VAE。": "Link the local H3 Image checkpoint directory. Only the missing text encoder and image VAE will be downloaded.",
+  "图像模型常驻": "Keep image models loaded",
+  "ROCm 图像模型常驻": "Keep ROCm image models loaded",
+  "连续出图复用模型和提示词缓存，空闲 5 分钟后自动释放。": "Reuse models and prompt caches across renders. Release them after 5 idle minutes.",
+  "连续出图复用模型和提示词缓存": "Reuse model and prompt caches",
+  "分钟后自动释放": "minutes before automatic release",
+  "释放缓存": "Release cache",
+  "当前无常驻进程": "No resident worker",
+  "正在生成": "Rendering"
 }
