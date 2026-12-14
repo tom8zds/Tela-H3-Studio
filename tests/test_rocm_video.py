@@ -43,6 +43,21 @@ class RocmVideoTests(unittest.TestCase):
         self.assertTrue(self.scan['ready_for_video'])
         self.assertFalse(self.scan['ready_for_image'])
 
+    def test_attention_default_and_explicit_override(self):
+        self.assertFalse(self.plan(attn_quant='bf16-wmma')['ok'])
+        self.assertNotIn('--quant',self.plan(attn_quant='bf16')['cmd'])
+        self.doc['capabilities'].update(video_attention=['bf16','bf16-wmma'],video_attention_default='bf16-wmma')
+        auto = self.plan()
+        self.assertEqual(auto['effective']['attn_quant'],'bf16-wmma')
+        self.assertNotIn('--quant',auto['cmd'])
+        for mode in ['bf16','bf16-wmma']:
+            plan = self.plan(attn_quant=mode)
+            self.assertTrue(plan['ok'],plan['conflicts'])
+            self.assertEqual(plan['effective']['attn_quant'],mode)
+            cmd = plan['cmd']
+            self.assertEqual(cmd[cmd.index('--quant')+1],f'attn={mode}')
+        self.assertFalse(self.plan(attn_quant='fp8')['ok'])
+
     def test_silent_needs_no_audio_model(self):
         self.scan['catalog'].pop()
         self.assertFalse(self.plan()['ok'])

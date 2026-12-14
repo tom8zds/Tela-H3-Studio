@@ -5397,11 +5397,33 @@ function rocmVideoHint(sub) {
     ? 'FL2VA · 上传首帧生成视频，留空使用文字。支持生成声音或静音。'
     : 'ROCm · FL2VA / Ref2VA INT4 · Euler · 24 fps · H.264';
 }
+function syncRocmVideoAttention(sel) {
+  const active = rocmT2V();
+  const choices = appStatus?.env?.doctor?.capabilities?.video_attention;
+  const supported = active && Array.isArray(choices) ? ['bf16','bf16-wmma'].filter(v => choices.includes(v)) : [];
+  if (!active && !sel.dataset.rocmVideo) return false;
+  for (const opt of [...sel.options]) {
+    if (opt.dataset.rocmVideo && !supported.includes(opt.value)) opt.remove();
+    else if (opt.value !== 'auto' && !opt.dataset.rocmVideo) opt.hidden = opt.disabled = active;
+  }
+  for (const v of supported) {
+    if (![...sel.options].some(o => o.value === v)) {
+      const opt = new Option(v === 'bf16' ? 'BF16 Flash' : 'BF16 WMMA', v);
+      opt.dataset.rocmVideo = '1';
+      sel.add(opt);
+    }
+  }
+  if (active) sel.dataset.rocmVideo = '1'; else delete sel.dataset.rocmVideo;
+  sel.disabled = active && !supported.length;
+  if (sel.selectedIndex < 0 || sel.selectedOptions[0]?.disabled) sel.value = 'auto';
+  return active;
+}
 function setRocmVideoControls(initial) {
   const active = rocmT2V();
   const caps = appStatus?.env?.doctor?.capabilities || {};
   document.documentElement.classList.toggle('rocm-t2v', active);
   document.documentElement.classList.toggle('rocm-i2v', active && caps.image_to_video === true);
+  syncRocmVideoAttention(document.getElementById('pvAttnQuant'));
   const enabled = {standard:true, fl2va:caps.video_keyframes === true, multiref:caps.reference_to_video === true};
   for (const btn of document.querySelectorAll('#bVidSubSeg .seg-item,#pVidSubSeg .seg-item')) {
     btn.disabled = active && !enabled[btn.dataset.val];
@@ -5418,7 +5440,7 @@ function setRocmVideoControls(initial) {
     const el = document.getElementById(id);
     for (const opt of el.options) opt.disabled = active && opt.value !== 'none' && !(sound && opt.value === 'generate');
   }
-  for (const id of ['pvKnots','pvSpark','pvTau','pvWarm','pvMinRows','pvStepCache','pvWinMode','pvCudaGraph','pvRefCache','pvRefVlmDrop','pvExtra','pvAttnQuant','pvDitQuant']) {
+  for (const id of ['pvKnots','pvSpark','pvTau','pvWarm','pvMinRows','pvStepCache','pvWinMode','pvCudaGraph','pvRefCache','pvRefVlmDrop','pvExtra','pvDitQuant']) {
     const el = document.getElementById(id);
     if (el && (active || el.dataset.rocmDisabled)) {
       el.disabled = active;
@@ -5714,6 +5736,7 @@ function refreshCompatibilitySelects() {
   ['pvAttnQuant', 'psAttnQuant'].forEach(id => {
     const sel = document.getElementById(id);
     if (!sel) return;
+    if (id === 'pvAttnQuant' && syncRocmVideoAttention(sel)) return;
     for (const opt of sel.options) {
       if (opt.value === 'fp4') opt.disabled = (cc > 0 && cc < 120) || caps.attn_fp4 === false;
       else opt.disabled = false;

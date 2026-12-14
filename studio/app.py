@@ -7126,7 +7126,13 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             'rocm_video_sampling', '请选择 Euler、整段生成，关闭自定义 Sigmas、分窗、Spark 和步间缓存。')
     require(req.upscaler in ('', 'off') and req.latent_upscaler in ('', 'off') and req.color_match == 'off',
             'rocm_video_post', 'ROCm 视频暂不支持串联超分、潜空间二采或全图调色。')
-    require(req.dit_quant in ('auto', 'w4a8', 'int4') and req.attn_quant in ('auto','bf16')
+    # Older ROCm engines always used BF16 and did not accept an attention flag.
+    advertised = caps.get('video_attention')
+    attention_modes = [v for v in ('bf16', 'bf16-wmma') if isinstance(advertised, list) and v in advertised]
+    attention = req.attn_quant
+    require(attention == 'auto' or attention in (attention_modes or ['bf16']),
+            'rocm_video_attention', '当前引擎不支持所选的视频注意力模式。')
+    require(req.dit_quant in ('auto', 'w4a8', 'int4')
             and req.vae_dec_quant in ('auto','int8') and req.cuda_graph in ('off','auto')
             and _normalize_text_quant(cfg.get('text_quant') or 'auto') in ('auto','int8'),
             'rocm_video_precision', '请选择分组 INT4 底座、INT8 文本塔和 INT8 视频 VAE。')
@@ -7187,6 +7193,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler','euler','--steps',str(steps),
             '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
+    if attention in attention_modes:
+        cmd += ['--quant', f'attn={attention}']
     guide_count = sum(_is_video_path(v) for v in req.ref_items)
     if guide_count:
         ffprobe = find_tool('ffprobe')
@@ -7210,6 +7218,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['-o',output]
     summary = f'ROCm · {workflow} · {frames} 帧 · {padded} 帧采样 · 至少 {rows} 行 · Euler {steps} 步 · {budget or "VRAM auto"}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
+               attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
                lora='none',video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
                size=size,frames=frames,padded_frames=padded,steps=steps,
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
