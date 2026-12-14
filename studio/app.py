@@ -7003,6 +7003,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler','euler','--steps',str(steps),
             '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
+    if caps.get('video_preview'):
+        cmd += ['--preview', 'on']
     if req.cfg > 1:
         cmd += ['--prompt-neg',negative or '@negative.txt']
     policy = cfg.get('vram_policy','auto')
@@ -10880,6 +10882,8 @@ def api_status() -> dict[str, Any]:
     )
     if doctor.get("backend") == "rocm":
         _rocm_image_status(scan, doctor.get("capabilities") or {})
+        if not ffmpeg_path:
+            scan["ready_for_video"] = False
         if doctor.get("hip_device_ok") is False:
             scan["ready_for_image"] = False
             scan["ready_for_video"] = False
@@ -15589,7 +15593,7 @@ def _worker_gen_video(
     # Record accurate effective duration: inpaint auto-aligns to the canvas frame
     # count, storyboards sum every shot's frames/seconds.
     meta_frames = int(eff.get("frames") or frames) if submode == "inpaint" else frames
-    meta_seconds = float(req.seconds)
+    meta_seconds = frames / 24.0 if doc.get("backend") == "rocm" else float(req.seconds)
     if submode == "inpaint":
         final_inp_meta = probe_media_file(out_path)
         probed_f = int(final_inp_meta.get("nb_frames") or 0)
@@ -15603,6 +15607,9 @@ def _worker_gen_video(
         elif meta_frames > 0:
             meta_seconds = round(meta_frames / 24.0, 2)
     meta_extra: dict[str, Any] = {}
+    if doc.get("backend") == "rocm":
+        meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
+                          steps=eff["steps"], shift=eff["shift"], fps=24)
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
@@ -15660,7 +15667,7 @@ def _worker_gen_video(
         "rel": out_rel,
         "output_rel": out_rel,
         "size": actual_size,
-        "seconds": meta_seconds if submode == "inpaint" else req.seconds,
+        "seconds": meta_seconds if submode == "inpaint" or doc.get("backend") == "rocm" else req.seconds,
         "seed": actual_seed,
     }
     if meta_extra.get("split_clips"):

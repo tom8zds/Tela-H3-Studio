@@ -76,3 +76,21 @@ class RocmVideoTests(unittest.TestCase):
                 p.write_bytes(struct.pack('<Q',len(raw))+raw)
                 self.assertEqual(studio.inspect_safetensors_header(p)['rocm_video_int4'],expected)
                 header.pop('blocks.0.attn.qkv_proj.smooth_scale',None)
+
+    def test_preview_is_capability_gated(self):
+        self.assertNotIn('--preview', self.plan()['cmd'])
+        self.doc['capabilities']['video_preview'] = True
+        cmd = self.plan()['cmd']
+        self.assertEqual(cmd[cmd.index('--preview') + 1], 'on')
+
+    def test_video_job_releases_the_image_session_first(self):
+        manager = studio.TaskManager()
+        events = []
+        def render():
+            events.append('render')
+            return {'kind':'video'}
+        with patch.object(studio.IMAGE_SESSION,'release',side_effect=lambda: events.append('free')), \
+             patch.object(manager,'_begin_task_runtime'), patch.object(manager,'log'):
+            result = manager.run_queued_render({'kind':'video','_fn':render})
+        self.assertEqual(result['status'],'done')
+        self.assertEqual(events,['free','render'])

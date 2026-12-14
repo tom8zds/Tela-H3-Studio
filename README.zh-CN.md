@@ -1,6 +1,6 @@
 # Tela Studio v0.4.14
 
-> **ROCm 适配分支** — 使用 Rust/HIP 图像引擎请先阅读 [AMD 配置与可用工作流](docs/ROCm.md)。下方 CUDA 安装说明适用于上游发行版。
+> **ROCm 适配分支** — 使用 Rust/HIP 文生视频、常驻出图与编辑功能请先阅读 [AMD 配置与可用工作流](docs/ROCm.md)。下方 CUDA 安装说明适用于上游发行版。
 
 [![多语言支持 / Language Support: English · 简体中文 · 繁體中文](https://img.shields.io/badge/Language-EN%20%7C%20%E7%AE%80%E4%BD%93%20%7C%20%E7%B9%81%E9%AB%94-blue)](#多语言支持--language-support)
 [![Release: v0.4.14](https://img.shields.io/badge/Release-v0.4.14-2563EB)](https://github.com/panxxpan/Tela-H3-Studio/releases)
