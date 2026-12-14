@@ -64,6 +64,10 @@ python -m unittest discover -s tests -p test_rocm_generation.py -v
 3. 保留自动步数和 CFG 1。默认强度 0.75 使用六步时间表的最后三个区间，细节变化较小。大幅材质替换可尝试强度 1.0，执行完整六步。专业模式可以设置差分扩散。
 4. ROCm 重绘时会禁用 FaceFix 和全图调色，保护最终遮罩中为黑色的 RGB 像素。命令预览应显示 H3 Image 底座、INT8 文本塔和图像 VAE。若显示 Ref2VA 或 Pika，请先核对运行的二进制和分支。
 
+## 静帧注意力
+
+自动模式沿用已安装引擎的选择。新版 Windows gfx1100 引擎默认 BF16 WMMA，`doctor --json` 的 `capabilities.image_attention_default` 可查看。旧进程需要加载新二进制后才能生效。相同种子在不同算子上可能生成不同像素。复现旧版 Flash 图片可在专业模式额外参数中添加 `--quant attn=bf16`，或在请求中指定 `attn_quant=bf16`。选择一种方式即可。视频默认保持不变。
+
 ## 原生 8 MP 与 16 MP
 
 简易、专业模式沿用六种宽高比的大图档位。新引擎 `doctor.capabilities` 提供 `image_max_edit_patches=16384`、`image_canvas_max_side=6144` 和 `image_chunking=true`。参考编辑和重绘最多 16,777,216 个目标像素，画布每边 64–6144。仍支持最多 4 张有序参考图。旧版引擎在入队前拒绝明显超过其序列或画布上限的编辑请求，不会静默缩图。

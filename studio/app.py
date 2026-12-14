@@ -9448,6 +9448,11 @@ def compile_image_plan(
         tela_caps=tela_caps_img,
     )
 
+    # Auto follows the installed engine. Preserve an explicit image path
+    # for reproducing BF16 Flash outputs after the gfx1100 default change.
+    if rocm and req.attn_quant in ("bf16", "bf16-wmma", "bf16-compensated"):
+        flags += ["--quant", f"attn={req.attn_quant}"]
+
     # P0-3: omit `--models` when ComfyUI fallback roots exist (see compile_video_plan).
     img_models_args: list[str] = (
         ["--models", models_dir]

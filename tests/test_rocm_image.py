@@ -102,6 +102,15 @@ class RocmImageTests(unittest.TestCase):
         self.assertNotIn('rocm_edit_size', errors(size='4128x4096', **plain))
         self.assertIn('rocm_image_upscale', errors(size='4096x4096', upscaler='seedvr2'))
 
+    def test_image_attention_auto_and_explicit_overrides(self):
+        self.doc['capabilities']['image_attention_default'] = 'bf16-wmma'
+        for mode in ['auto', 'bf16', 'bf16-wmma', 'bf16-compensated', 'int8']:
+            with self.subTest(mode=mode):
+                p = self.plan(attn_quant=mode)
+                self.assertTrue(p['ok'], p['conflicts'])
+                self.assertEqual([x for x in p['cmd'] if x.startswith('attn=')],
+                                 [] if mode == 'auto' else [f'attn={mode}'])
+
     def test_engine_formats_and_missing_models(self):
         self.doc['capabilities']['dit_quant'] = ['int8']
         self.assertEqual(self.plan()['effective']['ckpt_precision'], 'int8')
