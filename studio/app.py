@@ -9300,14 +9300,31 @@ def compile_image_plan(
                 "rocm_image_text", "ROCm 需要 Qwen3-VL 32B INT8 文本编码器。")
         require(img_vae.lower() != "off", "rocm_image_vae", "ROCm 生图需要 FP16 图像 VAE。")
         require(len(refs) <= 4, "rocm_image_refs", "ROCm 最多支持 4 张参考图。")
+        # New engines cap target patches independently of the text and reference
+        # condition. Legacy engines cap the combined sequence at 4608 rows.
+        target_patches = ((tw + 31) // 32) * ((th + 31) // 32)
+        def declared_limit(name: str, default: int) -> int:
+            value = engine_caps.get(name)
+            return value if type(value) is int and value > 0 else default
+
+        edit_limit = declared_limit("image_max_edit_patches", 0)
+        if refs:
+            if edit_limit:
+                require(target_patches <= edit_limit, "rocm_edit_size",
+                        f"当前 ROCm 引擎的参考图编辑上限为 {edit_limit:,} 个目标图块，当前需要 {target_patches:,} 个。请降低输出尺寸。")
+            else:
+                require(target_patches < 4608, "rocm_edit_size",
+                        "当前 ROCm 引擎的参考编辑合计上限为 4,608 行。请升级引擎以使用 8 MP 或 16 MP 编辑。")
         require(final_lora in ("", "none") and not img_extra_loras, "rocm_image_lora", "ROCm H3 Image 暂不支持 LoRA。")
         require(req.upscaler in ("", "off"), "rocm_image_upscale", "ROCm H3 Image 暂不支持串联超分。")
         if is_inpaint:
             require(native_canvas, "rocm_canvas_missing", "当前 ROCm 引擎未声明局部重绘能力，请更新引擎。")
             require(not req.facefix, "rocm_no_facefix", "当前 ROCm 引擎不支持 FaceFix。")
             require(req.color_match == "off", "rocm_no_color_match", "请关闭全图调色以保留遮罩保护区的原始颜色。")
-            require(min(tw, th) >= 64 and max(tw, th) <= 4096 and tw * th <= 4_194_304,
-                    "rocm_canvas_size", "ROCm 画布每边支持 64–4096 像素，总像素不能超过 4,194,304。")
+            canvas_side = declared_limit("image_canvas_max_side", 4096)
+            canvas_patches = edit_limit or 4096
+            require(min(tw, th) >= 64 and max(tw, th) <= canvas_side and target_patches <= canvas_patches,
+                    "rocm_canvas_size", f"当前 ROCm 画布每边支持 64–{canvas_side} 像素，总像素不能超过 {canvas_patches * 1024:,}。请调整尺寸或升级引擎。")
             require(0 <= req.mask_grow <= 512 and 0 <= req.mask_feather <= 512,
                     "rocm_mask_radius", "遮罩膨胀与羽化半径需在 0–512 像素之间。")
             require(req.diff_diffusion.strip().lower() in ("auto", "on", "off"),

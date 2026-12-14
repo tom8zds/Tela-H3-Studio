@@ -12265,7 +12265,7 @@ function renderModelManager() {
   const activeDev = Number(env.active_gpu_device ?? doc.gpu_device ?? 0);
   const cudaVis = env.cuda_visible_devices || '';
   const isRocm = (env.backend || doc.backend) === 'rocm';
-  const archStr = isRocm ? (doc.gpu_arch || 'ROCm') : `sm_${cc || '?'}`;
+  const archStr = isRocm ? `ROCm ${doc.gpu_arch || ''}`.trim() : `sm_${cc || '?'}`;
 
   // Multi-GPU selector row (visible when multiple GPUs are present or CUDA_VISIBLE_DEVICES is set)
   const gpuRow = document.getElementById('mgrGpuRow');
@@ -12296,7 +12296,7 @@ function renderModelManager() {
   const hwBox = document.getElementById('mgrHwBox');
   hwBox.className = 'hw-box' + (!doc.cc_supported && !isRocm ? ' err' : (vram > 0 && vram <= 12 ? ' warn' : ''));
   const tVer = doc.tela_version ? ` · tela ${doc.tela_version}` : '';
-  const tkTag = isRocm ? ' · ROCm' : (doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '');
+  const tkTag = !isRocm && doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '';
   const devTag = gpus.length > 1 ? `GPU #${activeDev} · ` : '';
   document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · ${archStr}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
   const isTuringCard = !isRocm && doc.cc_supported && cc >= 75 && cc < 86;
@@ -12340,7 +12340,10 @@ function renderModelManager() {
   const issues = [];
   if (!env.cublas_ok && !isRocm) issues.push('缺少 CUDA 运行库');
   if (!env.ffmpeg_ok) issues.push('缺少完整 FFmpeg');
-  if (env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || (isRocm ? 'ROCm 运行时不可用' : 'NVIDIA 驱动过旧'));
+  if (isRocm) {
+    if (doc.hip_device_ok === false || (env.driver?.backend === 'rocm' && env.driver.driver_ok === false))
+      issues.push(env.driver?.driver_warn || 'ROCm 运行时不可用');
+  } else if (env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || 'NVIDIA 驱动过旧');
   const warnBox = document.getElementById('mgrEnvWarn');
   warnBox.classList.toggle('hidden', issues.length === 0);
   if (issues.length) document.getElementById('mgrEnvWarnTxt').textContent = '环境提示：' + issues.join(' · ');

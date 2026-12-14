@@ -356,6 +356,10 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   assert.doesNotMatch(forms.get('mgrPrecSeg').innerHTML,/INT4/);
   assert.ok(forms.get('mgrQuantTools').classList.contains('hidden'));
   assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
+  vm.runInContext(`appStatus.env.driver.backend='rocm'; renderModelManager();`,f.context);
+  assert.ok(!forms.get('mgrEnvWarn').classList.contains('hidden'));
+  vm.runInContext(`appStatus.env.driver.driver_ok=true; renderModelManager();`,f.context);
+  assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
   assert.match(forms.get('mgrPkgGrid').innerHTML,/H3 Image/);
   assert.doesNotMatch(forms.get('mgrPkgGrid').innerHTML,/Ref2VA|Pika/);
   assert.equal(forms.get('mgrDlTotal').textContent,'27.1 GB');

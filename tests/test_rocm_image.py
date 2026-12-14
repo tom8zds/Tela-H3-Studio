@@ -69,6 +69,39 @@ class RocmImageTests(unittest.TestCase):
         self.assertIn('rocm_canvas_missing', {c['id'] for c in self.plan()['conflicts']})
         self.assertTrue(self.plan(canvas_path='', mask_path='')['ok'])
 
+    def test_large_native_presets_preserve_output_and_reference_order(self):
+        self.doc['capabilities'].update(image_max_edit_patches=16384, image_canvas_max_side=6144,
+                                        image_chunking=True)
+        for aspect in ['9:16', '3:4', '4:3', '16:9', '21:9', '1:1']:
+            for mp in ['4mp', '8mp', '16mp']:
+                size = studio.IMAGE_SIZE_MAP[aspect, mp]
+                for canvas, refs in [(False, []), (False, ['a.png']), (False, ['a.png', 'b.png']),
+                                     (True, []), (True, ['a.png', 'b.png', 'c.png', 'd.png'])]:
+                    with self.subTest(size=size, canvas=canvas, refs=len(refs)):
+                        p = self.plan(aspect=aspect, megapixels=mp, ref_images=refs,
+                                      **({} if canvas else dict(canvas_path='', mask_path='')))
+                        self.assertTrue(p['ok'], p['conflicts'])
+                        cmd = p['cmd']
+                        self.assertEqual(cmd[cmd.index('--size')+1], size)
+                        self.assertEqual([cmd[i+1].split(':')[0] for i,x in enumerate(cmd) if x == '--ref'], refs)
+                        self.assertEqual('--canvas' in cmd, canvas)
+                        self.assertNotIn('--upscaler', cmd)
+
+    def test_image_size_gates_follow_installed_engine(self):
+        def errors(**kw):
+            return {x['id'] for x in self.plan(expert_override=True, **kw)['conflicts'] if x['hard']}
+        plain = dict(canvas_path='', mask_path='')
+        for invalid in (None, 0, -1, True, '16384'):
+            self.doc['capabilities']['image_max_edit_patches'] = invalid
+            self.assertIn('rocm_edit_size', errors(size='2144x3808', ref_images=['a.png'], **plain))
+            self.assertIn('rocm_canvas_size', errors(size='4096x4096'))
+            self.assertNotIn('rocm_edit_size', errors(size='1536x2720', ref_images=['a.png'], **plain))
+        self.doc['capabilities'].update(image_max_edit_patches=16384, image_canvas_max_side=6144)
+        self.assertIn('rocm_edit_size', errors(size='4128x4096', ref_images=['a.png'], **plain))
+        self.assertIn('rocm_canvas_size', errors(size='4128x4096'))
+        self.assertNotIn('rocm_edit_size', errors(size='4128x4096', **plain))
+        self.assertIn('rocm_image_upscale', errors(size='4096x4096', upscaler='seedvr2'))
+
     def test_engine_formats_and_missing_models(self):
         self.doc['capabilities']['dit_quant'] = ['int8']
         self.assertEqual(self.plan()['effective']['ckpt_precision'], 'int8')
