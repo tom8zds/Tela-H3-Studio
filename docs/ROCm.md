@@ -24,7 +24,7 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 - 目前联调 H3 Image 静帧文生图、多参考图编辑和画布局部重绘，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
 - 模型可按各自的目录或绝对路径选择。若工作流同时发现不同架构或精度的权重，请检查命令预览中的实际文件路径，并与 `doctor` 的模型能力交叉核对。保留其他模型文件。
 - 从 512×512、六步 Euler、CFG 1、固定种子开始。普通图通过后再验证单图编辑和多图合成。参考图顺序与提示词中的 Picture 编号对应。
-- 目前 Rust 引擎没有提供故事板、视频重绘、换人、FaceFix、LoRA、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
+- 目前 Rust 引擎没有提供故事板、视频重绘、换人、FaceFix、通用 LoRA 叠加、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
 
 在 ROCm 模式下，模型管家只推荐引擎支持的图像精度。W4A8 与 INT8 ConvRot 图像底座由用户关联本地目录，组合下载只包含缺少的 INT8 文本编码器和 2D 图像 VAE。目录中已有的其他权重仍会保留。下载图像模型不会触发 CUDA 或 FFmpeg 自动安装。视频、换人和超分在引擎尚未提供相应能力时会在入队前提示。
 
@@ -40,6 +40,18 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 | 生成音频 | `minimax_h3_audio_vae_fp32.safetensors`，静音可省略 |
 
 基础模型默认 Euler 25 步、偏移 `6/3`、CFG 1，不加载外部加速 LoRA。CFG 大于 1 时须填写负向提示词。视频按 24 fps 输出，内部向上补齐到 `5 + 17n` 帧，再裁至目标帧数。选择「AI 生成 32kHz 立体声」可同时生成音轨，静音仅导出画面。视频任务开始前释放本实例的图像常驻缓存，单个视频的多步采样期间按显存预算保留 DiT 块。引擎声明 `video_preview=true` 时，Studio 会显示每步的中间潜帧缩略图。它只反映画面估计，完整视频在任务结束后由视频 VAE 解码。使用整段注意力，长片和高分辨率需要更多显存与计算时间。建议先验证短片。
+
+### 视频加速（实验性）
+
+两种界面共用一个选择器。新手模式在音频输出下方，专业模式在「04 采样」中。默认关闭。旧引擎没有声明能力时隐藏对应选项。模型管家扫描 `loras` 目录和子目录，保留原文件位置。点击生成前可核对命令预览。
+
+| 选项 | 底座 | 采样与限制 |
+|---|---|---|
+| 关闭 | FL2VA 或 Ref2VA | 恢复切换前的采样设置。原生基准使用 25 步、CFG 1、Shift 6/3 |
+| TeaCache | FL2VA 或 Ref2VA | 需要 `video_step_cache` 包含 `tea`。阈值默认 0.15，越高越容易复用预测。请检查运动细节和声音变化 |
+| LightX2V | FL2VA | 需要 `video_lightx2v_fl2va_8step=true` 及已安装的 v1.0 BF16 文件。固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。强度默认 1，范围为大于 0 至 2 |
+
+LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。TeaCache 与 LightX2V 单独选择，均不计入完整 25 步质量基准。新配方的完整成片耗时与画质尚待实机验收。
 
 ### 选择参考素材
 

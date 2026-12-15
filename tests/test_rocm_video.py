@@ -43,6 +43,52 @@ class RocmVideoTests(unittest.TestCase):
         self.assertTrue(self.scan['ready_for_video'])
         self.assertFalse(self.scan['ready_for_image'])
 
+    def test_tea_requires_capability_and_sends_studio_threshold(self):
+        self.assertFalse(self.plan(step_cache='tea')['ok'])
+        self.doc['capabilities']['video_step_cache'] = ['off', 'tea']
+        for checkpoint, threshold in [('ref2va', None), ('fl2va', 0.12)]:
+            plan = self.plan(checkpoint=checkpoint, step_cache='tea', step_cache_thresh=threshold)
+            self.assertTrue(plan['ok'], plan['conflicts'])
+            cmd = plan['cmd']
+            self.assertNotIn('--lora', cmd)
+            self.assertEqual(cmd[cmd.index('--step-cache')+1], 'tea')
+            self.assertEqual(cmd[cmd.index('--step-cache-thresh')+1], str(threshold or 0.15))
+            self.assertEqual(plan['effective']['steps'], 25)
+        for bad in [0, -1, float('nan'), float('inf'), 1e-88, 1e60]:
+            self.assertFalse(self.plan(step_cache='tea', step_cache_thresh=bad)['ok'])
+        self.assertFalse(self.plan(step_cache_thresh=0.15)['ok'])
+        self.assertFalse(self.plan(step_cache='reuse')['ok'])
+
+    def test_lightx2v_installed_names_and_fixed_recipe(self):
+        a = 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
+        b = 'nested/' + a.replace('_comfyui', '_768p_comfyui')
+        wrong = 'minimax_h3_fl2v_turbo_8step_v2.0_comfyui_bf16.safetensors'
+        self.scan['available_loras'] = [dict(filename=name, role='fl2va', abs_path='D:/模型/'+name) for name in (wrong, b, a)]
+        self.assertFalse(self.plan(lora='auto_lightx2v')['ok'])
+        self.doc['capabilities'].update(video_lightx2v_fl2va_8step=True, video_step_cache=['off', 'tea'],
+                                        video_keyframes=True, reference_to_video=True, video_max_reference_images=9)
+        studio._rocm_image_status(self.scan, self.doc['capabilities'])
+        self.assertEqual(self.scan['rocm_lightx2v'], [a,b])
+        self.assertNotIn('--lora', self.plan()['cmd'])
+        for requested, expected in [('auto_lightx2v',a),(b,b),('D:/模型/'+a,a)]:
+            p = self.plan(lora=requested, lora_strength=0.75, video_submode='fl2va', last_frame='b.png')
+            self.assertTrue(p['ok'],p['conflicts'])
+            cmd = p['cmd']
+            self.assertEqual(cmd[cmd.index('--lora')+1], 'D:/模型/'+expected+':0.75:branch')
+            self.assertEqual(cmd[cmd.index('--steps')+1], '8')
+            self.assertNotIn('--step-cache',cmd)
+            self.assertEqual(p['effective']['lora'],expected)
+            self.assertEqual(p['effective']['ckpt_role'],'fl2va')
+        self.assertFalse(self.plan(lora=wrong)['ok'])
+        for bad in [dict(checkpoint='ref2va'),dict(steps=25),dict(shift='bad'),dict(shift='12/3'),
+                    dict(cfg=2,prompt_neg='fog'),dict(step_cache='tea'),dict(lora_mode='fold'),
+                    dict(video_submode='multiref',ref_items=['a.png']),dict(lora2=b),dict(lora_strength=0),
+                    dict(lora_strength=1e-100),dict(lora_strength=3),dict(lora_strength=float('nan'))]:
+            with self.subTest(**bad):
+                self.assertTrue(self.plan(lora=a,expert_override=True,**bad)['has_hard_errors'])
+        self.scan['available_loras'] = self.scan['available_loras'][:1]
+        self.assertFalse(self.plan(lora='auto_lightx2v')['ok'])
+
     def test_attention_default_and_explicit_override(self):
         self.assertFalse(self.plan(attn_quant='bf16-wmma')['ok'])
         self.assertNotIn('--quant',self.plan(attn_quant='bf16')['cmd'])

@@ -1102,3 +1102,50 @@ test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match se
   assert.equal(run('buildTaskPayload(true).facefix'),true);
   assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
 });
+
+test('ROCm video acceleration shares both forms and keeps Turbo separate from TeaCache',async()=>{
+  const f=await fixture(), forms=new Map();
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{value:'',style:{},classList:{toggle(_name,hidden){this.hidden=hidden;}}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
+  const file='nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors';
+  get('pvCkpt').value='auto'; get('pvSteps').value='25'; get('pvShift').value='6/3';
+  get('pvCfg').value='2'; get('pvNeg').value='fog';
+  run(`task='video'; schedulePreview=()=>{}; state.video.submode='standard';
+       appStatus={env:{doctor:{backend:'rocm',capabilities:{video:true,text_to_video:true}}},models:{rocm_lightx2v:['${file}']}};
+       syncRocmAcceleration()`);
+  assert.ok(get('pvRocmAccelBox').classList.hidden);
+  run(`Object.assign(appStatus.env.doctor.capabilities,{video_step_cache:['off','tea'],video_lightx2v_fl2va_8step:true});syncRocmAcceleration()`);
+  assert.match(get('bvRocmAccel').innerHTML,/768p/);
+  assert.equal(run('buildTaskPayload(true).lora'),'none');
+  run(`selectRocmAcceleration('${file}')`);
+  assert.equal(get('pvSteps').value,'8'); assert.equal(get('pvSteps').disabled,true);
+  get('bvRocmValue').value='0.8';run(`tuneRocmAcceleration(document.getElementById('bvRocmValue'))`);
+  assert.equal(get('pvRocmValue').value,'0.8');
+  for(const ui of ['pro','beginner']) {
+    const p=run(`mode='${ui}'; buildTaskPayload(true)`);
+    assert.equal(p.lora,file);assert.equal(p.lora_mode,'branch');assert.equal(p.lora_strength,0.8);
+    assert.equal(p.steps,8);assert.equal(p.step_cache,'off');assert.equal(p.step_cache_thresh,null);
+    assert.equal(p.prompt_neg,'');assert.equal(p.shift,'6/3');assert.equal(p.cfg,1);
+  }
+  run(`selectRocmAcceleration('tea')`);
+  assert.equal(get('pvSteps').value,'25');assert.equal(get('pvNeg').value,'fog');assert.equal(get('pvCfg').value,'2');
+  assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.15);
+  get('pvRocmValue').value='0.12';run(`tuneRocmAcceleration(document.getElementById('pvRocmValue'))`);
+  assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.12);
+  assert.equal(run('buildTaskPayload(true).lora'),'none');
+  run(`selectRocmAcceleration('${file}');state.video.submode='multiref';syncRocmAcceleration()`);
+  assert.equal(get('pvRocmAccel').value,'off');assert.equal(get('pvSteps').value,'25');
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/768p/);
+  run(`state.video.submode='standard';appStatus.models.rocm_lightx2v=[];restoreRocmAcceleration({lora:'${file}',steps:8})`);
+  assert.equal(run('buildTaskPayload(true).lora'),file);
+  run(`selectRocmAcceleration('off');appStatus.env.doctor.backend='cuda'`);
+  assert.equal(run('Object.keys(rocmSamplingParams()).length'),0);
+});

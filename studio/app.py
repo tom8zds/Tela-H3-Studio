@@ -7104,6 +7104,15 @@ def _rocm_output_size(req: 'VideoGenReq') -> str:
     return (_parse_custom_size(req.size, min_side=256, max_side=2560) if req.size else '') or resolve_video_size(req.aspect, req.mp, req.size)
 
 
+def _rocm_lightx2v_files(scan: dict[str, Any]) -> list[dict[str, Any]]:
+    # Resolve the two known v1.0 exports only. Other FL2VA accelerators
+    # need their own sampler and schedule. Keep nested and fallback paths.
+    entry = next(c for c in MODEL_CATALOG if c['id'] == 'lora_lightx2v_fl2va_8step')
+    names = [entry['filename'], *entry.get('alt_filenames', [])]
+    return [item for name in names for item in scan.get('available_loras', [])
+            if item.get('role') == 'fl2va' and Path(item['filename']).name.lower() == name.lower()]
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
     """Only emit flags implemented by the installed native H3 video engine."""
@@ -7119,12 +7128,23 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     require(req.audio_mode in ('none', 'generate', 'auto'), 'rocm_video_audio', '音频模式仅支持生成或静音。')
     audio = 'none' if req.audio_mode == 'none' else 'generate'
     require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
-    require(req.lora in ('', 'auto', 'none') and req.lora2 in ('', 'none') and not req.extra_loras
-            and req.dwd_adapter in ('', 'none') and not req.dials and req.controlnet in ('', 'off'),
-            'rocm_video_adapter', 'ROCm 基础视频模型暂不支持外部 LoRA、DWD、Dial 或 ControlNet。')
-    require(req.sampler in ('', 'auto', 'euler') and not req.knots.strip() and req.step_cache in ('', 'off')
+    turbo = req.lora not in ('', 'auto', 'none')
+    tea = req.step_cache == 'tea'
+    caches = caps.get('video_step_cache')
+    threshold = (req.step_cache_thresh if req.step_cache_thresh is not None else 0.15) if tea else None
+    require(req.lora2 in ('', 'none') and not req.extra_loras and req.dwd_adapter in ('', 'none')
+            and not req.dials and req.controlnet in ('', 'off'), 'rocm_video_adapter',
+            'ROCm 视频仅支持单个 LightX2V 加速模型。请关闭其他适配器和控制模型。')
+    require(req.step_cache in ('', 'off') or (tea and isinstance(caches, list) and 'tea' in caches),
+            'rocm_video_cache', '当前引擎不支持所选的步间缓存。')
+    # Validate after conversion to the native CLI's f32, including underflow.
+    threshold_f32 = ctypes.c_float(threshold).value if tea else 0.0
+    require((tea and math.isfinite(threshold_f32) and threshold_f32 > 0)
+            or (not tea and req.step_cache_thresh is None), 'rocm_video_threshold',
+            '仅启用 TeaCache 时可设置阈值，阈值必须是有限正数。')
+    require(req.sampler in ('', 'auto', 'euler') and not req.knots.strip()
             and req.spark_mode in ('auto', 'off') and req.window_mode in ('auto', 'off') and '||' not in req.prompt,
-            'rocm_video_sampling', '请选择 Euler、整段生成，关闭自定义 Sigmas、分窗、Spark 和步间缓存。')
+            'rocm_video_sampling', '请选择 Euler 和整段生成，关闭自定义 Sigmas、分窗和 Spark。')
     require(req.upscaler in ('', 'off') and req.latent_upscaler in ('', 'off') and req.color_match == 'off',
             'rocm_video_post', 'ROCm 视频暂不支持串联超分、潜空间二采或全图调色。')
     # Older ROCm engines always used BF16 and did not accept an attention flag.
@@ -7171,6 +7191,19 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         if name in ('','auto'):
             return records[0] if records else {}
         return next((r for r in records if name in (r.get('filename'),r.get('abs_path'))), {})
+    steps = req.steps or (8 if turbo else 25)
+    adapter = {}
+    if turbo:
+        require(caps.get('video_lightx2v_fl2va_8step') is True,
+                'rocm_video_lightx_build', '请更新支持 LightX2V 的 ROCm 引擎。')
+        require(role != 'ref2va' and steps == 8 and req.cfg == 1 and valid_shift and (sv, sa) == (6, 3)
+                and not tea and req.lora_mode in ('', 'auto', 'branch') and 0 < req.lora_strength <= 2
+                and ctypes.c_float(req.lora_strength / 16).value > 0,
+                'rocm_video_lightx_recipe',
+                'LightX2V 仅支持 FL2VA、Euler 8 步、Shift 6/3、CFG 1、Branch，强度须大于 0 且不超过 2。请关闭步间缓存。')
+        role = 'fl2va'
+        adapter = select('auto' if req.lora == 'auto_lightx2v' else req.lora, _rocm_lightx2v_files(scan))
+        require(adapter, 'rocm_video_lightx_file', '请选择已安装的 LightX2V FL2VA 8 步 v1.0 BF16 加速模型。')
     video_dits = [d for d in _rocm_video_dits(scan) if not role or d['role'] == role]
     dit = select(req.checkpoint, video_dits)
     te = select(req.text_encoder, [x for x in scan.get('available_text_encoders', []) if x.get('precision') == 'int8'])
@@ -7184,7 +7217,6 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     require(ffmpeg, 'rocm_video_ffmpeg', '请安装包含 libx264 与 AAC 的 FFmpeg。')
     def spec(item):
         return str(item.get('abs_path') or item.get('matched_file') or item.get('filename') or 'auto')
-    steps = req.steps or 25
     cmd = [str(TELA_EXE),'render',*_device_cli_flags(doc,cfg)]
     if models:
         cmd += ['--models', models]
@@ -7194,6 +7226,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler','euler','--steps',str(steps),
             '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
+    if adapter:
+        cmd += ['--lora', _format_lora_spec(spec(adapter), req.lora_strength, 'branch', True)]
+    if tea:
+        cmd += ['--step-cache', 'tea', '--step-cache-thresh', str(threshold)]
     if attention in attention_modes:
         cmd += ['--quant', f'attn={attention}']
     guide_count = sum(_is_video_path(v) for v in req.ref_items)
@@ -7218,9 +7254,15 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += compute_ram_budget_flags(cfg, spill_dir_supported=False)
     cmd += ['-o',output]
     summary = f'ROCm · {workflow} · {frames} 帧 · {padded} 帧采样 · 至少 {rows} 行 · Euler {steps} 步 · {budget or "VRAM auto"}'
+    if adapter:
+        summary += f' · LightX2V v1.0 × {req.lora_strength:g} (BF16 Branch)'
+    if tea:
+        summary += f' · TeaCache {threshold:g}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
                attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
-               lora='none',video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
+               lora=adapter.get('filename','none'),lora_strength=req.lora_strength if adapter else None,
+               lora_mode='branch' if adapter else 'none',step_cache='tea' if tea else 'off',step_cache_thresh=threshold,
+               video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
                size=size,frames=frames,padded_frames=padded,steps=steps,
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
                gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
@@ -9236,6 +9278,7 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any]) -> None:
     scan["has_h3_image_dit"] = bool(dits)
     scan["ready_for_image"] = scan["core_ready"] and bool(dits)
     if caps.get("video") and caps.get("text_to_video"):
+        scan['rocm_lightx2v'] = [item['filename'] for item in _rocm_lightx2v_files(scan)] if caps.get('video_lightx2v_fl2va_8step') else []
         scan["ready_for_video"] = bool(text and _rocm_video_dits(scan) and any(
             c.get("id") == "video_vae_int8" and c.get("installed") for c in scan.get("catalog", [])))
     for mode in ("video", "swap", "upscale"):
@@ -15844,6 +15887,8 @@ def _worker_gen_video(
     if doc.get("backend") == "rocm":
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
                           steps=eff["steps"], shift=eff["shift"], fps=24,
+                          step_cache=eff.get('step_cache','off'), step_cache_thresh=eff.get('step_cache_thresh'),
+                          lora_mode=eff.get('lora_mode','none'), lora_strength=eff.get('lora_strength'),
                           rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0),
                           reference_videos=eff.get("reference_videos", 0))
     if submode == "shots" and norm_shots:
