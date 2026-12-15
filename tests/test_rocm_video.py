@@ -404,6 +404,18 @@ class VideoTimingTests(unittest.TestCase):
         self.assertFalse(host['gpu_event_capture'])
         self.assertTrue(host['wmma_local_fence'])
         self.assertNotIn('gpu_intervals_nested', host)
+        self.assertNotIn('stream_slot', host)
+        for loaded in (42, 1):
+            hits = 41 * 7 + loaded
+            slotted = dict(normal, accelerated=True, stream_slot=True, resident_limit=41,
+                           preloaded=loaded, block_hits=hits, block_loads=400-hits)
+            profile = studio._rocm_video_profile(prefix + json.dumps(slotted))
+            self.assertTrue(profile['stream_slot'])
+            self.assertEqual(profile['preloaded'], loaded)
+            self.assertEqual(profile['block_hits'], hits)
+            for bad in [dict(preloaded=41), dict(preloaded=True), dict(stream_slot=1),
+                        dict(accelerated=False), dict(block_hits=hits-1, block_loads=401-hits)]:
+                self.assertEqual(studio._rocm_video_profile(prefix + json.dumps(slotted | bad)), {})
         self.assertEqual(host['step_s'], report['step_s'])
         for change in [dict(layer_ms=None),dict(layer_ms=[10,20,50]),dict(layer_ms=[25000]*3),
                        dict(lora_ms=[14581.9,22936.8,626.8])]:

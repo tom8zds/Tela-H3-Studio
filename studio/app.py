@@ -2330,6 +2330,18 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
             and raw['actual_nfe'] > 0 and raw['block_hits'] + raw['block_loads'] == 50 * raw['actual_nfe']):
         return {}
     report = {k: raw[k] for k in counts}
+    if type(raw.get('preloaded')) is int and 0 <= raw['preloaded'] <= 50:
+        report['preloaded'] = raw['preloaded']
+    if 'stream_slot' in raw:
+        if type(raw['stream_slot']) is not bool:
+            return {}
+        if raw['stream_slot']:
+            kept, loaded = raw['resident_limit'], report.get('preloaded')
+            if (raw.get('accelerated') is not True or not 1 <= kept <= 48
+                    or loaded not in (1, kept + 1)
+                    or raw['block_hits'] != kept * (raw['actual_nfe'] - 1) + loaded):
+                return {}
+        report['stream_slot'] = raw['stream_slot']
     for key in ('attention', 'gemm', 'adapter_gemm', 'video_rope', 'ck_packing', 'step_cache'):
         val = raw.get(key)
         if isinstance(val, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', val):

@@ -67,6 +67,8 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。Studio 只请求主机画像，子进程不继承诊断专用的 `TELA_VIDEO_GPU_EVENTS`。新引擎用 `gpu_event_capture` 标明实际是否记录细粒度事件。`gpu_intervals_nested` 只表示三层抽样的整层与整步区间通过嵌套检查，不说明分项归因准确。历史任务也不再显示受记录开销影响的均值。`vae_tiles_s` 已计入视频解码和封装。不会在每个算子后强制等待。无有效画像的旧任务不补写推断值。
 
+`resident_limit` 是长期驻留的层数，`preloaded` 是首次正向前已装入的层数。`stream_slot=true` 表示引擎将尾部层轮流装入预分配缓冲。以 41 层常驻、提前装入首个尾层为例，预载为 42 层，八次正向共命中 329 次、换入 71 次。用户只需选择推理路线，历史记录中的缓冲状态不参与重跑。旧任务不补写该字段。
+
 ### 选择参考素材
 
 - 文生 / 单图支持留空和首帧图。首尾帧模式可只选首帧、只选尾帧或同时选择两张图。这两种模式使用 FL2VA。
