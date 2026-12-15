@@ -59,7 +59,7 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 
 LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。
 
-Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=auto_pika` 或已扫描的文件名，至少需要一项图片或视觉视频参考。Studio 预览中的 `--knots` 是原版六步曲线，替代 `--steps`。HD 八步别名不在该配方中。离开多参合拍时恢复原采样参数。TeaCache、LightX2V 与 Pika Flex 各自独立选择，均不计入完整 25 步质量基准。LightX2V 的五秒单条实测见下文。Pika 完整成片和画质尚待验收。
+Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=auto_pika` 或已扫描的文件名，至少需要一项图片或视觉视频参考。Studio 预览中的 `--knots` 是原版六步曲线，替代 `--steps`。HD 八步别名不在该配方中。离开多参合拍时恢复原采样参数。TeaCache、LightX2V 与 Pika Flex 各自独立选择，均不计入完整 25 步质量基准。LightX2V 的五秒单条实测见下文。Pika 快速版已完成一次双参考跨卡成片测试，标准版尚未测量。
 
 #### 复现 7900 GRE 五秒实测配置
 
@@ -67,7 +67,9 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 对照新方案时只切换到 **LightX2V · 8 步快速版（实验性）**，命令应含 `--video-preset lightx-fast`。使用相同的输入、种子和模型比较总耗时与画面。旧 SOL 采用有序向量计算和原解码器，快速版使用 BF16 WMMA 适配器分支、按层传输及 CK INT8 批量解码。两者不保证像素相同。API 的 `rocm_video_preset` 可选 `lightx-fast`（需同时指定 LightX2V 文件或 `lora=auto_lightx2v`）、`czx15`、`czx15-fast`（两者均无 LoRA）或 `pika-fast`（需 `lora=auto_pika` 或对应 v1 文件及参考素材）。不传此字段时保持原有行为。
 
-新增的 CZX 和 Pika 快速版需要支持对应预设、CK INT8 Tiled 和 CK SOL Tiled 的 gfx1100 引擎。联合序列少于 12,288 行时全程稠密，较长序列在预热后切换到稀疏注意力。两条路线均使用批量视频解码，未启用原版 Spark。尚未取得这两条快速版的实机速度或画质结果。
+新增的 CZX 和 Pika 快速版需要支持对应预设、CK INT8 Tiled 和 CK SOL Tiled 的 gfx1100 引擎。联合序列少于 12,288 行时全程稠密，较长序列在预热后切换到稀疏注意力。两条路线均使用批量视频解码，未启用原版 Spark。两者已在 7900 GRE 通过稠密、稀疏切换及权重覆盖校验。CZX 完整对照待测，原版 0.4.11 MCP 无法传入固定曲线。
+
+**Pika 快速版双参考成片**。`3fc1f6b` 在 7900 GRE 上用时 420.1 秒（进程），4060 Laptop 原版为 277.9 秒（Studio 任务）。两端提交相同水杯原文、种子 `435040828`、两张有序程序色卡和 1312×736 五秒有声请求。两端各运行一次，AMD 120 帧、原版 124 帧，均全量解码无误且音频非静音。原版 MCP 不返回引擎内部的实际精度或分项。不要将这组双参考时间当作纯文字 LightX2V 的成绩。
 
 用户对 `af88531` 与 `f85b9d3` 的 448 秒验收使用相同水杯提示与分辨率，实际种子 `484233856`。引擎总计 447.058 秒，采样不含预载 333.811 秒，首步 49.65 秒，后七步 40.16–40.63 秒，41 层常驻、42 层预载、329 次命中、71 次换入。严格对照仍须固定种子 `435040828`，避免把异种子实测当作同种子性能差。
 
