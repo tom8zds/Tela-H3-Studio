@@ -1195,7 +1195,8 @@ test('video history separates requested SOL and engine metrics without replaying
   const html=run(`_historyParamsTableHtml({steps:8},{attention:'ck-sol-tiled',vae_ck_int8:false,step_s:[52,53],total_s:612.6,prompt:'private',gemm:'<b>'})`);
   assert.match(html,/ROCm · attention/);assert.match(html,/ck-sol-tiled/);assert.match(html,/vae_ck_int8/);
   assert.doesNotMatch(run(`_historyParamsTableHtml({steps:8},{sample_mean_lora_ms:23450})`),/23450/);
-  assert.match(run(`_historyParamsTableHtml({steps:8},{gpu_samples_verified:true,sample_mean_lora_ms:78.5})`),/78\.5/);
+  assert.doesNotMatch(run(`_historyParamsTableHtml({steps:8},{gpu_samples_verified:true,sample_mean_lora_ms:78.5})`),/78\.5/);
+  assert.match(run(`_historyParamsTableHtml({steps:8},{gpu_event_capture:false})`),/gpu_event_capture.*false/);
   assert.match(html,/52, 53/);assert.match(html,/612\.6/);assert.doesNotMatch(html,/private|<b>/);
 });
 

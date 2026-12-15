@@ -2336,7 +2336,7 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
             report[key] = val
     if 'attention' not in report:
         return {}
-    for key in ('vae_ck_int8', 'vae_dpp', 'vae_fused', 'reuse_v', 'accelerated', 'packed_weight_scales', 'vae_direct_half'):
+    for key in ('vae_ck_int8', 'vae_dpp', 'vae_fused', 'reuse_v', 'accelerated', 'packed_weight_scales', 'vae_direct_half', 'gpu_event_capture', 'wmma_local_fence', 'compact_panels'):
         if type(raw.get(key)) is bool:
             report[key] = raw[key]
     # Sampling excludes preload. Per-step values are a breakdown, never added to it.
@@ -2368,8 +2368,8 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
                        and all(type(t) in (int,float) and 0 <= t < 1e12 for t in row[k]) for k in keys)
                for row in samples):
             report['sampled_gpu_layers'] = [{k:row[k] for k in ('step','layers',*keys)} for row in samples]
-            # Historical event samples lack a layer envelope. Keep them for
-            # diagnosis, but do not advertise unverified phase averages.
+            # A nested envelope cannot prove accurate attribution: the HIP
+            # events themselves can stall the stream. Never publish phase means.
             previous = 0
             for row, stored in zip(samples, report['sampled_gpu_layers']):
                 layer_ms = row.get('layer_ms')
@@ -2377,14 +2377,12 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
                         and len(layer_ms) == 3 and all(type(v) in (float,int) and 0 < v < 1e12 for v in layer_ms)
                         and sum(layer_ms) <= times[row['step']-1] * 1.01 + 0.5
                         and all(sum(row[k][i] for k in keys) <= layer_ms[i] * 1.01 + 0.1 for i in range(3))):
-                    report['gpu_samples_verified'] = False
+                    report['gpu_intervals_nested'] = False
                     break
                 stored['layer_ms'] = layer_ms
                 previous = row['step']
             else:
-                report['gpu_samples_verified'] = True
-                for k in keys:
-                    report['sample_mean_' + k] = round(sum(sum(row[k]) for row in samples)/(3*len(samples)),3)
+                report['gpu_intervals_nested'] = True
     return report
 
 
@@ -16026,6 +16024,7 @@ def _worker_gen_video(
         elif doc.get('backend') == 'rocm':
             # Host counters only. Do not enable the synchronizing TELA_BLOCK_TRACE.
             runtime_env['TELA_VIDEO_PROFILE'] = '1'
+            runtime_env['TELA_VIDEO_GPU_EVENTS'] = ''
             rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True,
                                video_profile=video_profile)
         else:

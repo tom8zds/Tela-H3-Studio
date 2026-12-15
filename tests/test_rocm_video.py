@@ -328,6 +328,7 @@ class RocmVideoTests(unittest.TestCase):
         req = studio.VideoGenReq(lora=name, prompt='test', rocm_lightx_sol=True, seed=12345, seconds=5)
         def fake_render(cmd, *, env, capture_tela_hud, video_profile):
             self.assertEqual(env['TELA_VIDEO_PROFILE'], '1')
+            self.assertEqual(env['TELA_VIDEO_GPU_EVENTS'], '')
             self.assertEqual(env['TELA_VIDEO_LORA_GEMM'], 'vector128')
             self.assertTrue(capture_tela_hud)
             self.assertIn('attn=ck-sol-tiled', cmd)
@@ -381,7 +382,7 @@ class VideoTimingTests(unittest.TestCase):
                  audio_decode_ms=3941.43, video_decode_and_mux_ms=135095.844, total_ms=583699.697,
                  prompt='not in history metrics', adapter_file='local/file')
         prefix = 'TELA_VIDEO_PROFILE_V1 '
-        p.update(vae_tiles=168,vae_batch_capacity=3,vae_batches=56,vae_tiles_ms=80000,
+        p.update(gpu_event_capture=True,vae_tiles=168,vae_batch_capacity=3,vae_batches=56,vae_tiles_ms=80000,
                  sampled_gpu_layers=[dict(step=1,layers=[0,24,49],layer_ms=[25,38,50],base_ms=[10,20,30],lora_ms=[1,2,3],
                                           attention_ms=[12,14,16],prompt='not included')])
         report = {}
@@ -395,17 +396,23 @@ class VideoTimingTests(unittest.TestCase):
                 self.assertEqual(manager.run_cmd(['tela.exe','render'], capture_tela_hud=True, video_profile=target), 0)
                 if target is not report:
                     self.assertEqual(target, {})
-        self.assertTrue(report['gpu_samples_verified'])
+        self.assertTrue(report['gpu_intervals_nested'])
+        self.assertTrue(report['gpu_event_capture'])
+        normal = dict(p, gpu_event_capture=False, wmma_local_fence=True)
+        normal.pop('sampled_gpu_layers')
+        host = studio._rocm_video_profile(prefix + json.dumps(normal))
+        self.assertFalse(host['gpu_event_capture'])
+        self.assertTrue(host['wmma_local_fence'])
+        self.assertNotIn('gpu_intervals_nested', host)
+        self.assertEqual(host['step_s'], report['step_s'])
         for change in [dict(layer_ms=None),dict(layer_ms=[10,20,50]),dict(layer_ms=[25000]*3),
                        dict(lora_ms=[14581.9,22936.8,626.8])]:
             bad = dict(p, sampled_gpu_layers=[p['sampled_gpu_layers'][0] | change])
             check = studio._rocm_video_profile(prefix + json.dumps(bad))
-            self.assertFalse(check['gpu_samples_verified'])
+            self.assertFalse(check['gpu_intervals_nested'])
             self.assertNotIn('sample_mean_base_ms',check)
             self.assertEqual(check['total_s'],report['total_s'])
-        self.assertEqual(report['sample_mean_base_ms'],20.)
-        self.assertEqual(report['sample_mean_lora_ms'],2.)
-        self.assertEqual(report['sample_mean_attention_ms'],14.)
+        self.assertFalse(any(k.startswith('sample_mean_') for k in report))
         self.assertEqual(report['vae_batches'],56)
         self.assertEqual(report['vae_tiles_s'],80.)
         self.assertNotIn('prompt',report['sampled_gpu_layers'][0])

@@ -12087,9 +12087,8 @@ function _historyParamsTableHtml(params, profile) {
     const fields = ['attention','gemm','adapter_gemm','video_rope','ck_packing','step_cache','vae_ck_int8','vae_dpp','vae_fused','reuse_v',
       'frames','padded_frames','steps','actual_nfe','rows','tile_rows','resident_limit','block_hits','block_loads',
       'vae_tiles','vae_batches','vae_batch_capacity','vae_setup_s','vae_tiles_s',
-      'gpu_samples_verified','sample_mean_base_ms','sample_mean_lora_ms','sample_mean_attention_ms','input_vision_s','conditioning_s','preload_s','sampling_excluding_preload_s','step_s','audio_decode_s','video_decode_and_mux_s','total_s'];
+      'wmma_local_fence','compact_panels','gpu_event_capture','gpu_intervals_nested','input_vision_s','conditioning_s','preload_s','sampling_excluding_preload_s','step_s','audio_decode_s','video_decode_and_mux_s','total_s'];
     for (const key of fields) {
-      if (key.startsWith('sample_mean_') && profile.gpu_samples_verified !== true) continue;
       const value = profile[key];
       if (value == null) continue;
       rows.push(`<tr><td class="mono" data-i18n-skip>ROCm · ${key}</td><td class="mono" data-i18n-skip>${esc(Array.isArray(value) ? value.join(', ') : String(value))}</td></tr>`);

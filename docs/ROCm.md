@@ -61,11 +61,11 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 #### 复现 7900 GRE 五秒实测配置
 
-选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频推理路线」中选 **LightX2V · SOL · 8 步**（不带 768p 后缀），强度 1。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、种子 12345。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。旧版 SOL 快档的实测数据见下文。
+选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频推理路线」中选 **LightX2V · SOL · 8 步**（不带 768p 后缀），强度 1。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、水杯跨卡对照使用原提示文件和种子 `435040828`（旧行走猫记录的种子为 12345）。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。旧版 SOL 快档的实测数据见下文。
 
 对照新方案时只切换到 **LightX2V · 8 步快速版（实验性）**，命令应含 `--video-preset lightx-fast`。使用相同的输入、种子和模型比较总耗时与画面。旧 SOL 采用有序向量计算和原解码器，快速版使用 BF16 WMMA 适配器分支、按层传输及 CK INT8 批量解码。两者不保证像素相同。API 的 `rocm_video_preset` 可选 `lightx-fast`（需同时指定 LightX2V 文件或 `lora=auto_lightx2v`）或 `czx15`（无 LoRA）。不传此字段时保持原有行为。
 
-历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。仅当 `gpu_samples_verified=true` 时展示 `sample_mean_*_ms`。三层正向 GPU 抽样须有整层起止计时，且分项之和不超过各自整层计时。旧格式保留阶段时间，隐藏无法交叉核实的均值。`vae_tiles_s` 已计入视频解码和封装。不会在每个算子后强制等待。无有效画像的旧任务不补写推断值。
+历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。Studio 只请求主机画像，子进程不继承诊断专用的 `TELA_VIDEO_GPU_EVENTS`。新引擎用 `gpu_event_capture` 标明实际是否记录细粒度事件。`gpu_intervals_nested` 只表示三层抽样的整层与整步区间通过嵌套检查，不说明分项归因准确。历史任务也不再显示受记录开销影响的均值。`vae_tiles_s` 已计入视频解码和封装。不会在每个算子后强制等待。无有效画像的旧任务不补写推断值。
 
 ### 选择参考素材
 
