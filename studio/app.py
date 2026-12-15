@@ -7185,6 +7185,16 @@ _ROCM_LIGHTX_SOL_ENV = {
 }
 
 
+def _rocm_video_env(eff: dict[str, Any]) -> dict[str, str]:
+    """Per-render only. Keep the measured SOL preset intact unless explicitly overridden."""
+    env = dict(_ROCM_LIGHTX_SOL_ENV) if eff.get('rocm_lightx_sol') else {}
+    if eff.get('rocm_vae_ck'):
+        env['TELA_VIDEO_VAE_ATTN'] = 'ck-int8'
+    if eff.get('rocm_lora_wmma'):
+        env['TELA_VIDEO_LORA_GEMM'] = 'wmma-bf16'
+    return env
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
     """Only emit flags implemented by the installed native H3 video engine."""
@@ -7203,19 +7213,24 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     turbo = req.lora not in ('', 'auto', 'none')
     pika = req.lora == 'auto_pika' or Path(req.lora.replace('\\', '/')).name.lower() == _ROCM_PIKA_NAME.lower()
     sampler = 'lcm' if pika else 'euler'
-    tea = req.step_cache == 'tea'
+    cache = req.step_cache or 'off'
+    caching = cache in ('tea', 'taylor')
+    taylor = cache == 'taylor'
+    alpha = req.step_cache_alpha if req.step_cache_alpha is not None else -0.15
+    require((taylor and math.isfinite(alpha) and -1 <= alpha <= 2) or (not taylor and req.step_cache_alpha is None),
+            'rocm_video_alpha', '仅 Taylor 支持预测系数，范围为 -1 到 2。')
     caches = caps.get('video_step_cache')
-    threshold = (req.step_cache_thresh if req.step_cache_thresh is not None else 0.15) if tea else None
+    threshold = (req.step_cache_thresh if req.step_cache_thresh is not None else 0.15) if caching else None
     require(req.lora2 in ('', 'none') and not req.extra_loras and req.dwd_adapter in ('', 'none')
             and not req.dials and req.controlnet in ('', 'off'), 'rocm_video_adapter',
             'ROCm 视频仅支持单个 LightX2V 或 Pika Flex 加速模型。请关闭其他适配器和控制模型。')
-    require(req.step_cache in ('', 'off') or (tea and isinstance(caches, list) and 'tea' in caches),
+    require(cache == 'off' or (caching and isinstance(caches, list) and cache in caches),
             'rocm_video_cache', '当前引擎不支持所选的步间缓存。')
     # Validate after conversion to the native CLI's f32, including underflow.
-    threshold_f32 = ctypes.c_float(threshold).value if tea else 0.0
-    require((tea and math.isfinite(threshold_f32) and threshold_f32 > 0)
-            or (not tea and req.step_cache_thresh is None), 'rocm_video_threshold',
-            '仅启用 TeaCache 时可设置阈值，阈值必须是有限正数。')
+    threshold_f32 = ctypes.c_float(threshold).value if caching else 0.0
+    require((caching and math.isfinite(threshold_f32) and threshold_f32 > 0)
+            or (not caching and req.step_cache_thresh is None), 'rocm_video_threshold',
+            '仅 TeaCache 和 Taylor 支持阈值，阈值必须是有限正数。')
     require(req.sampler in ('', 'auto', sampler) and (not req.knots.strip() or
             (pika and not req.steps and req.knots.strip() == PIKA_6STEP_KNOTS))
             and req.spark_mode in ('auto', 'off') and req.window_mode in ('auto', 'off') and '||' not in req.prompt,
@@ -7225,10 +7240,18 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     # Older ROCm engines always used BF16 and did not accept an attention flag.
     advertised = caps.get('video_attention')
     attention_modes = [v for v in ('bf16', 'bf16-wmma') if isinstance(advertised, list) and v in advertised]
+    gfx11 = str(doc.get('gpu_arch','')).split(':')[0] == 'gfx1100'
+    def supports(field, value):
+        return gfx11 and isinstance(caps.get(field),list) and value in caps[field]
+    require(not req.rocm_vae_ck or supports('video_vae_attention','ck-int8'), 'rocm_video_vae_ck',
+            '快速解码需要支持 CK INT8 视频 VAE 的 gfx1100 引擎。')
+    require(not req.rocm_lora_wmma or (turbo and supports('video_lora_gemm','wmma-bf16')),
+            'rocm_video_lora_wmma', 'WMMA 快速分支需要已启用的蒸馏模型和兼容的 gfx1100 引擎。')
+    attention_modes.extend(v for v in ('ck-int8-tiled','ck-sol-tiled') if supports('video_attention',v))
     attention = req.attn_quant
     if req.rocm_lightx_sol:
         require(turbo and not pika and caps.get('video_lightx2v_fl2va_8step') is True
-                and str(doc.get('gpu_arch','')).split(':')[0] == 'gfx1100'
+                and gfx11
                 and (doc.get('tela_caps') or {}).get('rocm_ck_sol_tiled') is True
                 and attention in ('auto','ck-sol-tiled'),
                 'rocm_lightx_sol', 'SOL 快档需要 gfx1100、LightX2V 和支持 CK SOL Tiled 的引擎。')
@@ -7280,7 +7303,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         require(caps.get('video_pika_ref2va_6step') is True,
                 'rocm_video_pika_build', '请更新支持 Pika Flex 的 ROCm 引擎。')
         require(role == 'ref2va' and bool(visual_flags) and steps == 6 and req.cfg == 1 and valid_shift
-                and (sv, sa) == (12, 3) and not tea and req.lora_mode in ('', 'auto', 'branch')
+                and (sv, sa) == (12, 3) and not caching and req.lora_mode in ('', 'auto', 'branch')
                 and 0 < req.lora_strength <= 2 and ctypes.c_float(req.lora_strength).value > 0,
                 'rocm_video_pika_recipe',
                 'Pika Flex 仅支持 Ref2VA、LCM 6 步、Shift 12/3、CFG 1、Branch，强度须大于 0 且不超过 2。请关闭步间缓存。')
@@ -7291,7 +7314,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         require(caps.get('video_lightx2v_fl2va_8step') is True,
                 'rocm_video_lightx_build', '请更新支持 LightX2V 的 ROCm 引擎。')
         require(role != 'ref2va' and steps == 8 and req.cfg == 1 and valid_shift and (sv, sa) == (6, 3)
-                and not tea and req.lora_mode in ('', 'auto', 'branch') and 0 < req.lora_strength <= 2
+                and not caching and req.lora_mode in ('', 'auto', 'branch') and 0 < req.lora_strength <= 2
                 and ctypes.c_float(req.lora_strength / 16).value > 0,
                 'rocm_video_lightx_recipe',
                 'LightX2V 仅支持 FL2VA、Euler 8 步、Shift 6/3、CFG 1、Branch，强度须大于 0 且不超过 2。请关闭步间缓存。')
@@ -7323,8 +7346,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
     if adapter:
         cmd += ['--lora', _format_lora_spec(spec(adapter), req.lora_strength, 'branch', True)]
-    if tea:
-        cmd += ['--step-cache', 'tea', '--step-cache-thresh', str(threshold)]
+    if caching:
+        cmd += ['--step-cache', cache, '--step-cache-thresh', str(threshold)]
+        if taylor:
+            cmd += ['--step-cache-alpha', str(alpha)]
     if attention in attention_modes:
         cmd += ['--quant', f'attn={attention}']
     guide_count = sum(_is_video_path(v) for v in req.ref_items)
@@ -7353,14 +7378,22 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         label = 'Pika Flex v1' if pika else 'LightX2V v1.0'
         summary += f' · {label} × {req.lora_strength:g} (BF16 Branch)'
     if req.rocm_lightx_sol:
-        summary += ' · CK SOL Tiled · 4096 · Vector128 · Wave'
-    if tea:
-        summary += f' · TeaCache {threshold:g}'
+        summary += ' · CK SOL Tiled · 4096 · ' + ('WMMA BF16' if req.rocm_lora_wmma else 'Vector128') + ' · Wave'
+    else:
+        if attention in ('ck-int8-tiled','ck-sol-tiled'):
+            summary += ' · ' + attention
+        if req.rocm_lora_wmma:
+            summary += ' · WMMA BF16'
+    if req.rocm_vae_ck:
+        summary += ' · VAE CK INT8'
+    if caching:
+        summary += f' · Taylor {threshold:g} α={alpha:g}' if taylor else f' · TeaCache {threshold:g}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
                attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
-               rocm_lightx_sol=req.rocm_lightx_sol,
+               rocm_lightx_sol=req.rocm_lightx_sol,rocm_vae_ck=req.rocm_vae_ck,rocm_lora_wmma=req.rocm_lora_wmma,
+               step_cache_alpha=alpha if taylor else None,
                lora=adapter.get('filename','none'),lora_strength=req.lora_strength if adapter else None,
-               lora_mode='branch' if adapter else 'none',step_cache='tea' if tea else 'off',step_cache_thresh=threshold,
+               lora_mode='branch' if adapter else 'none',step_cache=cache,step_cache_thresh=threshold,
                video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
                size=size,frames=frames,padded_frames=padded,steps=steps,sampler=sampler,
                knots=PIKA_6STEP_KNOTS if pika else '',
@@ -10545,6 +10578,9 @@ class ImageGenReq(BaseModel):
 
 class VideoGenReq(BaseModel):
     rocm_lightx_sol: bool = False
+    rocm_vae_ck: bool = False
+    rocm_lora_wmma: bool = False
+    step_cache_alpha: float | None = None
     checkpoint: str = "auto"
     lora: str = "auto"
     lora_strength: float = 1.0
@@ -15921,8 +15957,8 @@ def _worker_gen_video(
         post_upscale_cmd = plan.get("post_upscale_cmd") or []
         stage2_tmp_p = Path(plan["stage2_tmp_path"]) if (post_upscale_cmd and plan.get("stage2_tmp_path")) else None
         runtime_env = _tela_runtime_env(cfg)
-        if doc.get('backend') == 'rocm' and eff.get('rocm_lightx_sol'):
-            runtime_env.update(_ROCM_LIGHTX_SOL_ENV)
+        if doc.get('backend') == 'rocm':
+            runtime_env.update(_rocm_video_env(eff))
         if post_upscale_cmd and stage2_tmp_p is not None:
             TASKS.log(f"▶ [阶段 1/2] 正在执行一采 + 潜空间二采 (SelfLift → {eff.get('stage2_size', '')}) ...")
             rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
@@ -16000,6 +16036,8 @@ def _worker_gen_video(
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
                           steps=eff["steps"], shift=eff["shift"], fps=24,
                           sampler=eff.get("sampler", "euler"), knots=eff.get("knots", ""),
+                          rocm_vae_ck=eff.get('rocm_vae_ck',False), rocm_lora_wmma=eff.get('rocm_lora_wmma',False),
+                          step_cache_alpha=eff.get('step_cache_alpha'),
                           rocm_lightx_sol=eff.get("rocm_lightx_sol", False), attn_quant=eff.get("attn_quant", "auto"),
                           step_cache=eff.get('step_cache','off'), step_cache_thresh=eff.get('step_cache_thresh'),
                           lora_mode=eff.get('lora_mode','none'), lora_strength=eff.get('lora_strength'),

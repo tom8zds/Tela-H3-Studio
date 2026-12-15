@@ -1196,3 +1196,46 @@ test('video history separates requested SOL and engine metrics without replaying
   assert.match(html,/ROCm · attention/);assert.match(html,/ck-sol-tiled/);assert.match(html,/vae_ck_int8/);
   assert.match(html,/52, 53/);assert.match(html,/612\.6/);assert.doesNotMatch(html,/private|<b>/);
 });
+
+test('ROCm VAE, WMMA and Taylor are separate options with hardware and history guards',async()=>{
+  const f=await fixture(),forms=new Map();
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{value:'',style:{},classList:{toggle(_name,hidden){this.hidden=hidden;}}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
+  const file='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors';
+  get('pvCkpt').value='auto'; get('pvSteps').value='25';get('pvCfg').value='1';
+  run(`task='video';schedulePreview=()=>{};state.video.submode='standard';
+    appStatus={env:{doctor:{backend:'rocm',gpu_arch:'gfx1100',tela_caps:{rocm_ck_sol_tiled:true},
+    capabilities:{video:true,text_to_video:true,video_lightx2v_fl2va_8step:true,video_step_cache:['off','tea','taylor'],
+    video_vae_attention:['original','ck-int8'],video_lora_gemm:['ordered','wmma-bf16']}}},models:{rocm_lightx2v:['${file}']}};
+    syncRocmAcceleration()`);
+  assert.equal(get('bvRocmVaeBox').classList.hidden,false);
+  assert.equal(get('pvRocmWmmaBox').classList.hidden,true);
+  run(`setRocmKernel('vae',true); selectRocmAcceleration('taylor');setRocmKernel('alpha',-0.3)`);
+  for(const ui of ['pro','beginner']){
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.lora,'none');assert.equal(p.step_cache,'taylor');assert.equal(p.step_cache_alpha,-0.3);
+    assert.equal(p.rocm_vae_ck,true);assert.equal(p.rocm_lora_wmma,undefined);
+  }
+  run(`selectRocmAcceleration('${file}');toggleRocmSol(true);setRocmKernel('wmma',true)`);
+  for(const ui of ['pro','beginner']){
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.rocm_lora_wmma,true);assert.equal(p.rocm_lightx_sol,true);assert.equal(p.rocm_vae_ck,true);
+    assert.equal(p.step_cache,'off');assert.equal(p.step_cache_alpha,undefined);assert.equal(p.steps,8);
+  }
+  run(`restoreRocmAcceleration({lora:'none',step_cache:'taylor',step_cache_alpha:0.45})`);
+  assert.equal(get('pvRocmAlpha').value,0.45);assert.equal(get('bvRocmVae').checked,false);
+  assert.equal(get('pvRocmWmma').checked,false);assert.equal(get('bvRocmSol').checked,false);
+  run(`restoreRocmAcceleration({lora:'${file}',rocm_vae_ck:true,rocm_lora_wmma:true})`);
+  assert.equal(get('pvRocmVae').checked,true);assert.equal(get('bvRocmWmma').checked,true);
+  run(`appStatus.env.doctor.gpu_arch='gfx1030';syncRocmAcceleration()`);
+  assert.equal(get('pvRocmVaeBox').classList.hidden,true);assert.equal(get('bvRocmWmmaBox').classList.hidden,true);
+  assert.equal(run('buildTaskPayload(true).rocm_lora_wmma'),undefined);
+});

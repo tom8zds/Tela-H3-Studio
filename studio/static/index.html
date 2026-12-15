@@ -1717,7 +1717,18 @@
               <input type="checkbox" id="bvRocmSol" style="width:auto;" onchange="toggleRocmSol(this.checked)" />
               <span>SOL 快档（稀疏注意力，可能影响画质）</span>
             </label>
+            <label class="hidden" id="bvRocmWmmaBox">
+              <input type="checkbox" id="bvRocmWmma" style="width:auto;" onchange="setRocmKernel('wmma',this.checked)" />
+              <span>LoRA 快速分支（BF16 WMMA，非逐位一致）</span>
+            </label>
+            <label class="hidden" id="bvRocmAlphaBox"><span>Taylor 预测系数</span>
+              <input type="number" id="bvRocmAlpha" min="-1" max="2" step="0.01" oninput="setRocmKernel('alpha',Number(this.value))" />
+            </label>
           </div>
+          <label class="hidden" id="bvRocmVaeBox">
+            <input type="checkbox" id="bvRocmVae" style="width:auto;" onchange="setRocmKernel('vae',this.checked)" />
+            <span>VAE 快速解码（CK INT8，可能影响画质）</span>
+          </label>
         </div>
         <div>
           <div class="lbl"><span>推理流派 / 画质配方</span><span class="sub">与专业模式实时互通</span></div>
@@ -2423,7 +2434,18 @@
                 <input type="checkbox" id="pvRocmSol" style="width:auto;" onchange="toggleRocmSol(this.checked)" />
                 <span>SOL 快档（稀疏注意力，可能影响画质）</span>
               </label>
+              <label class="hidden" id="pvRocmWmmaBox">
+                <input type="checkbox" id="pvRocmWmma" style="width:auto;" onchange="setRocmKernel('wmma',this.checked)" />
+                <span>LoRA 快速分支（BF16 WMMA，非逐位一致）</span>
+              </label>
+              <label class="hidden" id="pvRocmAlphaBox"><span>Taylor 预测系数</span>
+                <input type="number" id="pvRocmAlpha" min="-1" max="2" step="0.01" oninput="setRocmKernel('alpha',Number(this.value))" />
+              </label>
             </div>
+            <label class="hidden" id="pvRocmVaeBox">
+              <input type="checkbox" id="pvRocmVae" style="width:auto;" onchange="setRocmKernel('vae',this.checked)" />
+              <span>VAE 快速解码（CK INT8，可能影响画质）</span>
+            </label>
           </div>
           <div class="g3">
             <div>
@@ -5428,7 +5450,8 @@ function rocmVideoHint(sub) {
 function syncRocmVideoAttention(sel) {
   const active = rocmT2V();
   const choices = appStatus?.env?.doctor?.capabilities?.video_attention;
-  const supported = active && Array.isArray(choices) ? ['bf16','bf16-wmma'].filter(v => choices.includes(v)) : [];
+  const names = {'bf16':'BF16 Flash','bf16-wmma':'BF16 WMMA','ck-int8-tiled':'CK INT8 Tiled','ck-sol-tiled':'CK SOL Tiled · Sparse'};
+  const supported = active && Array.isArray(choices) ? Object.keys(names).filter(v => choices.includes(v) && (!v.startsWith('ck-') || rocmVideoFeature('video_attention',v))) : [];
   if (!active && !sel.dataset.rocmVideo) return false;
   for (const opt of [...sel.options]) {
     if (opt.dataset.rocmVideo && !supported.includes(opt.value)) opt.remove();
@@ -5436,7 +5459,7 @@ function syncRocmVideoAttention(sel) {
   }
   for (const v of supported) {
     if (![...sel.options].some(o => o.value === v)) {
-      const opt = new Option(v === 'bf16' ? 'BF16 Flash' : 'BF16 WMMA', v);
+      const opt = new Option(names[v], v);
       opt.dataset.rocmVideo = '1';
       sel.add(opt);
     }
@@ -5448,7 +5471,20 @@ function syncRocmVideoAttention(sel) {
 }
 // One selection for Beginner and Pro. Keep the user's base sampling
 // fields intact while a distilled recipe owns the visible controls.
-const rocmAcceleration = {mode:'off', tea:0.15, strength:1, saved:null, sol:false};
+const rocmAcceleration = {mode:'off', tea:0.15, strength:1, saved:null, sol:false, vae:false, wmma:false, alpha:-0.15};
+function rocmVideoFeature(field,value) {
+  const doc=appStatus?.env?.doctor;
+  const values=doc?.capabilities?.[field];
+  return rocmT2V() && String(doc?.gpu_arch || '').split(':')[0]==='gfx1100' && Array.isArray(values) && values.includes(value);
+}
+function setRocmKernel(key,value) {
+  if (!['vae','wmma','alpha'].includes(key)) return;
+  rocmAcceleration[key]=value;
+  syncRocmAcceleration();
+  schedulePreview();
+}
+function rocmCache(mode) {return mode==='tea' || mode==='taylor';}
+function rocmAdapter(mode) {return mode!=='off' && !rocmCache(mode);}
 function canRocmSol() {
   const doc = appStatus?.env?.doctor;
   return rocmT2V() && String(doc?.gpu_arch || '').split(':')[0] === 'gfx1100'
@@ -5470,8 +5506,8 @@ function rocmTurboFields(file) {
 function selectRocmAcceleration(value, refresh=true) {
   const a = rocmAcceleration;
   const fields = rocmTurboFields(value);
-  const wasTurbo = !['off','tea'].includes(a.mode);
-  const turbo = !['off','tea'].includes(value);
+  const wasTurbo = rocmAdapter(a.mode);
+  const turbo = rocmAdapter(value);
   if (turbo && !wasTurbo) {
     a.saved = Object.fromEntries(Object.keys(fields).map(id=>[id,document.getElementById(id).value]));
   }
@@ -5484,7 +5520,7 @@ function selectRocmAcceleration(value, refresh=true) {
     document.getElementById('pvNegWrap').classList.toggle('hidden', Number(document.getElementById('pvCfg').value) <= 1);
     if (!turbo) a.saved = null;
   }
-  if (a.mode !== value) a.sol = false;
+  if (a.mode !== value) { a.sol = false; a.wmma = false; }
   a.mode = value;
   syncRocmAcceleration();
   if (rocmT2V() && document.getElementById('pvSampler')?.options) enforceManualFoolproofing();
@@ -5492,7 +5528,7 @@ function selectRocmAcceleration(value, refresh=true) {
 }
 function tuneRocmAcceleration(input) {
   const a = rocmAcceleration;
-  a[a.mode === 'tea' ? 'tea' : 'strength'] = Number(input.value);
+  a[rocmCache(a.mode) ? 'tea' : 'strength'] = Number(input.value);
   for (const prefix of ['b','p']) {
     const el = document.getElementById(prefix+'vRocmValue');
     if (el !== input) el.value = input.value;
@@ -5507,14 +5543,19 @@ function syncRocmAcceleration() {
   const fl = active && ['standard','fl2va'].includes(state.video.submode || 'standard') && inferVideoTargetRoleJs()==='fl2va';
   const ref = active && state.video.submode==='multiref' && (document.getElementById('pvCkpt')?.value==='auto' || inferVideoTargetRoleJs()==='ref2va');
   const files = fl && caps.video_lightx2v_fl2va_8step ? (appStatus?.models?.rocm_lightx2v || []) : [];
-  const turbo = !['off','tea'].includes(a.mode);
+  const turbo = rocmAdapter(a.mode);
   if ((!active && a.mode !== 'off') || (turbo && !(rocmPika(a.mode) ? ref : fl))) return selectRocmAcceleration('off',false);
+  const showVae = rocmVideoFeature('video_vae_attention','ck-int8');
+  const showWmma = turbo && rocmVideoFeature('video_lora_gemm','wmma-bf16');
+  if (!showVae) a.vae=false;
+  if (!showWmma) a.wmma=false;
   const showSol = canRocmSol();
   if (!showSol) a.sol = false;
   const attention = document.getElementById('pvAttnQuant');
   if (attention?.options) syncRocmVideoAttention(attention);
   const options = [['off','关闭']];
   if (tea) options.push(['tea','TeaCache']);
+  if (active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('taylor')) options.push(['taylor','Taylor']);
   for (const file of files) options.push([file,'LightX2V · FL2VA · 8 步'+(/_768p_/i.test(file)?' · 768p':'')]);
   if (ref && caps.video_pika_ref2va_6step) {
     for (const file of appStatus?.models?.rocm_pika || []) options.push([file,'Pika Flex · Ref2VA · 6 步']);
@@ -5524,15 +5565,21 @@ function syncRocmAcceleration() {
   if (!options.some(([v])=>v===a.mode)) options.push([a.mode,'当前加速配置不可用']);
   for (const prefix of ['b','p']) {
     const get = suffix=>document.getElementById(prefix+'vRocm'+suffix);
-    get('AccelBox').classList.toggle('hidden',!active || options.length===1);
+    get('AccelBox').classList.toggle('hidden',!active || (options.length===1 && !showVae));
     const sel = get('Accel');
     sel.innerHTML = options.map(([v,label])=>`<option value="${esc(v)}">${esc(I18n.text(label))}</option>`).join('');
     sel.value = a.mode;
     get('Tune').classList.toggle('hidden',a.mode==='off');
     get('SolBox').classList.toggle('hidden',!showSol);
     get('Sol').checked = a.sol;
-    get('Label').textContent = I18n.text(turbo ? 'LoRA 强度' : 'TeaCache 阈值');
-    get('Hint').textContent = I18n.text(rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
+    get('VaeBox').classList.toggle('hidden',!showVae);
+    get('Vae').checked=a.vae;
+    get('WmmaBox').classList.toggle('hidden',!showWmma);
+    get('Wmma').checked=a.wmma;
+    get('AlphaBox').classList.toggle('hidden',a.mode!=='taylor');
+    if (document.activeElement!==get('Alpha')) get('Alpha').value=a.alpha;
+    get('Label').textContent = I18n.text(turbo ? 'LoRA 强度' : a.mode==='taylor' ? 'Taylor 阈值' : 'TeaCache 阈值');
+    get('Hint').textContent = I18n.text(a.mode==='taylor' ? '根据最近两次完整预测估计跳过的步骤，可能影响画面和声音。' : rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
     const input = get('Value');
     input.max = turbo ? '2' : '';
     if (document.activeElement !== input) input.value = turbo ? a.strength : a.tea;
@@ -5541,9 +5588,11 @@ function syncRocmAcceleration() {
 function rocmSamplingParams() {
   if (!rocmT2V()) return {};
   const a = rocmAcceleration;
-  const turbo = !['off','tea'].includes(a.mode);
+  const turbo = rocmAdapter(a.mode);
   return {lora:turbo ? a.mode : 'none', lora_mode:turbo ? 'branch' : 'auto', lora_strength:turbo ? a.strength : 1,
-    step_cache:a.mode==='tea' ? 'tea' : 'off', step_cache_thresh:a.mode==='tea' ? a.tea : null,
+    step_cache:rocmCache(a.mode) ? a.mode : 'off', step_cache_thresh:rocmCache(a.mode) ? a.tea : null,
+    ...(a.mode==='taylor' ? {step_cache_alpha:a.alpha} : {}),
+    ...(a.vae ? {rocm_vae_ck:true} : {}), ...(a.wmma && turbo ? {rocm_lora_wmma:true} : {}),
     ...(a.sol ? {rocm_lightx_sol:true,attn_quant:'auto'} : {}),
     ...(turbo ? {steps:rocmPika(a.mode)?6:8,shift:rocmPika(a.mode)?'12/3':'6/3',cfg:1,sampler:rocmPika(a.mode)?'lcm':'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {})};
 }
@@ -5559,7 +5608,10 @@ function restoreRocmAcceleration(p) {
   if (turbo) {
     for (const [id,val] of Object.entries({pvSteps:'25',pvShift:'6/3',pvSampler:'euler',pvKnots:'',pvSpark:'off'})) document.getElementById(id).value = val;
   }
-  selectRocmAcceleration(turbo ? file : p.step_cache==='tea' ? 'tea' : 'off', false);
+  selectRocmAcceleration(turbo ? file : rocmCache(p.step_cache) ? p.step_cache : 'off', false);
+  a.vae=p.rocm_vae_ck===true;
+  a.wmma=turbo && p.rocm_lora_wmma===true;
+  a.alpha=p.step_cache_alpha ?? -0.15;
   a.sol = p.rocm_lightx_sol === true && canRocmSol();
   syncRocmAcceleration();
 }
@@ -6149,7 +6201,7 @@ function updateStepSummaries() {
   const pvStepTxt = pvKnotPts >= 2 ? `${pvKnotPts - 1}步(Sigmas)` : (pvSteps > 0 ? `${pvSteps}步` : '自动步');
   const pvCfg = document.getElementById('pvCfg')?.value || '1.0';
   const accel = rocmT2V() ? rocmAcceleration.mode : 'off';
-  const accelLabel = accel==='off' ? '' : accel==='tea' ? ` · TeaCache ${rocmAcceleration.tea}` : ` · ${rocmPika(accel)?'Pika Flex':'LightX2V'} × ${rocmAcceleration.strength}`;
+  const accelLabel = accel==='off' ? '' : rocmCache(accel) ? ` · ${accel==='taylor'?'Taylor':'TeaCache'} ${rocmAcceleration.tea}` : ` · ${rocmPika(accel)?'Pika Flex':'LightX2V'} × ${rocmAcceleration.strength}`;
   setCardSummary('pv-4', `${pvSamp} · ${pvStepTxt} · CFG ${pvCfg}${accelLabel}`);
   const vidPipe = _calcPipelineSizeInfo('video');
   setCardSummary('pv-5', vidPipe.luEnabled ? `${vidPipe.luLabel} ${vidPipe.luScale}× → ${vidPipe.stage2Size}` : `关闭 · ${vidPipe.baseSize}`);
@@ -12073,7 +12125,7 @@ function _historyParamsTableHtml(params, profile) {
   const keys = [
     'checkpoint', 'lora', 'lora_strength', 'swap_engine', 'video_submode', 'aspect', 'mp', 'megapixels',
     'seconds', 'duration_mode', 'sampler', 'steps', 'cfg', 'seed', 'out_name',
-    'rocm_lightx_sol', 'attn_quant', 'shift', 'lora_mode', 'audio_mode', 'step_cache', 'spark_mode',
+    'rocm_lightx_sol', 'rocm_vae_ck', 'rocm_lora_wmma', 'step_cache_thresh', 'step_cache_alpha', 'attn_quant', 'shift', 'lora_mode', 'audio_mode', 'step_cache', 'spark_mode',
     'upscaler', 'scale', 'quant', 'detail', 'interval', 'color_fix', 'batch_size', 'overlap', 'tile', 'tile_overlap', 'noise',
   ];
   const rows = [];

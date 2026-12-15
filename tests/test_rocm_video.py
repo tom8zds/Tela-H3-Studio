@@ -59,6 +59,53 @@ class RocmVideoTests(unittest.TestCase):
         self.assertFalse(self.plan(step_cache_thresh=0.15)['ok'])
         self.assertFalse(self.plan(step_cache='reuse')['ok'])
 
+    def test_taylor_only_for_supported_base_and_valid_alpha(self):
+        self.assertFalse(self.plan(step_cache='taylor')['ok'])
+        self.doc['capabilities']['video_step_cache'] = ['off','tea','taylor']
+        for alpha in (None, -1, 0, 0.5, 2):
+            p = self.plan(step_cache='taylor',step_cache_alpha=alpha)
+            self.assertTrue(p['ok'],p['conflicts'])
+            self.assertEqual(p['effective']['steps'],25)
+            self.assertEqual(p['effective']['step_cache'],'taylor')
+            self.assertEqual(p['cmd'][p['cmd'].index('--step-cache')+1],'taylor')
+            self.assertEqual(float(p['cmd'][p['cmd'].index('--step-cache-alpha')+1]),-0.15 if alpha is None else alpha)
+        for mode,alpha in [('off',0),('tea',-0.15),('taylor',-1.01),('taylor',2.01),('taylor',float('nan'))]:
+            self.assertFalse(self.plan(step_cache=mode,step_cache_alpha=alpha)['ok'])
+        self.assertFalse(self.plan(step_cache='taylor',step_cache_thresh=0)['ok'])
+
+    def test_vae_and_wmma_are_independent_and_opt_in(self):
+        name='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
+        self.scan['available_loras']=[dict(filename=name, role='fl2va')]
+        self.doc.update(gpu_arch='gfx1100',tela_caps={'rocm_ck_sol_tiled':True})
+        caps=self.doc['capabilities']
+        caps.update(video_lightx2v_fl2va_8step=True,video_step_cache=['off','tea','taylor'])
+        self.assertFalse(self.plan(rocm_vae_ck=True)['ok'])
+        self.assertFalse(self.plan(lora=name,rocm_lora_wmma=True)['ok'])
+        caps.update(video_vae_attention=['original','ck-int8'],video_lora_gemm=['ordered','vector128','wmma-bf16'],
+                    video_attention=['bf16','bf16-wmma','ck-int8-tiled','ck-sol-tiled'])
+        self.assertFalse(self.plan(rocm_lora_wmma=True)['ok'])
+        self.assertFalse(self.plan(lora=name,step_cache='taylor')['ok'])
+        for attention in ('ck-int8-tiled','ck-sol-tiled'):
+            p=self.plan(attn_quant=attention,rocm_vae_ck=True,step_cache='taylor')
+            self.assertTrue(p['ok'],p['conflicts'])
+            self.assertIn('attn='+attention,p['cmd'])
+            self.assertEqual(studio._rocm_video_env(p['effective']),{'TELA_VIDEO_VAE_ATTN':'ck-int8'})
+        for sol in (False,True):
+            for wmma in (False,True):
+                for vae in (False,True):
+                    p=self.plan(lora=name,rocm_lightx_sol=sol,rocm_lora_wmma=wmma,rocm_vae_ck=vae)
+                    self.assertTrue(p['ok'],p['conflicts'])
+                    env=studio._rocm_video_env(p['effective'])
+                    self.assertEqual(env.get('TELA_VIDEO_LORA_GEMM'), 'wmma-bf16' if wmma else 'vector128' if sol else None)
+                    self.assertEqual(env.get('TELA_VIDEO_VAE_ATTN'),'ck-int8' if vae else None)
+                    self.assertEqual('attn=ck-sol-tiled' in p['cmd'],sol)
+                    self.assertEqual('WMMA BF16' in p['vram_plan']['summary'],wmma)
+        self.assertEqual(studio._rocm_video_env(self.plan()['effective']),{})
+        self.assertEqual(studio._ROCM_LIGHTX_SOL_ENV['TELA_VIDEO_LORA_GEMM'],'vector128')
+        self.doc['gpu_arch']='gfx1030'
+        for opts in [dict(rocm_vae_ck=True),dict(rocm_lora_wmma=True,lora=name),dict(attn_quant='ck-int8-tiled')]:
+            self.assertFalse(self.plan(**opts)['ok'])
+
     def test_lightx2v_installed_names_and_fixed_recipe(self):
         a = 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
         b = 'nested/' + a.replace('_comfyui', '_768p_comfyui')
