@@ -2311,6 +2311,48 @@ _HUD_MILESTONE_RE = re.compile(
 )
 
 
+def _rocm_video_profile(line: str) -> dict[str, Any]:
+    """Keep only performance data from one native render, never raw command lines or paths."""
+    prefix = 'TELA_VIDEO_PROFILE_V1 '
+    if not line.startswith(prefix) or len(line) > 65536:
+        return {}
+    try:
+        raw = json.loads(line[len(prefix):])
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict) or raw.get('block_trace') is not False:
+        return {}
+    counts = ('frames', 'padded_frames', 'steps', 'actual_nfe', 'rows', 'tile_rows',
+              'resident_limit', 'block_hits', 'block_loads')
+    if any(type(raw.get(k)) is not int or not 0 <= raw[k] <= 2**53 for k in counts):
+        return {}
+    if not (0 < raw['frames'] <= raw['padded_frames'] and 0 < raw['steps'] <= 1000
+            and raw['actual_nfe'] > 0 and raw['block_hits'] + raw['block_loads'] == 50 * raw['actual_nfe']):
+        return {}
+    report = {k: raw[k] for k in counts}
+    for key in ('attention', 'gemm', 'adapter_gemm', 'video_rope', 'ck_packing', 'step_cache'):
+        val = raw.get(key)
+        if isinstance(val, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', val):
+            report[key] = val
+    if 'attention' not in report:
+        return {}
+    for key in ('vae_ck_int8', 'vae_dpp', 'vae_fused', 'reuse_v'):
+        if type(raw.get(key)) is bool:
+            report[key] = raw[key]
+    # Sampling excludes preload. Per-step values are a breakdown, never added to it.
+    for key in ('input_vision', 'conditioning', 'preload', 'sampling_excluding_preload',
+                'audio_decode', 'video_decode_and_mux', 'total'):
+        ms = raw.get(key + '_ms')
+        if type(ms) not in (int, float) or not 0 <= ms < 1e12:
+            return {}
+        report[key + '_s'] = round(ms / 1000, 3)
+    times = raw.get('step_ms')
+    if (isinstance(times, list) and len(times) == report['steps'] <= 50
+            and all(type(t) in (int, float) and 0 <= t < 1e12 for t in times)):
+        report['step_s'] = [round(t / 1000, 3) for t in times]
+    return report
+
+
 class TaskManager:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -2563,6 +2605,7 @@ class TaskManager:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
         capture_tela_hud: bool = False,
+        video_profile: dict[str, Any] | None = None,
     ) -> int:
         if self.cancel_flag:
             raise RuntimeError("任务已取消")
@@ -2629,11 +2672,17 @@ class TaskManager:
 
             buf = ""
             last_cr_emit = 0.0
+
+            def log_line(msg: str, **kwargs: Any) -> None:
+                if video_profile is not None and msg.startswith('TELA_VIDEO_PROFILE_V1 '):
+                    video_profile.update(_rocm_video_profile(msg))
+                self.log(msg, **kwargs)
+
             hud_parser = (
                 TelaHudParser(
                     on_hud=self.update_hud,
                     on_status=self.update_hud_status,
-                    on_log=self.log,
+                    on_log=log_line,
                 )
                 if capture_tela_hud
                 else None
@@ -15735,6 +15784,7 @@ def _worker_gen_video(
     ffmpeg_inp = find_tool("ffmpeg") if (submode == "inpaint" and canvas_p and Path(canvas_p).is_file() and _is_video_path(canvas_p)) else ""
     rc = -1
     eff: dict[str, Any] = {}
+    video_profile: dict[str, Any] = {}
     effective_ckpt = ""
     effective_lora = ""
     try:
@@ -15879,6 +15929,11 @@ def _worker_gen_video(
             if rc == 0 and stage2_tmp_p.is_file():
                 TASKS.log(f"▶ [阶段 2/2] 二采完成（显存已释放），接力执行像素后处理超分 (→ {eff.get('final_size', '')}) ...")
                 rc = TASKS.run_cmd(post_upscale_cmd, env=runtime_env, capture_tela_hud=True)
+        elif doc.get('backend') == 'rocm':
+            # Host counters only. Do not enable the synchronizing TELA_BLOCK_TRACE.
+            runtime_env['TELA_VIDEO_PROFILE'] = '1'
+            rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True,
+                               video_profile=video_profile)
         else:
             rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
         if rc == 0:
@@ -15940,6 +15995,8 @@ def _worker_gen_video(
             meta_seconds = round(meta_frames / 24.0, 2)
     meta_extra: dict[str, Any] = {}
     if doc.get("backend") == "rocm":
+        if video_profile:
+            meta_extra['rocm_video_profile'] = video_profile
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
                           steps=eff["steps"], shift=eff["shift"], fps=24,
                           sampler=eff.get("sampler", "euler"), knots=eff.get("knots", ""),
@@ -16008,6 +16065,8 @@ def _worker_gen_video(
         "seconds": meta_seconds if submode == "inpaint" or doc.get("backend") == "rocm" else req.seconds,
         "seed": actual_seed,
     }
+    if video_profile:
+        res_vid['rocm_video_profile'] = video_profile
     if meta_extra.get("split_clips"):
         res_vid["split_clips"] = meta_extra["split_clips"]
     _record_last_run(

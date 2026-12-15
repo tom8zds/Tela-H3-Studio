@@ -240,6 +240,36 @@ class RocmVideoTests(unittest.TestCase):
                 self.assertEqual(studio.inspect_safetensors_header(p)['rocm_video_int4'],expected)
                 header.pop('blocks.0.attn.qkv_proj.smooth_scale',None)
 
+    def test_worker_records_engine_fields_separately_from_requested_options(self):
+        name = 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
+        self.scan['available_loras'] = [dict(filename=name, role='fl2va')]
+        self.doc.update(gpu_arch='gfx1100', tela_caps={'rocm_ck_sol_tiled':True})
+        self.doc['capabilities'].update(video_lightx2v_fl2va_8step=True, video_attention=['bf16','bf16-wmma'])
+        req = studio.VideoGenReq(lora=name, prompt='test', rocm_lightx_sol=True, seed=12345, seconds=5)
+        def fake_render(cmd, *, env, capture_tela_hud, video_profile):
+            self.assertEqual(env['TELA_VIDEO_PROFILE'], '1')
+            self.assertEqual(env['TELA_VIDEO_LORA_GEMM'], 'vector128')
+            self.assertTrue(capture_tela_hud)
+            self.assertIn('attn=ck-sol-tiled', cmd)
+            video_profile.update(attention='ck-sol-tiled', vae_ck_int8=False, steps=8)
+            Path(cmd[cmd.index('-o')+1]).touch()
+            return 0
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(studio, 'OUTPUT_DIR', Path(root)), \
+             patch.object(studio, '_safe_tela_io_dir', return_value=Path(root)), \
+             patch.object(studio, '_refresh_doc_if_queued_stale', return_value=self.doc), \
+             patch.object(studio, 'scan_models_directory', return_value=self.scan), \
+             patch.object(studio, 'find_tool', return_value='ffmpeg'), \
+             patch.object(studio.TASKS, 'run_cmd', side_effect=fake_render), \
+             patch.object(studio.TASKS, 'log'), patch.object(studio, '_record_last_run'):
+            (Path(root)/'videos').mkdir()
+            result = studio._worker_gen_video(req,self.cfg,self.doc)
+            meta = json.loads(Path(result['path']).with_suffix('.meta.json').read_text(encoding='utf-8'))
+            self.assertEqual(meta['rocm_video_profile'], result['rocm_video_profile'])
+            self.assertEqual(meta['rocm_video_profile']['attention'], 'ck-sol-tiled')
+            self.assertEqual(meta['params']['attn_quant'], 'auto')
+            self.assertNotIn('rocm_video_profile', meta['params'])
+
     def test_preview_is_capability_gated(self):
         self.assertNotIn('--preview', self.plan()['cmd'])
         self.doc['capabilities']['video_preview'] = True
@@ -257,3 +287,40 @@ class RocmVideoTests(unittest.TestCase):
             result = manager.run_queued_render({'kind':'video','_fn':render})
         self.assertEqual(result['status'],'done')
         self.assertEqual(events,['free','render'])
+
+
+class VideoTimingTests(unittest.TestCase):
+    def test_profile_is_per_process_and_separates_total_from_steps(self):
+        import io
+        from unittest.mock import Mock
+        p = dict(frames=120, padded_frames=124, steps=8, actual_nfe=8, rows=35337, tile_rows=4096,
+                 resident_limit=47, block_hits=376, block_loads=24, attention='ck-sol-tiled',
+                 gemm='PanelsQS', adapter_gemm='vector128', video_rope='wave', block_trace=False,
+                 vae_ck_int8=False, vae_dpp=True, input_vision_ms=16.98, conditioning_ms=20122.53,
+                 preload_ms=16530.686, sampling_excluding_preload_ms=407253.105, step_ms=[50531]*8,
+                 audio_decode_ms=3941.43, video_decode_and_mux_ms=135095.844, total_ms=583699.697,
+                 prompt='not in history metrics', adapter_file='local/file')
+        prefix = 'TELA_VIDEO_PROFILE_V1 '
+        report = {}
+        manager = studio.TaskManager()
+        with patch.object(studio.subprocess, 'Popen') as popen, patch.object(manager, 'log'), \
+             patch.object(studio, 'inject_nvidia_cuda_paths'):
+            for line, target in [(prefix + json.dumps(p), report), ('no profile', {})]:
+                proc = Mock(stdout=io.BytesIO(('\x1b[?25lStep 8/8\n\x1b[?25h\n' + line + '\r\n').encode()))
+                proc.wait.return_value = 0
+                popen.return_value = proc
+                self.assertEqual(manager.run_cmd(['tela.exe','render'], capture_tela_hud=True, video_profile=target), 0)
+                if target is not report:
+                    self.assertEqual(target, {})
+        self.assertEqual(report['sampling_excluding_preload_s'], 407.253)
+        self.assertEqual(report['preload_s'], 16.531)
+        self.assertEqual(report['step_s'], [50.531]*8)
+        self.assertEqual(report['attention'], 'ck-sol-tiled')
+        self.assertFalse(report['vae_ck_int8'])
+        self.assertNotIn('prompt', report)
+        self.assertNotIn('adapter_file', report)
+        for bad in [dict(total_ms=float('nan')), dict(block_trace=True), dict(block_hits=400),
+                    dict(attention='bad/path'), dict(frames=-1), dict(steps=False)]:
+            self.assertEqual(studio._rocm_video_profile(prefix+json.dumps(p | bad)), {})
+        for bad in ('', '[]', '{}', 'null', '{bad'):
+            self.assertEqual(studio._rocm_video_profile(prefix+bad), {})

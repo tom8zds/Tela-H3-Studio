@@ -1182,3 +1182,17 @@ test('ROCm video acceleration shares both forms and keeps Turbo separate from Te
   run(`selectRocmAcceleration('off');appStatus.env.doctor.backend='cuda'`);
   assert.equal(run('Object.keys(rocmSamplingParams()).length'),0);
 });
+
+test('video history separates requested SOL and engine metrics without replaying them',async()=>{
+  const f=await fixture();
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
+  const old=run(`_historyParamsTableHtml({rocm_lightx_sol:true,attn_quant:'auto',shift:'6/3'})`);
+  assert.match(old,/rocm_lightx_sol/);assert.match(old,/attn_quant/);assert.match(old,/6\/3/);
+  assert.doesNotMatch(old,/ck-sol-tiled/);
+  const html=run(`_historyParamsTableHtml({steps:8},{attention:'ck-sol-tiled',vae_ck_int8:false,step_s:[52,53],total_s:612.6,prompt:'private',gemm:'<b>'})`);
+  assert.match(html,/ROCm · attention/);assert.match(html,/ck-sol-tiled/);assert.match(html,/vae_ck_int8/);
+  assert.match(html,/52, 53/);assert.match(html,/612\.6/);assert.doesNotMatch(html,/private|<b>/);
+});

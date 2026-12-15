@@ -60,6 +60,8 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频加速（实验性）」中选 **LightX2V · FL2VA · 8 步**（不带 768p 后缀），强度 1，勾选 **SOL 快档**。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、种子 12345。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。打开快档会在本次视频子进程设置 PanelsQS、4,096 行投影分块、紧凑 SOL、原位 V、锁页预载、Vector128、Wave 和独立分支传输，并关闭提示缓存。使用稀疏注意力可能改变画面。取消勾选恢复原注意力选择，不会更改系统环境、原生模型或静帧任务。
 
+历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。只开主机计时开关，不开逐块同步跟踪。无有效画像的旧任务不补写推断值。
+
 ### 选择参考素材
 
 - 文生 / 单图支持留空和首帧图。首尾帧模式可只选首帧、只选尾帧或同时选择两张图。这两种模式使用 FL2VA。
