@@ -50,8 +50,11 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 | 关闭 | FL2VA 或 Ref2VA | 恢复切换前的采样设置。原生基准使用 25 步、CFG 1、Shift 6/3 |
 | TeaCache | FL2VA 或 Ref2VA | 需要 `video_step_cache` 包含 `tea`。阈值默认 0.15，越高越容易复用预测。请检查运动细节和声音变化 |
 | LightX2V | FL2VA | 需要 `video_lightx2v_fl2va_8step=true` 及已安装的 v1.0 BF16 文件。固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。强度默认 1，范围为大于 0 至 2 |
+| Pika Flex | Ref2VA | 需要 `video_pika_ref2va_6step=true` 和已安装的 v1 BF16 文件。多参合拍使用 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。强度默认 1，范围为大于 0 至 2 |
 
-LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。TeaCache 与 LightX2V 单独选择，均不计入完整 25 步质量基准。新配方的完整成片耗时与画质尚待实机验收。
+LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。
+
+Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=auto_pika` 或已扫描的文件名，至少需要一项图片或视觉视频参考。Studio 预览中的 `--knots` 是原版六步曲线，替代 `--steps`。HD 八步别名不在该配方中。离开多参合拍时恢复原采样参数。TeaCache、LightX2V 与 Pika Flex 各自独立选择，均不计入完整 25 步质量基准。新配方的完整成片耗时与画质尚待实机验收。
 
 ### 选择参考素材
 

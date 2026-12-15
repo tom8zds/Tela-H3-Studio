@@ -5439,27 +5439,35 @@ function syncRocmVideoAttention(sel) {
   return active;
 }
 // One selection for Beginner and Pro. Keep the user's base sampling
-// fields intact while the eight-step recipe owns the visible controls.
+// fields intact while a distilled recipe owns the visible controls.
 const rocmAcceleration = {mode:'off', tea:0.15, strength:1, saved:null};
-const rocmTurboFields = {pvSteps:'8',pvShift:'6/3',pvCfg:'1',pvSampler:'euler',pvNeg:''};
+function rocmPika(file) {
+  return file==='auto_pika' || /(?:^|[/\\])pika_h3_flex_ref2va_v1_bf16\.safetensors$/i.test(file);
+}
+function rocmTurboFields(file) {
+  const pika = rocmPika(file);
+  return {pvSteps:pika?'6':'8',pvShift:pika?'12/3':'6/3',pvCfg:'1',pvSampler:pika?'lcm':'euler',pvNeg:'',pvKnots:'',pvSpark:'off'};
+}
 function selectRocmAcceleration(value, refresh=true) {
   const a = rocmAcceleration;
+  const fields = rocmTurboFields(value);
   const wasTurbo = !['off','tea'].includes(a.mode);
   const turbo = !['off','tea'].includes(value);
   if (turbo && !wasTurbo) {
-    a.saved = Object.fromEntries(Object.keys(rocmTurboFields).map(id=>[id,document.getElementById(id).value]));
+    a.saved = Object.fromEntries(Object.keys(fields).map(id=>[id,document.getElementById(id).value]));
   }
   if (turbo || wasTurbo) {
-    for (const [id,v] of Object.entries(turbo ? rocmTurboFields : a.saved)) {
+    for (const [id,v] of Object.entries(turbo ? fields : a.saved)) {
       const el = document.getElementById(id);
       el.value = v;
-      el.disabled = turbo;
+      el.disabled = turbo || el.dataset?.rocmDisabled === '1';
     }
     document.getElementById('pvNegWrap').classList.toggle('hidden', Number(document.getElementById('pvCfg').value) <= 1);
     if (!turbo) a.saved = null;
   }
   a.mode = value;
   syncRocmAcceleration();
+  if (rocmT2V() && document.getElementById('pvSampler')?.options) enforceManualFoolproofing();
   if (refresh) schedulePreview(true);
 }
 function tuneRocmAcceleration(input) {
@@ -5477,14 +5485,18 @@ function syncRocmAcceleration() {
   const active = rocmT2V();
   const tea = active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('tea');
   const fl = active && ['standard','fl2va'].includes(state.video.submode || 'standard') && inferVideoTargetRoleJs()==='fl2va';
+  const ref = active && state.video.submode==='multiref' && (document.getElementById('pvCkpt')?.value==='auto' || inferVideoTargetRoleJs()==='ref2va');
   const files = fl && caps.video_lightx2v_fl2va_8step ? (appStatus?.models?.rocm_lightx2v || []) : [];
   const turbo = !['off','tea'].includes(a.mode);
-  if ((!active && a.mode !== 'off') || (turbo && !fl)) return selectRocmAcceleration('off',false);
+  if ((!active && a.mode !== 'off') || (turbo && !(rocmPika(a.mode) ? ref : fl))) return selectRocmAcceleration('off',false);
   const options = [['off','关闭']];
   if (tea) options.push(['tea','TeaCache']);
   for (const file of files) options.push([file,'LightX2V · FL2VA · 8 步'+(/_768p_/i.test(file)?' · 768p':'')]);
+  if (ref && caps.video_pika_ref2va_6step) {
+    for (const file of appStatus?.models?.rocm_pika || []) options.push([file,'Pika Flex · Ref2VA · 6 步']);
+  }
   // A restored/missing adapter must stay explicit so the compiler can
-  // report it. Never turn such a job into eight plain Euler steps.
+  // report it and prevent plain Euler steps with a missing adapter.
   if (!options.some(([v])=>v===a.mode)) options.push([a.mode,'当前加速配置不可用']);
   for (const prefix of ['b','p']) {
     const get = suffix=>document.getElementById(prefix+'vRocm'+suffix);
@@ -5494,7 +5506,7 @@ function syncRocmAcceleration() {
     sel.value = a.mode;
     get('Tune').classList.toggle('hidden',a.mode==='off');
     get('Label').textContent = I18n.text(turbo ? 'LoRA 强度' : 'TeaCache 阈值');
-    get('Hint').textContent = I18n.text(turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
+    get('Hint').textContent = I18n.text(rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
     const input = get('Value');
     input.max = turbo ? '2' : '';
     if (document.activeElement !== input) input.value = turbo ? a.strength : a.tea;
@@ -5506,7 +5518,7 @@ function rocmSamplingParams() {
   const turbo = !['off','tea'].includes(a.mode);
   return {lora:turbo ? a.mode : 'none', lora_mode:turbo ? 'branch' : 'auto', lora_strength:turbo ? a.strength : 1,
     step_cache:a.mode==='tea' ? 'tea' : 'off', step_cache_thresh:a.mode==='tea' ? a.tea : null,
-    ...(turbo ? {steps:8,shift:'6/3',cfg:1,sampler:'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {})};
+    ...(turbo ? {steps:rocmPika(a.mode)?6:8,shift:rocmPika(a.mode)?'12/3':'6/3',cfg:1,sampler:rocmPika(a.mode)?'lcm':'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {})};
 }
 function restoreRocmAcceleration(p) {
   if (!rocmT2V()) return;
@@ -5514,9 +5526,12 @@ function restoreRocmAcceleration(p) {
   a.strength = p.lora_strength ?? 1;
   a.tea = p.step_cache_thresh ?? 0.15;
   let file = p.lora || 'none';
+  if (file==='auto_pika') file = appStatus?.models?.rocm_pika?.[0] || file;
   if (file==='auto_lightx2v') file = appStatus?.models?.rocm_lightx2v?.[0] || file;
   const turbo = !['auto','none'].includes(file);
-  if (turbo) document.getElementById('pvSteps').value = '25';
+  if (turbo) {
+    for (const [id,val] of Object.entries({pvSteps:'25',pvShift:'6/3',pvSampler:'euler',pvKnots:'',pvSpark:'off'})) document.getElementById(id).value = val;
+  }
   selectRocmAcceleration(turbo ? file : p.step_cache==='tea' ? 'tea' : 'off', false);
 }
 function setRocmVideoControls(initial) {
@@ -6105,7 +6120,7 @@ function updateStepSummaries() {
   const pvStepTxt = pvKnotPts >= 2 ? `${pvKnotPts - 1}步(Sigmas)` : (pvSteps > 0 ? `${pvSteps}步` : '自动步');
   const pvCfg = document.getElementById('pvCfg')?.value || '1.0';
   const accel = rocmT2V() ? rocmAcceleration.mode : 'off';
-  const accelLabel = accel==='off' ? '' : accel==='tea' ? ` · TeaCache ${rocmAcceleration.tea}` : ` · LightX2V × ${rocmAcceleration.strength}`;
+  const accelLabel = accel==='off' ? '' : accel==='tea' ? ` · TeaCache ${rocmAcceleration.tea}` : ` · ${rocmPika(accel)?'Pika Flex':'LightX2V'} × ${rocmAcceleration.strength}`;
   setCardSummary('pv-4', `${pvSamp} · ${pvStepTxt} · CFG ${pvCfg}${accelLabel}`);
   const vidPipe = _calcPipelineSizeInfo('video');
   setCardSummary('pv-5', vidPipe.luEnabled ? `${vidPipe.luLabel} ${vidPipe.luScale}× → ${vidPipe.stage2Size}` : `关闭 · ${vidPipe.baseSize}`);
@@ -6486,7 +6501,6 @@ function setShotsMode(m, opts = {}) {
 
 function setVidSubmode(sub) {
   state.video.submode = sub;
-  if (rocmT2V()) syncRocmAcceleration();
   document.querySelectorAll('#bVidSubSeg .seg-item, #pVidSubSeg .seg-item').forEach(b => b.classList.toggle('active', b.dataset.val === sub));
   const subHints = {
     standard: '适用：纯文生视频，或单张参考图延展生成（I2VA）。',
@@ -6537,6 +6551,7 @@ function setVidSubmode(sub) {
   } else {
     refreshCompatibilitySelects();
   }
+  if (rocmT2V()) syncRocmAcceleration();
   schedulePreview(true);
 }
 
@@ -6918,8 +6933,8 @@ function enforceManualFoolproofing() {
       const verBlocked = (v === 'res_multistep' && caps.res_multistep === false) ||
         (v === 'res_2s' && caps.res_2s === false) ||
         (['euler_ancestral', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'].includes(v) && caps.multistep_samplers === false);
-      let dis = verBlocked || (rocmT2V() && !['auto','euler'].includes(v));
-      if (!dis && !expertOverride && v !== 'auto') {
+      let dis = verBlocked || (rocmT2V() && !['auto',rocmPika(rocmAcceleration.mode)?'lcm':'euler'].includes(v));
+      if (!rocmT2V() && !dis && !expertOverride && v !== 'auto') {
         if (hasDwd && v !== 'piflow') dis = true;
         else if (!hasDwd && fam === 'pika' && v !== 'lcm') dis = true;
         else if (!hasDwd && (fam === 'lightx2v' || fam === 'pika_8step' || fam === 'anyflow2') && v !== 'euler') dis = true;
@@ -6934,7 +6949,7 @@ function enforceManualFoolproofing() {
     else if (fam === 'anyflow2') sampHint = 'AnyFlow2 推荐 euler';
     else if (winMode === 'manual' && multistepList.includes(curSamp)) sampHint = '多步求解器分窗需配 --window-blend pin';
     else if (fam === 'none') sampHint = '原生支持 euler / dpmpp / er_sde 等';
-    setFieldHint('pvSamplerHint', rocmT2V() ? 'ROCm · Euler' : (!expertOverride ? sampHint : ''));
+    setFieldHint('pvSamplerHint', rocmT2V() ? (rocmPika(rocmAcceleration.mode)?'ROCm · LCM':'ROCm · Euler') : (!expertOverride ? sampHint : ''));
   }
 
   // 2. pvStepCache: disable TeaCache on <=8-step distilled pipelines when !expertOverride

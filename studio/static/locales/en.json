@@ -4670,5 +4670,14 @@
   "视频仅支持单个": "Video supports a single",
   "请关闭其他适配器和控制模型": "Disable other adapters and control models",
   "请选择已安装的": "Select an installed model",
-  "阈值必须是有限正数": "The threshold must be a finite positive number"
+  "阈值必须是有限正数": "The threshold must be a finite positive number",
+  "Pika Flex · Ref2VA · 6 步": "Pika Flex · Ref2VA · 6 steps",
+  "固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。": "Uses 6 LCM steps, CFG 1, Shift 12/3 and no step cache.",
+  "ROCm 视频仅支持单个 LightX2V 或 Pika Flex 加速模型。请关闭其他适配器和控制模型。": "Select one LightX2V or Pika Flex adapter for ROCm video. Disable other adapters and control models.",
+  "Pika Flex 请选择 LCM，其他模式请选择 Euler。请关闭自定义 Sigmas、分窗和 Spark。": "Use LCM for Pika Flex and Euler for other modes. Disable custom sigmas, windowing and Spark.",
+  "请更新支持 Pika Flex 的 ROCm 引擎。": "Update to a ROCm engine with Pika Flex support.",
+  "Pika Flex 仅支持 Ref2VA、LCM 6 步、Shift 12/3、CFG 1、Branch，强度须大于 0 且不超过 2。请关闭步间缓存。": "Pika Flex requires Ref2VA, 6 LCM steps, Shift 12/3, CFG 1 and Branch. Set strength above 0 and at most 2. Disable step caching.",
+  "请选择已安装的 Pika Flex Ref2VA 6 步 v1 BF16 加速模型。": "Select an installed Pika Flex Ref2VA 6-step v1 BF16 adapter.",
+  "其他模式请选择": "For other modes choose",
+  "请关闭自定义": "Disable custom"
 }

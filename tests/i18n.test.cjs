@@ -1144,6 +1144,25 @@ test('ROCm video acceleration shares both forms and keeps Turbo separate from Te
   run(`selectRocmAcceleration('${file}');state.video.submode='multiref';syncRocmAcceleration()`);
   assert.equal(get('pvRocmAccel').value,'off');assert.equal(get('pvSteps').value,'25');
   assert.doesNotMatch(get('pvRocmAccel').innerHTML,/768p/);
+  const pika='nested/pika_h3_flex_ref2va_v1_bf16.safetensors';
+  run(`appStatus.models.rocm_pika=['${pika}']; syncRocmAcceleration()`);
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/Pika/);
+  run(`appStatus.env.doctor.capabilities.video_pika_ref2va_6step=true;syncRocmAcceleration()`);
+  assert.match(get('pvRocmAccel').innerHTML,/Pika Flex/);
+  run(`selectRocmAcceleration('${pika}')`);
+  assert.equal(get('pvSteps').value,'6');assert.equal(get('pvSampler').value,'lcm');
+  for(const ui of ['pro','beginner']) {
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.lora,pika);assert.equal(p.steps,6);assert.equal(p.sampler,'lcm');
+    assert.equal(p.cfg,1);assert.equal(p.shift,'12/3');assert.equal(p.step_cache,'off');
+  }
+  run(`state.video.submode='standard';syncRocmAcceleration()`);
+  assert.equal(get('pvSteps').value,'25');assert.equal(get('pvRocmAccel').value,'off');
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/Pika/);
+  run(`state.video.submode='multiref';restoreRocmAcceleration({lora:'auto_pika',lora_strength:0.9})`);
+  assert.equal(run('buildTaskPayload(true).lora'),pika);
+  run(`selectRocmAcceleration('off')`);
+  assert.equal(get('pvSampler').value,'euler');assert.equal(get('pvShift').value,'6/3');
   run(`state.video.submode='standard';appStatus.models.rocm_lightx2v=[];restoreRocmAcceleration({lora:'${file}',steps:8})`);
   assert.equal(run('buildTaskPayload(true).lora'),file);
   run(`selectRocmAcceleration('off');appStatus.env.doctor.backend='cuda'`);

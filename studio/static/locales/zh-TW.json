@@ -4531,5 +4531,14 @@
   "视频仅支持单个": "影片僅支援單一",
   "请关闭其他适配器和控制模型": "請關閉其他適配器和控制模型",
   "请选择已安装的": "請選擇已安裝的",
-  "阈值必须是有限正数": "閾值必須是有限正數"
+  "阈值必须是有限正数": "閾值必須是有限正數",
+  "Pika Flex · Ref2VA · 6 步": "Pika Flex · Ref2VA · 6 步",
+  "固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。": "固定 LCM 6 步、CFG 1、Shift 12/3，關閉步間快取。",
+  "ROCm 视频仅支持单个 LightX2V 或 Pika Flex 加速模型。请关闭其他适配器和控制模型。": "ROCm 影片僅支援單一 LightX2V 或 Pika Flex 加速模型。請關閉其他適配器和控制模型。",
+  "Pika Flex 请选择 LCM，其他模式请选择 Euler。请关闭自定义 Sigmas、分窗和 Spark。": "Pika Flex 請選擇 LCM，其他模式請選擇 Euler。請關閉自訂 Sigmas、分窗和 Spark。",
+  "请更新支持 Pika Flex 的 ROCm 引擎。": "請更新支援 Pika Flex 的 ROCm 引擎。",
+  "Pika Flex 仅支持 Ref2VA、LCM 6 步、Shift 12/3、CFG 1、Branch，强度须大于 0 且不超过 2。请关闭步间缓存。": "Pika Flex 僅支援 Ref2VA、LCM 6 步、Shift 12/3、CFG 1、Branch，強度須大於 0 且不超過 2。請關閉步間快取。",
+  "请选择已安装的 Pika Flex Ref2VA 6 步 v1 BF16 加速模型。": "請選擇已安裝的 Pika Flex Ref2VA 6 步 v1 BF16 加速模型。",
+  "其他模式请选择": "其他模式請選擇",
+  "请关闭自定义": "請關閉自訂"
 }

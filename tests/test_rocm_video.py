@@ -89,6 +89,36 @@ class RocmVideoTests(unittest.TestCase):
         self.scan['available_loras'] = self.scan['available_loras'][:1]
         self.assertFalse(self.plan(lora='auto_lightx2v')['ok'])
 
+    def test_pika_ref2va_uses_baked_six_step_lcm_only(self):
+        file = 'nested/pika_h3_flex_ref2va_v1_bf16.safetensors'
+        hd = 'pika_h3_flex_turbo_8step_hd_ref2va.safetensors'
+        self.scan['available_loras'] = [dict(filename=f,role='ref2va',abs_path='D:/模型/'+f) for f in [hd,file]]
+        self.doc['capabilities'].update(reference_to_video=True, video_step_cache=['off','tea'],
+                                        video_reference_files=True,video_lightx2v_fl2va_8step=True)
+        data = dict(video_submode='multiref', ref_items=['a.png','guide.mp4'], lora='auto_pika')
+        self.assertFalse(self.plan(**data)['ok'])
+        self.doc['capabilities']['video_pika_ref2va_6step'] = True
+        studio._rocm_image_status(self.scan,self.doc['capabilities'])
+        self.assertEqual(self.scan['rocm_pika'], [file])
+        for override in [{},dict(lora=file,steps=6,sampler='lcm'),dict(knots=studio.PIKA_6STEP_KNOTS)]:
+            plan = self.plan(**(data|override))
+            self.assertTrue(plan['ok'],plan['conflicts'])
+            cmd = plan['cmd']
+            for flag,want in [('--sampler','lcm'),('--shift','12/3'),('--knots',studio.PIKA_6STEP_KNOTS),
+                              ('--checkpoint','ref2va'),('--lora','D:/模型/'+file+':1:branch')]:
+                self.assertEqual(cmd[cmd.index(flag)+1],want)
+            self.assertFalse(set(cmd) & {'--steps','--step-cache','--spark'})
+            self.assertEqual(plan['effective']['steps'],6)
+            self.assertIn('LCM 6',plan['vram_plan']['summary'])
+        for bad in [dict(lora=hd),dict(steps=8),dict(shift='6/3'),dict(shift='bad'),dict(sampler='euler'),
+                    dict(ref_items=[]),dict(checkpoint='fl2va'),dict(knots='1,0.2,0'),dict(lora_mode='fold'),
+                    dict(step_cache='tea'),dict(lora_strength=0),dict(cfg=2,prompt_neg='fog'),
+                    dict(video_submode='standard',ref_items=[]),dict(lora='none',sampler='lcm')]:
+            with self.subTest(**bad):
+                self.assertTrue(self.plan(**(data|bad))['has_hard_errors'])
+        self.scan['available_loras'].pop()
+        self.assertFalse(self.plan(**data)['ok'])
+
     def test_attention_default_and_explicit_override(self):
         self.assertFalse(self.plan(attn_quant='bf16-wmma')['ok'])
         self.assertNotIn('--quant',self.plan(attn_quant='bf16')['cmd'])
