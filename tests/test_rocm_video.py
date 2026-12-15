@@ -89,6 +89,29 @@ class RocmVideoTests(unittest.TestCase):
         self.scan['available_loras'] = self.scan['available_loras'][:1]
         self.assertFalse(self.plan(lora='auto_lightx2v')['ok'])
 
+    def test_lightx_sol_recipe_is_explicit_and_device_scoped(self):
+        name = 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
+        self.scan['available_loras'] = [dict(filename=name, role='fl2va')]
+        self.doc['capabilities'].update(video_lightx2v_fl2va_8step=True,video_attention=['bf16','bf16-wmma'])
+        flags = dict(lora=name,rocm_lightx_sol=True,seconds=5,size='1312x736')
+        self.assertFalse(self.plan(**flags)['ok'])
+        self.doc.update(gpu_arch='gfx1100',tela_caps={'rocm_ck_sol_tiled':True})
+        p = self.plan(**flags)
+        self.assertTrue(p['ok'],p['conflicts'])
+        self.assertTrue(p['effective']['rocm_lightx_sol'])
+        self.assertEqual(p['effective']['attn_quant'],'ck-sol-tiled')
+        self.assertIn('attn=ck-sol-tiled',p['cmd'])
+        self.assertIn('4096',p['vram_plan']['summary'])
+        self.assertEqual(studio._ROCM_LIGHTX_SOL_ENV['TELA_VIDEO_LORA_GEMM'],'vector128')
+        self.assertEqual(studio._ROCM_LIGHTX_SOL_ENV['TELA_VIDEO_ROPE'],'wave')
+        self.assertNotIn('TELA_VIDEO_GEMM',studio._tela_runtime_env(self.cfg))
+        self.assertFalse(self.plan(rocm_lightx_sol=True)['ok'])
+        self.assertFalse(self.plan(**flags,attn_quant='bf16')['ok'])
+        self.assertFalse(self.plan(lora=name,attn_quant='ck-sol-tiled')['ok'])
+        self.assertNotIn('attn=ck-sol-tiled',self.plan(lora=name)['cmd'])
+        self.doc['gpu_arch']='gfx1030'
+        self.assertFalse(self.plan(**flags)['ok'])
+
     def test_pika_ref2va_uses_baked_six_step_lcm_only(self):
         file = 'nested/pika_h3_flex_ref2va_v1_bf16.safetensors'
         hd = 'pika_h3_flex_turbo_8step_hd_ref2va.safetensors'

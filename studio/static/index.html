@@ -1713,6 +1713,10 @@
             <label class="lbl" for="bvRocmValue" id="bvRocmLabel"></label>
             <input id="bvRocmValue" type="number" class="mono" step="0.01" min="0.01" oninput="tuneRocmAcceleration(this)" />
             <div class="sub" id="bvRocmHint"></div>
+            <label class="hidden" id="bvRocmSolBox" style="margin-top:6px;">
+              <input type="checkbox" id="bvRocmSol" style="width:auto;" onchange="toggleRocmSol(this.checked)" />
+              <span>SOL 快档（稀疏注意力，可能影响画质）</span>
+            </label>
           </div>
         </div>
         <div>
@@ -2415,6 +2419,10 @@
               <label class="lbl" for="pvRocmValue" id="pvRocmLabel"></label>
               <input id="pvRocmValue" type="number" class="mono" step="0.01" min="0.01" oninput="tuneRocmAcceleration(this)" />
               <div class="sub" id="pvRocmHint"></div>
+              <label class="hidden" id="pvRocmSolBox" style="margin-top:6px;">
+                <input type="checkbox" id="pvRocmSol" style="width:auto;" onchange="toggleRocmSol(this.checked)" />
+                <span>SOL 快档（稀疏注意力，可能影响画质）</span>
+              </label>
             </div>
           </div>
           <div class="g3">
@@ -5434,13 +5442,24 @@ function syncRocmVideoAttention(sel) {
     }
   }
   if (active) sel.dataset.rocmVideo = '1'; else delete sel.dataset.rocmVideo;
-  sel.disabled = active && !supported.length;
+  sel.disabled = active && (!supported.length || rocmAcceleration.sol);
   if (sel.selectedIndex < 0 || sel.selectedOptions[0]?.disabled) sel.value = 'auto';
   return active;
 }
 // One selection for Beginner and Pro. Keep the user's base sampling
 // fields intact while a distilled recipe owns the visible controls.
-const rocmAcceleration = {mode:'off', tea:0.15, strength:1, saved:null};
+const rocmAcceleration = {mode:'off', tea:0.15, strength:1, saved:null, sol:false};
+function canRocmSol() {
+  const doc = appStatus?.env?.doctor;
+  return rocmT2V() && String(doc?.gpu_arch || '').split(':')[0] === 'gfx1100'
+    && doc?.tela_caps?.rocm_ck_sol_tiled === true && doc?.capabilities?.video_lightx2v_fl2va_8step === true
+    && (appStatus?.models?.rocm_lightx2v || []).includes(rocmAcceleration.mode);
+}
+function toggleRocmSol(checked) {
+  rocmAcceleration.sol = checked && canRocmSol();
+  syncRocmAcceleration();
+  schedulePreview(true);
+}
 function rocmPika(file) {
   return file==='auto_pika' || /(?:^|[/\\])pika_h3_flex_ref2va_v1_bf16\.safetensors$/i.test(file);
 }
@@ -5465,6 +5484,7 @@ function selectRocmAcceleration(value, refresh=true) {
     document.getElementById('pvNegWrap').classList.toggle('hidden', Number(document.getElementById('pvCfg').value) <= 1);
     if (!turbo) a.saved = null;
   }
+  if (a.mode !== value) a.sol = false;
   a.mode = value;
   syncRocmAcceleration();
   if (rocmT2V() && document.getElementById('pvSampler')?.options) enforceManualFoolproofing();
@@ -5489,6 +5509,10 @@ function syncRocmAcceleration() {
   const files = fl && caps.video_lightx2v_fl2va_8step ? (appStatus?.models?.rocm_lightx2v || []) : [];
   const turbo = !['off','tea'].includes(a.mode);
   if ((!active && a.mode !== 'off') || (turbo && !(rocmPika(a.mode) ? ref : fl))) return selectRocmAcceleration('off',false);
+  const showSol = canRocmSol();
+  if (!showSol) a.sol = false;
+  const attention = document.getElementById('pvAttnQuant');
+  if (attention?.options) syncRocmVideoAttention(attention);
   const options = [['off','关闭']];
   if (tea) options.push(['tea','TeaCache']);
   for (const file of files) options.push([file,'LightX2V · FL2VA · 8 步'+(/_768p_/i.test(file)?' · 768p':'')]);
@@ -5505,6 +5529,8 @@ function syncRocmAcceleration() {
     sel.innerHTML = options.map(([v,label])=>`<option value="${esc(v)}">${esc(I18n.text(label))}</option>`).join('');
     sel.value = a.mode;
     get('Tune').classList.toggle('hidden',a.mode==='off');
+    get('SolBox').classList.toggle('hidden',!showSol);
+    get('Sol').checked = a.sol;
     get('Label').textContent = I18n.text(turbo ? 'LoRA 强度' : 'TeaCache 阈值');
     get('Hint').textContent = I18n.text(rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
     const input = get('Value');
@@ -5518,6 +5544,7 @@ function rocmSamplingParams() {
   const turbo = !['off','tea'].includes(a.mode);
   return {lora:turbo ? a.mode : 'none', lora_mode:turbo ? 'branch' : 'auto', lora_strength:turbo ? a.strength : 1,
     step_cache:a.mode==='tea' ? 'tea' : 'off', step_cache_thresh:a.mode==='tea' ? a.tea : null,
+    ...(a.sol ? {rocm_lightx_sol:true,attn_quant:'auto'} : {}),
     ...(turbo ? {steps:rocmPika(a.mode)?6:8,shift:rocmPika(a.mode)?'12/3':'6/3',cfg:1,sampler:rocmPika(a.mode)?'lcm':'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {})};
 }
 function restoreRocmAcceleration(p) {
@@ -5533,6 +5560,8 @@ function restoreRocmAcceleration(p) {
     for (const [id,val] of Object.entries({pvSteps:'25',pvShift:'6/3',pvSampler:'euler',pvKnots:'',pvSpark:'off'})) document.getElementById(id).value = val;
   }
   selectRocmAcceleration(turbo ? file : p.step_cache==='tea' ? 'tea' : 'off', false);
+  a.sol = p.rocm_lightx_sol === true && canRocmSol();
+  syncRocmAcceleration();
 }
 function setRocmVideoControls(initial) {
   const active = rocmT2V();

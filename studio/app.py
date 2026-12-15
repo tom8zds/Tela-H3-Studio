@@ -1799,6 +1799,7 @@ def _probe_tela_cli_capabilities() -> dict[str, bool]:
         "ref_match_max": ":max" in help_txt,
         "ref_prompt_only": ":prompt" in help_txt,
         "spark_reblock_reuse": "--spark-reblock-reuse" in help_txt,
+        "rocm_ck_sol_tiled": "ck-sol-tiled" in help_txt,
     }
     with _CLI_CAPS_CACHE_LOCK:
         _CLI_CAPS_CACHE["sig"] = sig
@@ -1831,6 +1832,7 @@ def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str,
     ver_0519 = parsed is None or parsed >= (0, 5, 19) or ("dev" in (ver or "").lower() and parsed >= (0, 5, 18))
     ver_0520 = parsed is None or parsed >= (0, 5, 20) or ("dev" in (ver or "").lower() and parsed >= (0, 5, 19))
     return {
+        "rocm_ck_sol_tiled": backend == "rocm" and cli_caps.get("rocm_ck_sol_tiled", False),
         "ref_cache": tela_version_at_least(ver, (0, 4, 9)),
         "attn_fp4": tela_version_at_least(ver, (0, 4, 11)),
         "vae_bf16": tela_version_at_least(ver, (0, 4, 16)),
@@ -7123,6 +7125,17 @@ def _rocm_lightx2v_files(scan: dict[str, Any]) -> list[dict[str, Any]]:
             if item.get('role') == 'fl2va' and Path(item['filename']).name.lower() == name.lower()]
 
 
+# The measured gfx1100 LightX2V recipe is opt-in and scoped to one child.
+# Never set process-wide variables or apply this approximate attention to
+# other workflows. An empty value removes an inherited override in run_cmd.
+_ROCM_LIGHTX_SOL_ENV = {
+    'TELA_VIDEO_GEMM':'panels-qs', 'TELA_VIDEO_CHUNK':'4096', 'TELA_VIDEO_CK_COMPACT':'3',
+    'TELA_VIDEO_REUSE_V':'1', 'TELA_VIDEO_PINNED':'1', 'TELA_VIDEO_LORA_GEMM':'vector128',
+    'TELA_VIDEO_ROPE':'wave', 'TELA_VIDEO_LORA_TRANSFER':'separate', 'TELA_VIDEO_PROFILE':'1',
+    'TELA_VIDEO_SCALAR':'', 'TELA_BLOCK_TRACE':'', 'TELA_SYNC_BLOCK':'', 'TELA_PROMPT_CACHE_DIR':'',
+}
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
     """Only emit flags implemented by the installed native H3 video engine."""
@@ -7164,6 +7177,14 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     advertised = caps.get('video_attention')
     attention_modes = [v for v in ('bf16', 'bf16-wmma') if isinstance(advertised, list) and v in advertised]
     attention = req.attn_quant
+    if req.rocm_lightx_sol:
+        require(turbo and not pika and caps.get('video_lightx2v_fl2va_8step') is True
+                and str(doc.get('gpu_arch','')).split(':')[0] == 'gfx1100'
+                and (doc.get('tela_caps') or {}).get('rocm_ck_sol_tiled') is True
+                and attention in ('auto','ck-sol-tiled'),
+                'rocm_lightx_sol', 'SOL 快档需要 gfx1100、LightX2V 和支持 CK SOL Tiled 的引擎。')
+        attention_modes.append('ck-sol-tiled')
+        attention = 'ck-sol-tiled'
     require(attention == 'auto' or attention in (attention_modes or ['bf16']),
             'rocm_video_attention', '当前引擎不支持所选的视频注意力模式。')
     require(req.dit_quant in ('auto', 'w4a8', 'int4')
@@ -7282,10 +7303,13 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     if adapter:
         label = 'Pika Flex v1' if pika else 'LightX2V v1.0'
         summary += f' · {label} × {req.lora_strength:g} (BF16 Branch)'
+    if req.rocm_lightx_sol:
+        summary += ' · CK SOL Tiled · 4096 · Vector128 · Wave'
     if tea:
         summary += f' · TeaCache {threshold:g}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
                attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
+               rocm_lightx_sol=req.rocm_lightx_sol,
                lora=adapter.get('filename','none'),lora_strength=req.lora_strength if adapter else None,
                lora_mode='branch' if adapter else 'none',step_cache='tea' if tea else 'off',step_cache_thresh=threshold,
                video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
@@ -10471,6 +10495,7 @@ class ImageGenReq(BaseModel):
 
 
 class VideoGenReq(BaseModel):
+    rocm_lightx_sol: bool = False
     checkpoint: str = "auto"
     lora: str = "auto"
     lora_strength: float = 1.0
@@ -15846,6 +15871,8 @@ def _worker_gen_video(
         post_upscale_cmd = plan.get("post_upscale_cmd") or []
         stage2_tmp_p = Path(plan["stage2_tmp_path"]) if (post_upscale_cmd and plan.get("stage2_tmp_path")) else None
         runtime_env = _tela_runtime_env(cfg)
+        if doc.get('backend') == 'rocm' and eff.get('rocm_lightx_sol'):
+            runtime_env.update(_ROCM_LIGHTX_SOL_ENV)
         if post_upscale_cmd and stage2_tmp_p is not None:
             TASKS.log(f"▶ [阶段 1/2] 正在执行一采 + 潜空间二采 (SelfLift → {eff.get('stage2_size', '')}) ...")
             rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
@@ -15916,6 +15943,7 @@ def _worker_gen_video(
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
                           steps=eff["steps"], shift=eff["shift"], fps=24,
                           sampler=eff.get("sampler", "euler"), knots=eff.get("knots", ""),
+                          rocm_lightx_sol=eff.get("rocm_lightx_sol", False), attn_quant=eff.get("attn_quant", "auto"),
                           step_cache=eff.get('step_cache','off'), step_cache_thresh=eff.get('step_cache_thresh'),
                           lora_mode=eff.get('lora_mode','none'), lora_strength=eff.get('lora_strength'),
                           rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0),

@@ -4679,5 +4679,12 @@
   "Pika Flex 仅支持 Ref2VA、LCM 6 步、Shift 12/3、CFG 1、Branch，强度须大于 0 且不超过 2。请关闭步间缓存。": "Pika Flex requires Ref2VA, 6 LCM steps, Shift 12/3, CFG 1 and Branch. Set strength above 0 and at most 2. Disable step caching.",
   "请选择已安装的 Pika Flex Ref2VA 6 步 v1 BF16 加速模型。": "Select an installed Pika Flex Ref2VA 6-step v1 BF16 adapter.",
   "其他模式请选择": "For other modes choose",
-  "请关闭自定义": "Disable custom"
+  "请关闭自定义": "Disable custom",
+  "SOL 快档（稀疏注意力，可能影响画质）": "SOL fast mode (sparse attention, may affect quality)",
+  "SOL 快档需要 gfx1100、LightX2V 和支持 CK SOL Tiled 的引擎。": "SOL fast mode requires gfx1100, LightX2V and an engine with CK SOL Tiled support.",
+  "快档": "Fast mode",
+  "可能影响画质": "May affect quality",
+  "快档需要": "Fast mode requires",
+  "和支持": "and support for",
+  "的引擎": "engine"
 }

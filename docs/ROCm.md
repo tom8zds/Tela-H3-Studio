@@ -54,7 +54,11 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 
 LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。
 
-Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=auto_pika` 或已扫描的文件名，至少需要一项图片或视觉视频参考。Studio 预览中的 `--knots` 是原版六步曲线，替代 `--steps`。HD 八步别名不在该配方中。离开多参合拍时恢复原采样参数。TeaCache、LightX2V 与 Pika Flex 各自独立选择，均不计入完整 25 步质量基准。新配方的完整成片耗时与画质尚待实机验收。
+Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=auto_pika` 或已扫描的文件名，至少需要一项图片或视觉视频参考。Studio 预览中的 `--knots` 是原版六步曲线，替代 `--steps`。HD 八步别名不在该配方中。离开多参合拍时恢复原采样参数。TeaCache、LightX2V 与 Pika Flex 各自独立选择，均不计入完整 25 步质量基准。LightX2V 的五秒单条实测见下文。Pika 完整成片和画质尚待验收。
+
+#### 复现 7900 GRE 五秒实测配置
+
+选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频加速（实验性）」中选 **LightX2V · FL2VA · 8 步**（不带 768p 后缀），强度 1，勾选 **SOL 快档**。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、种子 12345。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。打开快档会在本次视频子进程设置 PanelsQS、4,096 行投影分块、紧凑 SOL、原位 V、锁页预载、Vector128、Wave 和独立分支传输，并关闭提示缓存。使用稀疏注意力可能改变画面。取消勾选恢复原注意力选择，不会更改系统环境、原生模型或静帧任务。
 
 ### 选择参考素材
 

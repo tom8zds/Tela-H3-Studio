@@ -1135,7 +1135,21 @@ test('ROCm video acceleration shares both forms and keeps Turbo separate from Te
     assert.equal(p.steps,8);assert.equal(p.step_cache,'off');assert.equal(p.step_cache_thresh,null);
     assert.equal(p.prompt_neg,'');assert.equal(p.shift,'6/3');assert.equal(p.cfg,1);
   }
+  assert.equal(get('bvRocmSolBox').classList.hidden,true);
+  run(`Object.assign(appStatus.env.doctor,{gpu_arch:'gfx1100',tela_caps:{rocm_ck_sol_tiled:true}});syncRocmAcceleration()`);
+  assert.equal(get('pvRocmSolBox').classList.hidden,false);
+  run(`toggleRocmSol(true)`);
+  assert.equal(get('pvRocmSol').checked,true);
+  for (const ui of ['pro','beginner']) {
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.rocm_lightx_sol,true);assert.equal(p.attn_quant,'auto');
+  }
+  run(`toggleRocmSol(false)`);
+  assert.equal(run('buildTaskPayload(true).rocm_lightx_sol'),undefined);
+  run(`restoreRocmAcceleration({lora:'${file}',rocm_lightx_sol:true})`);
+  assert.equal(get('bvRocmSol').checked,true);
   run(`selectRocmAcceleration('tea')`);
+  assert.equal(get('pvRocmSol').checked,false);
   assert.equal(get('pvSteps').value,'25');assert.equal(get('pvNeg').value,'fog');assert.equal(get('pvCfg').value,'2');
   assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.15);
   get('pvRocmValue').value='0.12';run(`tuneRocmAcceleration(document.getElementById('pvRocmValue'))`);
