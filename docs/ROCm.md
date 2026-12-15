@@ -41,16 +41,19 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 
 基础模型默认 Euler 25 步、偏移 `6/3`、CFG 1，不加载外部加速 LoRA。CFG 大于 1 时须填写负向提示词。视频按 24 fps 输出，内部向上补齐到 `5 + 17n` 帧，再裁至目标帧数。选择「AI 生成 32kHz 立体声」可同时生成音轨，静音仅导出画面。视频任务开始前释放本实例的图像常驻缓存，单个视频的多步采样期间按显存预算保留 DiT 块。引擎声明 `video_preview=true` 时，Studio 会显示每步的中间潜帧缩略图。它只反映画面估计，完整视频在任务结束后由视频 VAE 解码。使用整段注意力，长片和高分辨率需要更多显存与计算时间。建议先验证短片。
 
-### 视频加速（实验性）
+### 视频推理路线
 
-两种界面共用一个选择器。新手模式在音频输出下方，专业模式在「04 采样」中。默认关闭。旧引擎没有声明能力时隐藏对应选项。模型管家扫描 `loras` 目录和子目录，保留原文件位置。点击生成前可核对命令预览。
+新手模式在音频下方、专业模式在「04 采样」选择同一条路线。选项随当前任务、引擎能力和已安装模型变化。选择后自动设置采样器、步数和偏移，无需手动组合底层内核。切到多参考模式会退出不兼容的 FL2VA 配方。旧引擎只显示已支持的路线。
 
-| 选项 | 底座 | 采样与限制 |
+| 路线 | 底座 | 适用场景 |
 |---|---|---|
-| 关闭 | FL2VA 或 Ref2VA | 恢复切换前的采样设置。原生基准使用 25 步、CFG 1、Shift 6/3 |
-| TeaCache | FL2VA 或 Ref2VA | 需要 `video_step_cache` 包含 `tea`。阈值默认 0.15，越高越容易复用预测。请检查运动细节和声音变化 |
-| LightX2V | FL2VA | 需要 `video_lightx2v_fl2va_8step=true` 及已安装的 v1.0 BF16 文件。固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。强度默认 1，范围为大于 0 至 2 |
-| Pika Flex | Ref2VA | 需要 `video_pika_ref2va_6step=true` 和已安装的 v1 BF16 文件。多参合拍使用 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。强度默认 1，范围为大于 0 至 2 |
+| 原生采样 | FL2VA 或 Ref2VA | 默认 Euler 25 步。恢复进入固定路线前的设置 |
+| CZX · 15 步渐进曲线 | FL2VA | 无需额外模型，使用原版固定时间表和 Shift 12/3。未启用原版 Spark |
+| TeaCache / Taylor | FL2VA 或 Ref2VA | 使用最近一次完整预测，或根据两次完整预测估计跳过的步骤。阈值默认 0.15，Taylor 系数默认 −0.15 |
+| LightX2V · FL2VA · 8 步 | FL2VA | 文字或首尾帧。Euler 8 步、CFG 1、Shift 6/3，强度默认 1 |
+| LightX2V · SOL · 8 步 | FL2VA | 之前手动勾选的 SOL 快档。旧历史任务可回填，旧测量仍以这条路线为准 |
+| LightX2V · 8 步快速版（实验性） | FL2VA | 同一份八步权重，自动优化采样和批量解码。可能影响画质，目标机尚未实测 |
+| Pika Flex · Ref2VA · 6 步 | Ref2VA | 多参考图或视觉引导视频。LCM、CFG 1、Shift 12/3 |
 
 LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。
 
@@ -58,15 +61,11 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 #### 复现 7900 GRE 五秒实测配置
 
-选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频加速（实验性）」中选 **LightX2V · FL2VA · 8 步**（不带 768p 后缀），强度 1，勾选 **SOL 快档**。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、种子 12345。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。打开快档会在本次视频子进程设置 PanelsQS、4,096 行投影分块、紧凑 SOL、原位 V、锁页预载、Vector128、Wave 和独立分支传输，并关闭提示缓存。使用稀疏注意力可能改变画面。取消勾选恢复原注意力选择，不会更改系统环境、原生模型或静帧任务。
+选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频推理路线」中选 **LightX2V · SOL · 8 步**（不带 768p 后缀），强度 1。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、种子 12345。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。旧版 SOL 快档的实测数据见下文。
 
-额外加速项按 `doctor` 能力显示，默认不勾选，只影响本次视频子进程：
+对照新方案时只切换到 **LightX2V · 8 步快速版（实验性）**，命令应含 `--video-preset lightx-fast`。使用相同的输入、种子和模型比较总耗时与画面。旧 SOL 采用有序向量计算和原解码器，快速版使用 BF16 WMMA 适配器分支、按层传输及 CK INT8 批量解码。两者不保证像素相同。API 的 `rocm_video_preset` 可选 `lightx-fast`（需同时指定 LightX2V 文件或 `lora=auto_lightx2v`）或 `czx15`（无 LoRA）。不传此字段时保持原有行为。
 
-- 「VAE 快速解码」独立启用 CK INT8 解码注意力，可能改变像素。可单独验证，不更改采样步数。
-- 「LoRA 快速分支」用 BF16 WMMA 替代有序 FMA，仅在蒸馏配方下显示，结果不逐位一致。与 SOL 同开时只覆盖 Vector128；取消后回到原快档。两项尚未完成 7900 GRE 整片验证。
-- 新手及专业模式可在基础模型下选择 Taylor，默认阈值 0.15、预测系数 −0.15；不与 TeaCache 或蒸馏叠加。专业模式还可独立选 CK INT8 Tiled（稠密量化）或 CK SOL Tiled（稀疏近似），单独选注意力不等于启用整套 LightX2V 快档。
-
-历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。只开主机计时开关，不开逐块同步跟踪。无有效画像的旧任务不补写推断值。
+历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。额外的 `sample_mean_*_ms` 只统计完整正向预测的三层 GPU 抽样均值。`vae_tiles_s` 已计入视频解码和封装。不会在每个算子后强制等待。无有效画像的旧任务不补写推断值。
 
 ### 选择参考素材
 

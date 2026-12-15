@@ -73,6 +73,39 @@ class RocmVideoTests(unittest.TestCase):
             self.assertFalse(self.plan(step_cache=mode,step_cache_alpha=alpha)['ok'])
         self.assertFalse(self.plan(step_cache='taylor',step_cache_thresh=0)['ok'])
 
+    def test_video_route_is_complete_and_legacy_sol_stays_distinct(self):
+        name='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
+        self.scan['available_loras']=[dict(filename=name, role='fl2va')]
+        self.doc.update(gpu_arch='gfx1100',tela_caps={'rocm_ck_sol_tiled':True})
+        caps=self.doc['capabilities']
+        caps.update(video_lightx2v_fl2va_8step=True,video_step_cache=['off','tea','taylor'],
+                    video_attention=['bf16','bf16-wmma','ck-sol-tiled'],video_keyframes=True)
+        fast=dict(rocm_video_preset='lightx-fast',lora=name)
+        czx=dict(rocm_video_preset='czx15')
+        self.assertFalse(self.plan(**fast)['ok'])
+        self.assertFalse(self.plan(**czx)['ok'])
+        caps.update(video_lightx_fast=True,video_czx15=True)
+        p=self.plan(**fast)
+        self.assertTrue(p['ok'],p['conflicts'])
+        self.assertEqual(p['cmd'][p['cmd'].index('--video-preset')+1],'lightx-fast')
+        self.assertEqual(studio._rocm_video_env(p['effective']),{})
+        self.assertEqual(p['effective']['steps'],8)
+        self.assertIn('attn=ck-sol-tiled',p['cmd'])
+        self.assertNotIn('--video-preset',self.plan(lora=name,rocm_lightx_sol=True)['cmd'])
+        for extra in [dict(rocm_lightx_sol=True),dict(rocm_vae_ck=True),dict(lora='none'),dict(step_cache='tea'),dict(steps=15),dict(attn_quant='bf16')]:
+            self.assertFalse(self.plan(**(fast|extra))['ok'],extra)
+        for extra in [{},dict(video_submode='fl2va',first_frame='a.png')]:
+            p=self.plan(**czx,**extra)
+            self.assertTrue(p['ok'],p['conflicts'])
+            self.assertEqual(p['effective']['steps'],15)
+            self.assertEqual(p['effective']['shift'],'12/3')
+            self.assertEqual(p['cmd'][p['cmd'].index('--knots')+1],studio.CZX_15STEP_KNOTS)
+            self.assertNotIn('--lora',p['cmd']); self.assertNotIn('--steps',p['cmd'])
+        for extra in [dict(steps=8),dict(shift='6/3'),dict(checkpoint='ref2va'),dict(lora=name),dict(step_cache='taylor'),dict(knots='1,0')]:
+            self.assertFalse(self.plan(**czx,**extra)['ok'],extra)
+        self.assertFalse(self.plan(rocm_video_preset='unknown')['ok'])
+        self.assertNotIn('--video-preset',self.plan()['cmd'])
+
     def test_vae_and_wmma_are_independent_and_opt_in(self):
         name='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
         self.scan['available_loras']=[dict(filename=name, role='fl2va')]
@@ -348,6 +381,9 @@ class VideoTimingTests(unittest.TestCase):
                  audio_decode_ms=3941.43, video_decode_and_mux_ms=135095.844, total_ms=583699.697,
                  prompt='not in history metrics', adapter_file='local/file')
         prefix = 'TELA_VIDEO_PROFILE_V1 '
+        p.update(vae_tiles=168,vae_batch_capacity=3,vae_batches=56,vae_tiles_ms=80000,
+                 sampled_gpu_layers=[dict(step=1,layers=[0,24,49],base_ms=[10,20,30],lora_ms=[1,2,3],
+                                          attention_ms=[12,14,16],prompt='not included')])
         report = {}
         manager = studio.TaskManager()
         with patch.object(studio.subprocess, 'Popen') as popen, patch.object(manager, 'log'), \
@@ -359,6 +395,12 @@ class VideoTimingTests(unittest.TestCase):
                 self.assertEqual(manager.run_cmd(['tela.exe','render'], capture_tela_hud=True, video_profile=target), 0)
                 if target is not report:
                     self.assertEqual(target, {})
+        self.assertEqual(report['sample_mean_base_ms'],20.)
+        self.assertEqual(report['sample_mean_lora_ms'],2.)
+        self.assertEqual(report['sample_mean_attention_ms'],14.)
+        self.assertEqual(report['vae_batches'],56)
+        self.assertEqual(report['vae_tiles_s'],80.)
+        self.assertNotIn('prompt',report['sampled_gpu_layers'][0])
         self.assertEqual(report['sampling_excluding_preload_s'], 407.253)
         self.assertEqual(report['preload_s'], 16.531)
         self.assertEqual(report['step_s'], [50.531]*8)

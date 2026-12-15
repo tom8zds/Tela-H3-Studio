@@ -2350,6 +2350,26 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
     if (isinstance(times, list) and len(times) == report['steps'] <= 50
             and all(type(t) in (int, float) and 0 <= t < 1e12 for t in times)):
         report['step_s'] = [round(t / 1000, 3) for t in times]
+    for key in ('vae_tiles','vae_batches','vae_batch_capacity'):
+        if type(raw.get(key)) is int and 0 < raw[key] <= 2**31:
+            report[key] = raw[key]
+    for key in ('vae_tiles','vae_setup'):
+        ms = raw.get(key + '_ms')
+        if type(ms) in (int,float) and 0 <= ms < 1e12:
+            report[key + '_s'] = round(ms/1000,3)
+    # Nested samples, not whole-render totals. Only the positive passes for
+    # zero-based layers 0,24,49 are measured. No free-form text is persisted.
+    samples = raw.get('sampled_gpu_layers')
+    if isinstance(samples,list) and 0 < len(samples) <= min(50,report['steps']):
+        keys = ('base_ms','lora_ms','attention_ms')
+        if all(isinstance(row,dict) and row.get('layers') == [0,24,49]
+               and type(row.get('step')) is int and 1 <= row['step'] <= report['steps']
+               and all(isinstance(row.get(k),list) and len(row[k]) == 3
+                       and all(type(t) in (int,float) and 0 <= t < 1e12 for t in row[k]) for k in keys)
+               for row in samples):
+            report['sampled_gpu_layers'] = [{k:row[k] for k in ('step','layers',*keys)} for row in samples]
+            for k in keys:
+                report['sample_mean_' + k] = round(sum(sum(row[k]) for row in samples)/(3*len(samples)),3)
     return report
 
 
@@ -7210,6 +7230,11 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     require(req.audio_mode in ('none', 'generate', 'auto'), 'rocm_video_audio', '音频模式仅支持生成或静音。')
     audio = 'none' if req.audio_mode == 'none' else 'generate'
     require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
+    preset = req.rocm_video_preset
+    fast, czx = preset == 'lightx-fast', preset == 'czx15'
+    require(preset in ('', 'lightx-fast', 'czx15'), 'rocm_preset', '当前 ROCm 引擎不支持所选视频路线。')
+    require(not preset or not (req.rocm_lightx_sol or req.rocm_lora_wmma or req.rocm_vae_ck),
+            'rocm_preset_mixed', '请选择一条视频推理路线。')
     turbo = req.lora not in ('', 'auto', 'none')
     pika = req.lora == 'auto_pika' or Path(req.lora.replace('\\', '/')).name.lower() == _ROCM_PIKA_NAME.lower()
     sampler = 'lcm' if pika else 'euler'
@@ -7232,7 +7257,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             or (not caching and req.step_cache_thresh is None), 'rocm_video_threshold',
             '仅 TeaCache 和 Taylor 支持阈值，阈值必须是有限正数。')
     require(req.sampler in ('', 'auto', sampler) and (not req.knots.strip() or
-            (pika and not req.steps and req.knots.strip() == PIKA_6STEP_KNOTS))
+            (pika and not req.steps and req.knots.strip() == PIKA_6STEP_KNOTS) or
+            (czx and not req.steps and req.knots.strip() == CZX_15STEP_KNOTS))
             and req.spark_mode in ('auto', 'off') and req.window_mode in ('auto', 'off') and '||' not in req.prompt,
             'rocm_video_sampling', 'Pika Flex 请选择 LCM，其他模式请选择 Euler。请关闭自定义 Sigmas、分窗和 Spark。')
     require(req.upscaler in ('', 'off') and req.latent_upscaler in ('', 'off') and req.color_match == 'off',
@@ -7249,6 +7275,11 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             'rocm_video_lora_wmma', 'WMMA 快速分支需要已启用的蒸馏模型和兼容的 gfx1100 引擎。')
     attention_modes.extend(v for v in ('ck-int8-tiled','ck-sol-tiled') if supports('video_attention',v))
     attention = req.attn_quant
+    if fast:
+        require(turbo and not pika and gfx11 and caps.get('video_lightx_fast') is True
+                and attention in ('auto','ck-sol-tiled'), 'rocm_fast_build',
+                'LightX2V 快速版需要兼容的 gfx1100 引擎和八步模型。')
+        attention = 'ck-sol-tiled'
     if req.rocm_lightx_sol:
         require(turbo and not pika and caps.get('video_lightx2v_fl2va_8step') is True
                 and gfx11
@@ -7269,7 +7300,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             ((req.cfg > 1) == bool(req.prompt_neg.strip())), 'rocm_video_cfg',
             '步数须为 1–1000 或自动。CFG 大于 1 时请填写负向提示词，CFG 为 1 时请留空。')
     require(0 <= req.crf <= 51 and req.pix_fmt in ('yuv420p','yuv444p'), 'rocm_video_format', '请检查 CRF 和色彩格式。')
-    shift = req.shift.strip() or ('12/3' if pika else '6/3')
+    shift = req.shift.strip() or ('12/3' if pika or czx else '6/3')
     try:
         sv, sa = map(float, shift.split('/'))
         valid_shift = all(math.isfinite(v) and v > 0 for v in (sv,sa))
@@ -7297,9 +7328,14 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         if name in ('','auto'):
             return records[0] if records else {}
         return next((r for r in records if name in (r.get('filename'),r.get('abs_path'))), {})
-    steps = req.steps or (6 if pika else 8 if turbo else 25)
+    steps = req.steps or (15 if czx else 6 if pika else 8 if turbo else 25)
     adapter = {}
-    if pika:
+    if czx:
+        require(caps.get('video_czx15') is True and not turbo and role != 'ref2va' and steps == 15
+                and req.cfg == 1 and valid_shift and (sv,sa) == (12,3) and not caching,
+                'rocm_czx15', 'CZX 曲线需要支持该路线的引擎、FL2VA 底座、Euler 15 步、CFG 1 和 Shift 12/3，不加载 LoRA 或步间缓存。')
+        role = 'fl2va'
+    elif pika:
         require(caps.get('video_pika_ref2va_6step') is True,
                 'rocm_video_pika_build', '请更新支持 Pika Flex 的 ROCm 引擎。')
         require(role == 'ref2va' and bool(visual_flags) and steps == 6 and req.cfg == 1 and valid_shift
@@ -7340,7 +7376,9 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--checkpoint',spec(dit),'--text-encoder',spec(te),'--video-vae',spec(catalog.get('video_vae_int8',{}))]
     if audio == 'generate':
         cmd += ['--audio-vae',spec(catalog.get('audio_vae_fp32',{}))]
-    schedule = ['--knots', PIKA_6STEP_KNOTS] if pika else ['--steps', str(steps)]
+    if preset:
+        cmd += ['--video-preset',preset]
+    schedule = ['--knots', PIKA_6STEP_KNOTS if pika else CZX_15STEP_KNOTS] if pika or czx else ['--steps', str(steps)]
     cmd += ['--size',size,'--frames',str(frames),'--audio',audio,'--sampler',sampler,*schedule,
             '--shift',shift,'--cfg',f'{req.cfg:g}','--seed',str(req.seed),'--crf',str(req.crf),'--pix-fmt',req.pix_fmt,
             '--ffmpeg',str(ffmpeg or 'ffmpeg'),'--prompt',prompt]
@@ -7377,7 +7415,11 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     if adapter:
         label = 'Pika Flex v1' if pika else 'LightX2V v1.0'
         summary += f' · {label} × {req.lora_strength:g} (BF16 Branch)'
-    if req.rocm_lightx_sol:
+    if fast:
+        summary += ' · LightX2V Fast (experimental)'
+    elif czx:
+        summary += ' · CZX 15'
+    elif req.rocm_lightx_sol:
         summary += ' · CK SOL Tiled · 4096 · ' + ('WMMA BF16' if req.rocm_lora_wmma else 'Vector128') + ' · Wave'
     else:
         if attention in ('ck-int8-tiled','ck-sol-tiled'):
@@ -7390,13 +7432,13 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         summary += f' · Taylor {threshold:g} α={alpha:g}' if taylor else f' · TeaCache {threshold:g}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
                attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
-               rocm_lightx_sol=req.rocm_lightx_sol,rocm_vae_ck=req.rocm_vae_ck,rocm_lora_wmma=req.rocm_lora_wmma,
+               rocm_video_preset=preset,rocm_lightx_sol=req.rocm_lightx_sol,rocm_vae_ck=req.rocm_vae_ck,rocm_lora_wmma=req.rocm_lora_wmma,
                step_cache_alpha=alpha if taylor else None,
                lora=adapter.get('filename','none'),lora_strength=req.lora_strength if adapter else None,
                lora_mode='branch' if adapter else 'none',step_cache=cache,step_cache_thresh=threshold,
                video_submode=req.video_submode,rocm_workflow=workflow,visual_inputs=len(visual_flags)//2,reference_videos=guide_count,
                size=size,frames=frames,padded_frames=padded,steps=steps,sampler=sampler,
-               knots=PIKA_6STEP_KNOTS if pika else '',
+               knots=PIKA_6STEP_KNOTS if pika else CZX_15STEP_KNOTS if czx else '',
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
                gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
     return dict(ok=not conflicts, cmd=cmd,cmd_display=_format_cmd_display(cmd),effective=eff,
@@ -10577,6 +10619,7 @@ class ImageGenReq(BaseModel):
 
 
 class VideoGenReq(BaseModel):
+    rocm_video_preset: str = ""
     rocm_lightx_sol: bool = False
     rocm_vae_ck: bool = False
     rocm_lora_wmma: bool = False
@@ -16036,6 +16079,7 @@ def _worker_gen_video(
         meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
                           steps=eff["steps"], shift=eff["shift"], fps=24,
                           sampler=eff.get("sampler", "euler"), knots=eff.get("knots", ""),
+                          rocm_video_preset=eff.get('rocm_video_preset',''),
                           rocm_vae_ck=eff.get('rocm_vae_ck',False), rocm_lora_wmma=eff.get('rocm_lora_wmma',False),
                           step_cache_alpha=eff.get('step_cache_alpha'),
                           rocm_lightx_sol=eff.get("rocm_lightx_sol", False), attn_quant=eff.get("attn_quant", "auto"),
