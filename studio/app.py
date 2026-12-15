@@ -2342,7 +2342,7 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
                     or raw['block_hits'] != kept * (raw['actual_nfe'] - 1) + loaded):
                 return {}
         report['stream_slot'] = raw['stream_slot']
-    for key in ('attention', 'gemm', 'adapter_gemm', 'video_rope', 'ck_packing', 'step_cache'):
+    for key in ('attention', 'gemm', 'adapter_gemm', 'video_rope', 'ck_packing', 'step_cache', 'fast_preset', 'slot_policy'):
         val = raw.get(key)
         if isinstance(val, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', val):
             report[key] = val
@@ -2351,6 +2351,25 @@ def _rocm_video_profile(line: str) -> dict[str, Any]:
     for key in ('vae_ck_int8', 'vae_dpp', 'vae_fused', 'reuse_v', 'accelerated', 'packed_weight_scales', 'vae_direct_half', 'gpu_event_capture', 'wmma_local_fence', 'compact_panels'):
         if type(raw.get(key)) is bool:
             report[key] = raw[key]
+    if type(raw.get('free_at_plan_bytes')) is int and 0 < raw['free_at_plan_bytes'] <= 2**53:
+        report['free_at_plan_mib'] = round(raw['free_at_plan_bytes'] / (1 << 20), 1)
+    if type(raw.get('dense_warmup_steps')) is int and 0 <= raw['dense_warmup_steps'] <= report['steps']:
+        report['dense_warmup_steps'] = raw['dense_warmup_steps']
+    schedule = raw.get('step_attention')
+    if (isinstance(schedule, list) and len(schedule) == report['steps'] <= 50
+            and all(isinstance(v, str) and v in ('cached','ck-int8-tiled',report['attention']) for v in schedule)):
+        report['step_attention'] = schedule
+    if any(k in raw for k in ('step_hits','step_loads')):
+        for key, total in [('step_hits','block_hits'), ('step_loads','block_loads')]:
+            values = raw.get(key)
+            if not (isinstance(values,list) and len(values) == report['steps']
+                    and all(type(n) is int and 0 <= n <= 100 for n in values)
+                    and sum(values) == report[total]):
+                return {}
+            if report['steps'] <= 50:
+                report[key] = values
+        if any(h + n not in (0, 50, 100) for h,n in zip(raw['step_hits'],raw['step_loads'])):
+            return {}
     # Sampling excludes preload. Per-step values are a breakdown, never added to it.
     for key in ('input_vision', 'conditioning', 'preload', 'sampling_excluding_preload',
                 'audio_decode', 'video_decode_and_mux', 'total'):
@@ -7256,8 +7275,9 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     audio = 'none' if req.audio_mode == 'none' else 'generate'
     require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
     preset = req.rocm_video_preset
-    fast, czx = preset == 'lightx-fast', preset == 'czx15'
-    require(preset in ('', 'lightx-fast', 'czx15'), 'rocm_preset', '当前 ROCm 引擎不支持所选视频路线。')
+    fast = preset in ('lightx-fast', 'czx15-fast', 'pika-fast')
+    czx = preset in ('czx15', 'czx15-fast')
+    require(fast or preset in ('', 'czx15'), 'rocm_preset', '当前 ROCm 引擎不支持所选视频路线。')
     require(not preset or not (req.rocm_lightx_sol or req.rocm_lora_wmma or req.rocm_vae_ck),
             'rocm_preset_mixed', '请选择一条视频推理路线。')
     turbo = req.lora not in ('', 'auto', 'none')
@@ -7301,9 +7321,17 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     attention_modes.extend(v for v in ('ck-int8-tiled','ck-sol-tiled') if supports('video_attention',v))
     attention = req.attn_quant
     if fast:
-        require(turbo and not pika and gfx11 and caps.get('video_lightx_fast') is True
-                and attention in ('auto','ck-sol-tiled'), 'rocm_fast_build',
-                'LightX2V 快速版需要兼容的 gfx1100 引擎和八步模型。')
+        if preset == 'lightx-fast':
+            require(turbo and not pika and gfx11 and caps.get('video_lightx_fast') is True
+                    and attention in ('auto','ck-sol-tiled'), 'rocm_fast_build',
+                    'LightX2V 快速版需要兼容的 gfx1100 引擎和八步模型。')
+        else:
+            capability = 'video_czx15_fast' if czx else 'video_pika_fast'
+            require((not turbo if czx else pika) and caps.get(capability) is True
+                    and supports('video_attention', 'ck-int8-tiled')
+                    and supports('video_attention', 'ck-sol-tiled')
+                    and attention in ('auto', 'ck-sol-tiled'), 'rocm_fast_recipe',
+                    '快速版需要匹配的推理路线和支持稠密预热、稀疏注意力的 gfx1100 引擎。')
         attention = 'ck-sol-tiled'
     if req.rocm_lightx_sol:
         require(turbo and not pika and caps.get('video_lightx2v_fl2va_8step') is True
@@ -7441,7 +7469,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         label = 'Pika Flex v1' if pika else 'LightX2V v1.0'
         summary += f' · {label} × {req.lora_strength:g} (BF16 Branch)'
     if fast:
-        summary += ' · LightX2V Fast (experimental)'
+        summary += ' · ' + {'lightx-fast':'LightX2V Fast', 'czx15-fast':'CZX 15 Fast',
+                              'pika-fast':'Pika Flex Fast'}[preset] + ' (experimental)'
     elif czx:
         summary += ' · CZX 15'
     elif req.rocm_lightx_sol:

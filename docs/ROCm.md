@@ -49,11 +49,13 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 |---|---|---|
 | 原生采样 | FL2VA 或 Ref2VA | 默认 Euler 25 步。恢复进入固定路线前的设置 |
 | CZX · 15 步渐进曲线 | FL2VA | 无需额外模型，使用原版固定时间表和 Shift 12/3。未启用原版 Spark |
+| CZX · 15 步快速版（实验性） | FL2VA | 保留 CZX 曲线，无 LoRA。长序列前 3 步稠密，其余 12 步 CK SOL |
 | TeaCache / Taylor | FL2VA 或 Ref2VA | 使用最近一次完整预测，或根据两次完整预测估计跳过的步骤。阈值默认 0.15，Taylor 系数默认 −0.15 |
 | LightX2V · FL2VA · 8 步 | FL2VA | 文字或首尾帧。Euler 8 步、CFG 1、Shift 6/3，强度默认 1 |
 | LightX2V · SOL · 8 步 | FL2VA | 之前手动勾选的 SOL 快档。旧历史任务可回填，旧测量仍以这条路线为准 |
-| LightX2V · 8 步快速版（实验性） | FL2VA | 同一份八步权重，自动优化采样和批量解码。可能影响画质。7900 GRE 的 `cef8051` 水杯任务单次墙钟 511.8 秒，旧 SOL 612.6 秒，4060 同配方 334.6 秒 |
+| LightX2V · 8 步快速版（实验性） | FL2VA | 同一份八步权重，自动优化采样和批量解码。可能影响画质。7900 GRE 同种子水杯记录为 511.8 秒，旧 SOL 612.6 秒，4060 为 334.6 秒。`f85b9d3` 最新实测 448 秒，种子不同 |
 | Pika Flex · Ref2VA · 6 步 | Ref2VA | 多参考图或视觉引导视频。LCM、CFG 1、Shift 12/3 |
+| Pika Flex · Ref2VA · 6 步快速版（实验性） | Ref2VA | 使用相同 v1 权重和 LCM 曲线。长序列前 2 步稠密，其余 4 步 CK SOL |
 
 LightX2V 支持文字、首帧、尾帧和首尾帧。可识别 `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` 及 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`。API 可指定扫描到的文件名或 `lora=auto_lightx2v`。缺少对应文件时请求会被拦截。`lora=auto` 在 ROCm 上保持基础模型。切到多参合拍时退出 LightX2V。
 
@@ -63,11 +65,15 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 选择「视频生成 → 文生 / 单图」，不添加参考图。在「视频推理路线」中选 **LightX2V · SOL · 8 步**（不带 768p 后缀），强度 1。设置 16:9、0.98 MP（1312×736）、5 秒、生成音频、水杯跨卡对照使用原提示文件和种子 `435040828`（旧行走猫记录的种子为 12345）。命令预览应包含 `--quant attn=ck-sol-tiled`，摘要中应显示 `4096 · Vector128 · Wave`。旧版 SOL 快档的实测数据见下文。
 
-对照新方案时只切换到 **LightX2V · 8 步快速版（实验性）**，命令应含 `--video-preset lightx-fast`。使用相同的输入、种子和模型比较总耗时与画面。旧 SOL 采用有序向量计算和原解码器，快速版使用 BF16 WMMA 适配器分支、按层传输及 CK INT8 批量解码。两者不保证像素相同。API 的 `rocm_video_preset` 可选 `lightx-fast`（需同时指定 LightX2V 文件或 `lora=auto_lightx2v`）或 `czx15`（无 LoRA）。不传此字段时保持原有行为。
+对照新方案时只切换到 **LightX2V · 8 步快速版（实验性）**，命令应含 `--video-preset lightx-fast`。使用相同的输入、种子和模型比较总耗时与画面。旧 SOL 采用有序向量计算和原解码器，快速版使用 BF16 WMMA 适配器分支、按层传输及 CK INT8 批量解码。两者不保证像素相同。API 的 `rocm_video_preset` 可选 `lightx-fast`（需同时指定 LightX2V 文件或 `lora=auto_lightx2v`）、`czx15`、`czx15-fast`（两者均无 LoRA）或 `pika-fast`（需 `lora=auto_pika` 或对应 v1 文件及参考素材）。不传此字段时保持原有行为。
+
+新增的 CZX 和 Pika 快速版需要支持对应预设、CK INT8 Tiled 和 CK SOL Tiled 的 gfx1100 引擎。联合序列少于 12,288 行时全程稠密，较长序列在预热后切换到稀疏注意力。两条路线均使用批量视频解码，未启用原版 Spark。尚未取得这两条快速版的实机速度或画质结果。
+
+用户对 `af88531` 与 `f85b9d3` 的 448 秒验收使用相同水杯提示与分辨率，实际种子 `484233856`。引擎总计 447.058 秒，采样不含预载 333.811 秒，首步 49.65 秒，后七步 40.16–40.63 秒，41 层常驻、42 层预载、329 次命中、71 次换入。严格对照仍须固定种子 `435040828`，避免把异种子实测当作同种子性能差。
 
 历史任务的参数表现在列出 `rocm_lightx_sol`、`attn_quant`、`shift`、`step_cache` 等请求字段。新 ROCm 视频任务还会读取子进程现有的 `TELA_VIDEO_PROFILE_V1`，把执行数据单独存到结果与成片元数据 `rocm_video_profile`，不参与回填或重跑。`ROCm · attention` 是引擎实际使用的 DiT 注意力，和视频解码器的 `vae_ck_int8` 独立；请求中的 `auto` 不代表某种固定内核。`*_s` 单位为秒，`sampling_excluding_preload_s` 不含预载，`step_s` 已包含在采样里；`video_decode_and_mux_s` 包含视频解码和封装。`total_s` 为引擎计时，不含 Studio 排队。Studio 只请求主机画像，子进程不继承诊断专用的 `TELA_VIDEO_GPU_EVENTS`。新引擎用 `gpu_event_capture` 标明实际是否记录细粒度事件。`gpu_intervals_nested` 只表示三层抽样的整层与整步区间通过嵌套检查，不说明分项归因准确。历史任务也不再显示受记录开销影响的均值。`vae_tiles_s` 已计入视频解码和封装。不会在每个算子后强制等待。无有效画像的旧任务不补写推断值。
 
-`resident_limit` 是长期驻留的层数，`preloaded` 是首次正向前已装入的层数。`stream_slot=true` 表示引擎将尾部层轮流装入预分配缓冲。以 41 层常驻、提前装入首个尾层为例，预载为 42 层，八次正向共命中 329 次、换入 71 次。用户只需选择推理路线，历史记录中的缓冲状态不参与重跑。旧任务不补写该字段。
+`slot_policy` 说明显存策略，`free_at_plan_mib` 为规划时 HIP 报告的可用量。`step_attention`、`step_hits`、`step_loads` 分别记录各步实际注意力或预测复用、权重命中与换入。`resident_limit` 是长期驻留的层数，`preloaded` 是首次正向前已装入的层数。`stream_slot=true` 表示引擎将尾部层轮流装入预分配缓冲。以 41 层常驻、提前装入首个尾层为例，预载为 42 层，八次正向共命中 329 次、换入 71 次。用户只需选择推理路线，历史记录中的缓冲状态不参与重跑。旧任务不补写该字段。
 
 ### 选择参考素材
 

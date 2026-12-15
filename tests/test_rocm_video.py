@@ -106,6 +106,46 @@ class RocmVideoTests(unittest.TestCase):
         self.assertFalse(self.plan(rocm_video_preset='unknown')['ok'])
         self.assertNotIn('--video-preset',self.plan()['cmd'])
 
+    def test_staged_fast_recipes_require_matching_model_and_capabilities(self):
+        name = 'pika_h3_flex_ref2va_v1_bf16.safetensors'
+        light = 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
+        self.scan['available_loras'] = [dict(filename=name,role='ref2va'),dict(filename=light,role='fl2va')]
+        self.doc.update(gpu_arch='gfx1100')
+        caps = self.doc['capabilities']
+        caps.update(video_pika_ref2va_6step=True,video_czx15=True,video_lightx2v_fl2va_8step=True,
+                    video_attention=['ck-sol-tiled','ck-int8-tiled'], video_keyframes=True,
+                    video_step_cache=['off','tea','taylor'],reference_to_video=True)
+        czx = dict(rocm_video_preset='czx15-fast')
+        pika = dict(rocm_video_preset='pika-fast', video_submode='multiref', ref_items=['a.png'], lora='auto_pika')
+        for req, flag, knots, steps, role in [(czx,'video_czx15_fast',studio.CZX_15STEP_KNOTS,15,'fl2va'),
+                                               (pika,'video_pika_fast',studio.PIKA_6STEP_KNOTS,6,'ref2va')]:
+            self.assertFalse(self.plan(**req)['ok'])
+            caps[flag] = True
+            for opts in [req,req|dict(knots=knots),req|dict(steps=steps)]:
+                plan = self.plan(**opts)
+                self.assertTrue(plan['ok'],plan['conflicts'])
+                cmd = plan['cmd']
+                self.assertEqual(plan['effective']['ckpt_role'],role)
+                self.assertEqual(plan['effective']['steps'],steps)
+                for key, value in [('--video-preset',req['rocm_video_preset']),('--sampler','lcm' if steps==6 else 'euler'),
+                                   ('--cfg','1'),('--shift','12/3'),('--knots',knots),('--quant','attn=ck-sol-tiled')]:
+                    self.assertEqual(cmd[cmd.index(key)+1],value)
+                self.assertFalse({'--steps','--step-cache','--spark'} & set(cmd))
+                self.assertEqual('--lora' in cmd,steps==6)
+                self.assertEqual(studio._rocm_video_env(plan['effective']),{})
+            for bad in [dict(attn_quant='bf16'),dict(step_cache='tea'),dict(step_cache='taylor'),dict(steps=8),
+                        dict(lora=light),dict(rocm_lightx_sol=True),dict(rocm_vae_ck=True),dict(shift='6/3')]:
+                self.assertFalse(self.plan(**(req|bad))['ok'],bad)
+            with patch.dict(caps,video_attention=['ck-sol-tiled']):
+                self.assertFalse(self.plan(**req)['ok'])
+            with patch.dict(self.doc,gpu_arch='gfx1030'):
+                self.assertFalse(self.plan(**req)['ok'])
+        self.assertTrue(self.plan(**czx,video_submode='fl2va',last_frame='a.png')['ok'])
+        for bad in [dict(lora='none'),dict(ref_items=[]),dict(rocm_video_preset='lightx-fast')]:
+            self.assertFalse(self.plan(**(pika|bad))['ok'])
+        self.scan['available_loras'].pop(0)
+        self.assertFalse(self.plan(**pika)['ok'])
+
     def test_vae_and_wmma_are_independent_and_opt_in(self):
         name='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors'
         self.scan['available_loras']=[dict(filename=name, role='fl2va')]
@@ -404,6 +444,16 @@ class VideoTimingTests(unittest.TestCase):
         self.assertFalse(host['gpu_event_capture'])
         self.assertTrue(host['wmma_local_fence'])
         self.assertNotIn('gpu_intervals_nested', host)
+        runtime = dict(normal,slot_policy='early_reuse',free_at_plan_bytes=16180<<20,
+                       fast_preset='lightx-fast',dense_warmup_steps=0,accelerated=True,
+                       stream_slot=True,resident_limit=41,preloaded=42,block_hits=329,block_loads=71,
+                       step_hits=[42]+[41]*7,step_loads=[8]+[9]*7,step_attention=['ck-sol-tiled']*8)
+        info = studio._rocm_video_profile(prefix+json.dumps(runtime))
+        self.assertEqual(info['free_at_plan_mib'],16180.)
+        for key in ['fast_preset','slot_policy','dense_warmup_steps','step_hits','step_loads','step_attention']:
+            self.assertEqual(info[key],runtime[key])
+        for bad in [dict(step_hits=[41]*8),dict(step_loads=[9]*7),dict(step_hits=[True]*8)]:
+            self.assertFalse(studio._rocm_video_profile(prefix+json.dumps(runtime|bad)))
         self.assertNotIn('stream_slot', host)
         for loaded in (42, 1):
             hits = 41 * 7 + loaded

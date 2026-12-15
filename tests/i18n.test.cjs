@@ -1225,6 +1225,12 @@ test('ROCm single route configures accelerated LightX, CZX and Taylor without ke
   assert.doesNotMatch(read('studio/static/index.html'),/Rocm(?:Vae|Wmma|Sol|Alpha)Box/);
   assert.match(get('pvRocmAccel').innerHTML,/fast:/);
   assert.match(get('bvRocmAccel').innerHTML,/czx15/);
+  const pika='pika_h3_flex_ref2va_v1_bf16.safetensors';
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:czx15/);
+  run(`appStatus.models.rocm_pika=['${pika}'];Object.assign(appStatus.env.doctor.capabilities,{
+    video_czx15_fast:true,video_pika_ref2va_6step:true,video_pika_fast:true,
+    video_attention:['ck-sol-tiled','ck-int8-tiled'],reference_to_video:true});syncRocmAcceleration()`);
+  assert.match(get('bvRocmAccel').innerHTML,/fast:czx15/);
   for(const ui of ['pro','beginner']){
     run(`mode='${ui}';selectRocmAcceleration('fast:${file}')`);
     let p=run(`buildTaskPayload(true)`);
@@ -1235,6 +1241,20 @@ test('ROCm single route configures accelerated LightX, CZX and Taylor without ke
     p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'czx15');
     assert.equal(p.steps,15);assert.equal(p.lora,'none');assert.equal(p.shift,'12/3');
     assert.equal(p.rocm_lightx_sol,undefined);assert.equal(p.cfg,1);assert.equal(p.step_cache,'off');
+    run(`selectRocmAcceleration('fast:czx15')`);
+    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'czx15-fast');
+    assert.equal(p.steps,15);assert.equal(p.sampler,'euler');assert.equal(p.lora,'none');assert.equal(p.attn_quant,'auto');
+    run(`restoreRocmAcceleration({rocm_video_preset:'czx15-fast',lora:'none'})`);
+    assert.equal(get('pvRocmAccel').value,'fast:czx15');
+    run(`state.video.submode='multiref';syncRocmAcceleration()`);
+    assert.match(get('bvRocmAccel').innerHTML,/fast:pika_h3/);
+    run(`selectRocmAcceleration('fast:${pika}')`);
+    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'pika-fast');
+    assert.equal(p.steps,6);assert.equal(p.sampler,'lcm');assert.equal(p.shift,'12/3');assert.equal(p.lora,pika);
+    run(`restoreRocmAcceleration({rocm_video_preset:'pika-fast',lora:'auto_pika'})`);
+    assert.equal(get('bvRocmAccel').value,'fast:'+pika);
+    run(`state.video.submode='standard';syncRocmAcceleration()`);
+    assert.equal(get('pvRocmAccel').value,'off');
     run(`selectRocmAcceleration('taylor')`);
     p=run('buildTaskPayload(true)');assert.equal(p.step_cache,'taylor');assert.equal(p.step_cache_alpha,-0.15);
     assert.equal(p.rocm_video_preset,undefined);assert.equal(p.lora,'none');assert.equal(get('pvSteps').value,'25');
@@ -1244,7 +1264,7 @@ test('ROCm single route configures accelerated LightX, CZX and Taylor without ke
   run(`restoreRocmAcceleration({lora:'none',rocm_video_preset:'czx15'})`);
   assert.equal(get('bvRocmAccel').value,'czx15');
   run(`state.video.submode='multiref';syncRocmAcceleration()`);
-  assert.equal(get('pvRocmAccel').value,'off');assert.doesNotMatch(get('pvRocmAccel').innerHTML,/czx15|fast:/);
+  assert.equal(get('pvRocmAccel').value,'off');assert.doesNotMatch(get('pvRocmAccel').innerHTML,/czx15|fast:minimax/);
   run(`state.video.submode='standard';appStatus.env.doctor.gpu_arch='gfx1030';syncRocmAcceleration()`);
   assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:|sol:/);
 });

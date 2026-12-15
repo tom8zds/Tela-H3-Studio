@@ -5499,7 +5499,11 @@ function syncRocmAcceleration() {
   const attention = document.getElementById('pvAttnQuant');
   if (attention?.options) syncRocmVideoAttention(attention);
   const options = [['off','原生采样']];
-  if (fl && caps.video_czx15===true) options.push(['czx15','CZX · FL2VA · 15 步渐进曲线']);
+  const staged = rocmGfx11() && Array.isArray(caps.video_attention) && ['ck-int8-tiled','ck-sol-tiled'].every(v=>caps.video_attention.includes(v));
+  if (fl && caps.video_czx15===true) {
+    options.push(['czx15','CZX · FL2VA · 15 步渐进曲线']);
+    if (staged && caps.video_czx15_fast===true) options.push(['fast:czx15','CZX · 15 步快速版（实验性）']);
+  }
   if (tea) options.push(['tea','TeaCache']);
   if (active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('taylor')) options.push(['taylor','Taylor']);
   for (const file of files) {
@@ -5511,7 +5515,10 @@ function syncRocmAcceleration() {
       options.push(['fast:'+file,'LightX2V · 8 步快速版（实验性）'+suffix]);
   }
   if (ref && caps.video_pika_ref2va_6step) {
-    for (const file of appStatus?.models?.rocm_pika || []) options.push([file,'Pika Flex · Ref2VA · 6 步']);
+    for (const file of appStatus?.models?.rocm_pika || []) {
+      options.push([file,'Pika Flex · Ref2VA · 6 步']);
+      if (staged && caps.video_pika_fast===true) options.push(['fast:'+file,'Pika Flex · Ref2VA · 6 步快速版（实验性）']);
+    }
   }
   // A restored/missing adapter must stay explicit so the compiler can
   // report it and prevent plain Euler steps with a missing adapter.
@@ -5525,7 +5532,8 @@ function syncRocmAcceleration() {
     sel.value = selected;
     get('Tune').classList.toggle('hidden',a.mode==='off' || a.mode==='czx15');
     get('Label').textContent = I18n.text(turbo ? 'LoRA 强度' : a.mode==='taylor' ? 'Taylor 阈值' : 'TeaCache 阈值');
-    get('Hint').textContent = I18n.text(a.mode==='off' ? '' : a.mode==='czx15' ? '使用原版 15 步渐进曲线，无需额外模型，未启用 Spark。'
+    const stagedFast=a.route==='fast' && (a.mode==='czx15' || rocmPika(a.mode));
+    get('Hint').textContent = I18n.text(a.mode==='off' ? '' : stagedFast ? '先用稠密注意力，长序列后续切换到 CK SOL。未启用 Spark，画质可能变化。' : a.mode==='czx15' ? '使用原版 15 步渐进曲线，无需额外模型，未启用 Spark。'
       : a.route==='fast' ? '自动加速采样和解码，可能改变画质。'
       : a.route==='sol' ? 'SOL 快档（稀疏注意力，可能影响画质）'
       : a.mode==='taylor' ? '根据最近两次完整预测估计跳过的步骤，可能影响画面和声音。' : rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
@@ -5538,12 +5546,15 @@ function rocmSamplingParams() {
   if (!rocmT2V()) return {};
   const a = rocmAcceleration;
   const turbo = rocmAdapter(a.mode);
+  const preset = a.mode==='czx15' ? (a.route==='fast'?'czx15-fast':'czx15')
+    : a.route==='fast' ? (rocmPika(a.mode)?'pika-fast':'lightx-fast') : '';
   return {lora:turbo ? a.mode : 'none', lora_mode:turbo ? 'branch' : 'auto', lora_strength:turbo ? a.strength : 1,
     step_cache:rocmCache(a.mode) ? a.mode : 'off', step_cache_thresh:rocmCache(a.mode) ? a.tea : null,
     ...(a.mode==='taylor' ? {step_cache_alpha:a.alpha} : {}),
     ...(a.route==='sol' ? {rocm_lightx_sol:true,attn_quant:'auto'} : {}),
-    ...(a.route==='fast' ? {rocm_video_preset:'lightx-fast',attn_quant:'auto'} : {}),
-    ...(a.mode==='czx15' ? {rocm_video_preset:'czx15',steps:15,shift:'12/3',cfg:1,sampler:'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {}),
+    ...(preset ? {rocm_video_preset:preset} : {}),
+    ...(a.route==='fast' ? {attn_quant:'auto'} : {}),
+    ...(a.mode==='czx15' ? {steps:15,shift:'12/3',cfg:1,sampler:'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {}),
     ...(turbo ? {steps:rocmPika(a.mode)?6:8,shift:rocmPika(a.mode)?'12/3':'6/3',cfg:1,sampler:rocmPika(a.mode)?'lcm':'euler',knots:'',prompt_neg:'',spark_mode:'off'} : {})};
 }
 function restoreRocmAcceleration(p) {
@@ -5555,13 +5566,13 @@ function restoreRocmAcceleration(p) {
   if (file==='auto_pika') file = appStatus?.models?.rocm_pika?.[0] || file;
   if (file==='auto_lightx2v') file = appStatus?.models?.rocm_lightx2v?.[0] || file;
   const turbo = !['auto','none'].includes(file);
-  const czx=p.rocm_video_preset==='czx15';
+  const czx=['czx15','czx15-fast'].includes(p.rocm_video_preset);
   if (turbo || czx) {
     for (const [id,val] of Object.entries({pvSteps:'25',pvShift:'6/3',pvSampler:'euler',pvKnots:'',pvSpark:'off'})) document.getElementById(id).value = val;
   }
   a.alpha=p.step_cache_alpha ?? -0.15;
-  const prefix=p.rocm_video_preset==='lightx-fast' ? 'fast:' : p.rocm_lightx_sol===true ? 'sol:' : '';
-  selectRocmAcceleration(czx ? 'czx15' : turbo ? prefix+file : rocmCache(p.step_cache) ? p.step_cache : 'off',false);
+  const prefix=['lightx-fast','czx15-fast','pika-fast'].includes(p.rocm_video_preset) ? 'fast:' : p.rocm_lightx_sol===true ? 'sol:' : '';
+  selectRocmAcceleration(czx ? prefix+'czx15' : turbo ? prefix+file : rocmCache(p.step_cache) ? p.step_cache : 'off',false);
 }
 function setRocmVideoControls(initial) {
   const active = rocmT2V();
@@ -6149,7 +6160,7 @@ function updateStepSummaries() {
   const pvStepTxt = pvKnotPts >= 2 ? `${pvKnotPts - 1}步(Sigmas)` : (pvSteps > 0 ? `${pvSteps}步` : '自动步');
   const pvCfg = document.getElementById('pvCfg')?.value || '1.0';
   const accel = rocmT2V() ? rocmAcceleration.mode : 'off';
-  const accelLabel = accel==='off' ? '' : accel==='czx15' ? ' · CZX 15' : rocmCache(accel) ? ` · ${accel==='taylor'?'Taylor':'TeaCache'} ${rocmAcceleration.tea}` : ` · ${rocmPika(accel)?'Pika Flex':rocmAcceleration.route==='fast'?'LightX2V Fast':rocmAcceleration.route==='sol'?'LightX2V SOL':'LightX2V'} × ${rocmAcceleration.strength}`;
+  const accelLabel = accel==='off' ? '' : accel==='czx15' ? (rocmAcceleration.route==='fast'?' · CZX 15 Fast':' · CZX 15') : rocmCache(accel) ? ` · ${accel==='taylor'?'Taylor':'TeaCache'} ${rocmAcceleration.tea}` : ` · ${rocmPika(accel)?(rocmAcceleration.route==='fast'?'Pika Flex Fast':'Pika Flex'):rocmAcceleration.route==='fast'?'LightX2V Fast':rocmAcceleration.route==='sol'?'LightX2V SOL':'LightX2V'} × ${rocmAcceleration.strength}`;
   setCardSummary('pv-4', `${pvSamp} · ${pvStepTxt} · CFG ${pvCfg}${accelLabel}`);
   const vidPipe = _calcPipelineSizeInfo('video');
   setCardSummary('pv-5', vidPipe.luEnabled ? `${vidPipe.luLabel} ${vidPipe.luScale}× → ${vidPipe.stage2Size}` : `关闭 · ${vidPipe.baseSize}`);
@@ -12085,7 +12096,7 @@ function _historyParamsTableHtml(params, profile) {
   });
   if (profile && typeof profile === 'object') {
     const fields = ['attention','gemm','adapter_gemm','video_rope','ck_packing','step_cache','vae_ck_int8','vae_dpp','vae_fused','reuse_v',
-      'frames','padded_frames','steps','actual_nfe','rows','tile_rows','resident_limit','preloaded','stream_slot','block_hits','block_loads',
+      'frames','padded_frames','steps','actual_nfe','rows','tile_rows','fast_preset','dense_warmup_steps','free_at_plan_mib','slot_policy','resident_limit','preloaded','stream_slot','block_hits','block_loads','step_hits','step_loads','step_attention',
       'vae_tiles','vae_batches','vae_batch_capacity','vae_setup_s','vae_tiles_s',
       'wmma_local_fence','compact_panels','gpu_event_capture','gpu_intervals_nested','input_vision_s','conditioning_s','preload_s','sampling_excluding_preload_s','step_s','audio_decode_s','video_decode_and_mux_s','total_s'];
     for (const key of fields) {

@@ -4733,5 +4733,14 @@
   "不加载": "Do not load",
   "引擎不支持所选视频路线": "Engine does not support this video method",
   "LightX2V · SOL · 8 步 · 768p": "LightX2V · SOL · 8 steps · 768p",
-  "LightX2V · 8 步快速版（实验性） · 768p": "LightX2V · 8 steps · Fast (experimental) · 768p"
+  "LightX2V · 8 步快速版（实验性） · 768p": "LightX2V · 8 steps · Fast (experimental) · 768p",
+  "CZX · 15 步快速版（实验性）": "CZX · 15 steps · Fast (experimental)",
+  "Pika Flex · Ref2VA · 6 步快速版（实验性）": "Pika Flex · Ref2VA · 6 steps · Fast (experimental)",
+  "快速版需要匹配的推理路线和支持稠密预热、稀疏注意力的 gfx1100 引擎。": "Fast mode requires a matching recipe and a gfx1100 engine with dense warmup and sparse attention.",
+  "先用稠密注意力，长序列后续切换到 CK SOL。未启用 Spark，画质可能变化。": "Starts with dense attention and switches to CK SOL for longer sequences. Spark is off. Quality may change.",
+  "先用稠密注意力": "Start with dense attention",
+  "长序列后续切换到": "For longer sequences, switch to",
+  "画质可能变化": "Quality may change",
+  "快速版需要匹配的推理路线和支持稠密预热": "Fast mode requires a matching preset and dense warmup support",
+  "稀疏注意力的": "With sparse attention"
 }
