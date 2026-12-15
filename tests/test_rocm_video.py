@@ -382,7 +382,7 @@ class VideoTimingTests(unittest.TestCase):
                  prompt='not in history metrics', adapter_file='local/file')
         prefix = 'TELA_VIDEO_PROFILE_V1 '
         p.update(vae_tiles=168,vae_batch_capacity=3,vae_batches=56,vae_tiles_ms=80000,
-                 sampled_gpu_layers=[dict(step=1,layers=[0,24,49],base_ms=[10,20,30],lora_ms=[1,2,3],
+                 sampled_gpu_layers=[dict(step=1,layers=[0,24,49],layer_ms=[25,38,50],base_ms=[10,20,30],lora_ms=[1,2,3],
                                           attention_ms=[12,14,16],prompt='not included')])
         report = {}
         manager = studio.TaskManager()
@@ -395,6 +395,14 @@ class VideoTimingTests(unittest.TestCase):
                 self.assertEqual(manager.run_cmd(['tela.exe','render'], capture_tela_hud=True, video_profile=target), 0)
                 if target is not report:
                     self.assertEqual(target, {})
+        self.assertTrue(report['gpu_samples_verified'])
+        for change in [dict(layer_ms=None),dict(layer_ms=[10,20,50]),dict(layer_ms=[25000]*3),
+                       dict(lora_ms=[14581.9,22936.8,626.8])]:
+            bad = dict(p, sampled_gpu_layers=[p['sampled_gpu_layers'][0] | change])
+            check = studio._rocm_video_profile(prefix + json.dumps(bad))
+            self.assertFalse(check['gpu_samples_verified'])
+            self.assertNotIn('sample_mean_base_ms',check)
+            self.assertEqual(check['total_s'],report['total_s'])
         self.assertEqual(report['sample_mean_base_ms'],20.)
         self.assertEqual(report['sample_mean_lora_ms'],2.)
         self.assertEqual(report['sample_mean_attention_ms'],14.)

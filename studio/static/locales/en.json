@@ -4712,7 +4712,7 @@
   "CZX · FL2VA · 15 步渐进曲线": "CZX · FL2VA · 15-step progressive schedule",
   "LightX2V · SOL · 8 步": "LightX2V · SOL · 8 steps",
   "LightX2V · 8 步快速版（实验性）": "LightX2V · 8 steps · Fast (experimental)",
-  "自动加速采样和解码，可能改变画质，尚待实机验证。": "Accelerates sampling and decoding. May affect quality. GPU validation pending.",
+  "自动加速采样和解码，可能改变画质。": "Accelerates sampling and decoding. May affect quality.",
   "使用原版 15 步渐进曲线，无需额外模型，未启用 Spark。": "Uses the original 15-step schedule. No additional model required. Spark is off.",
   "请选择一条视频推理路线。": "Select one video inference method.",
   "当前 ROCm 引擎不支持所选视频路线。": "The current ROCm engine does not support this video method.",

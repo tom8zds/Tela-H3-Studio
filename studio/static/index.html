@@ -5526,7 +5526,7 @@ function syncRocmAcceleration() {
     get('Tune').classList.toggle('hidden',a.mode==='off' || a.mode==='czx15');
     get('Label').textContent = I18n.text(turbo ? 'LoRA 强度' : a.mode==='taylor' ? 'Taylor 阈值' : 'TeaCache 阈值');
     get('Hint').textContent = I18n.text(a.mode==='off' ? '' : a.mode==='czx15' ? '使用原版 15 步渐进曲线，无需额外模型，未启用 Spark。'
-      : a.route==='fast' ? '自动加速采样和解码，可能改变画质，尚待实机验证。'
+      : a.route==='fast' ? '自动加速采样和解码，可能改变画质。'
       : a.route==='sol' ? 'SOL 快档（稀疏注意力，可能影响画质）'
       : a.mode==='taylor' ? '根据最近两次完整预测估计跳过的步骤，可能影响画面和声音。' : rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
     const input = get('Value');
@@ -12087,8 +12087,9 @@ function _historyParamsTableHtml(params, profile) {
     const fields = ['attention','gemm','adapter_gemm','video_rope','ck_packing','step_cache','vae_ck_int8','vae_dpp','vae_fused','reuse_v',
       'frames','padded_frames','steps','actual_nfe','rows','tile_rows','resident_limit','block_hits','block_loads',
       'vae_tiles','vae_batches','vae_batch_capacity','vae_setup_s','vae_tiles_s',
-      'sample_mean_base_ms','sample_mean_lora_ms','sample_mean_attention_ms','input_vision_s','conditioning_s','preload_s','sampling_excluding_preload_s','step_s','audio_decode_s','video_decode_and_mux_s','total_s'];
+      'gpu_samples_verified','sample_mean_base_ms','sample_mean_lora_ms','sample_mean_attention_ms','input_vision_s','conditioning_s','preload_s','sampling_excluding_preload_s','step_s','audio_decode_s','video_decode_and_mux_s','total_s'];
     for (const key of fields) {
+      if (key.startsWith('sample_mean_') && profile.gpu_samples_verified !== true) continue;
       const value = profile[key];
       if (value == null) continue;
       rows.push(`<tr><td class="mono" data-i18n-skip>ROCm · ${key}</td><td class="mono" data-i18n-skip>${esc(Array.isArray(value) ? value.join(', ') : String(value))}</td></tr>`);
