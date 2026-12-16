@@ -9,6 +9,11 @@ import {
   lastDraftSent,
   refPopState,
   TELA_REF_DRAG_MIME,
+  rocmT2V,
+  rocmVideoGuide,
+  rocmImageEngine,
+  imageReferenceLimit,
+  swapExtraRefLimit,
 } from '../core/store-schema.js';
 import {
   esc,
@@ -188,6 +193,8 @@ export function pickFile(target) {
   else if (target === 'vidMask') inp.accept = 'image/*,video/*';
   else if (target === 'vidAudio') inp.accept = '.wav,.mp3,.m4a,.flac,.ogg,audio/*';
   else if (target === 'upscaleInput' || target === 'vidControl' || target === 'swapControl') inp.accept = 'image/*,video/*';
+  else if (rocmVideoGuide() && target === 'vidMulti') inp.accept = '.png,.jpg,.jpeg,.webp,.mp4,.mov,.mkv,.webm,.avi';
+  else if (rocmT2V() && ['vidSingle', 'vidFirst', 'vidLast', 'vidMulti'].includes(target)) inp.accept = '.png,.jpg,.jpeg,.webp';
   else if (target === 'vidMulti' || target === 'refmodSrc' || isShotRm) inp.accept = 'image/*,video/*,.wav,.mp3,.m4a,.flac,.ogg';
   else inp.accept = 'image/*';
   inp.click();
@@ -211,6 +218,8 @@ export function classifyDroppedFile(f) {
 
 export function acceptDroppedFile(target, f) {
   const kind = classifyDroppedFile(f);
+  if (rocmVideoGuide() && target === 'vidMulti' && /\.(mp4|mov|mkv|webm|avi)$/i.test(f.name || '')) return '';
+  if (rocmT2V() && ['vidSingle', 'vidFirst', 'vidLast', 'vidMulti'].includes(target)) return /\.(png|jpe?g|webp)$/i.test(f.name || '') ? '' : '请选择 PNG、JPEG 或 WebP 图片。';
   if (target === 'comfyJson') return kind === 'json' ? '' : '请拖入工作流配置文件';
   if (target === 'swapVid' || target === 'vidCanvas' || target === 'vidDetectCuts' || target === 'vidExtend' || target === 'vidDub') return kind === 'video' ? '' : '该上传框仅支持视频文件';
   if (target === 'vidAudio') return kind === 'audio' ? '' : '该上传框仅支持音频文件';
@@ -235,9 +244,10 @@ export async function uploadFilesToTarget(target, fileList) {
   let files = allowMulti ? raw : [raw[0]];
   if (target === 'swapExtra') {
     const curLen = Array.isArray(state.swap.extraRefs) ? state.swap.extraRefs.length : 0;
-    const remain = Math.max(0, 6 - curLen);
+    const limit = swapExtraRefLimit();
+    const remain = Math.max(0, limit - curLen);
     if (remain <= 0) {
-      toast('最多支持 6 张追加参考图');
+      toast(`最多支持 ${limit} 张追加参考图`);
       return;
     }
     if (files.length > remain) {
@@ -384,7 +394,7 @@ export function applyUploadedFile(target, d) {
     invokeAction('syncSwapField', 'aspect', state.swap.aspect);
     if (state.swap.engine !== 'viggle_edit' && appStatus?.llm_enabled && appStatus?.config?.llm_auto_analyze) invokeAction('aiAnalyzeSwap', 'video');
   } else if (target === 'swapExtra') {
-    if (state.swap.extraRefs.length < 6) {
+    if (state.swap.extraRefs.length < swapExtraRefLimit()) {
       state.swap.extraRefs.push({
         path: d.path,
         url: d.url,
@@ -394,7 +404,7 @@ export function applyUploadedFile(target, d) {
         customRole: '',
       });
     } else {
-      toast('最多支持 6 张追加参考图');
+      toast(`最多支持 ${swapExtraRefLimit()} 张追加参考图`);
     }
     renderSwapExtras();
   } else if (target === 'swapMask') {
@@ -410,6 +420,7 @@ export function applyUploadedFile(target, d) {
     const vidCount = state.video.multiItems.filter(x => x.media_type === 'video').length;
     const audCount = state.video.multiItems.filter(x => x.media_type === 'audio').length;
     if (d.media_type === 'image' && imgCount >= 9) { toast('多参模式最多支持 9 张参考图片'); return; }
+    if (rocmT2V() && d.media_type === 'video' && (!rocmVideoGuide() || vidCount >= 1)) { toast('当前模式最多使用一段参考视频。'); return; }
     if (d.media_type === 'video' && vidCount >= 16) { toast('多视频参考上限为 16 个视频'); return; }
     if (d.media_type === 'audio' && audCount >= 16) { toast('多参模式最多 16 个参考音频'); return; }
     state.video.multiItems.push({ path: d.path, url: d.url, thumbUrl: d.thumb_url || buildThumbUrl(d.url, '', 360), name: d.orig_name, media_type: d.media_type });
@@ -487,7 +498,8 @@ export function applyUploadedFile(target, d) {
     refmodDraftRefs.push({ path: d.path, url: d.url, thumbUrl: d.thumb_url || buildThumbUrl(d.url, '', 360), name: d.orig_name, media_type: d.media_type });
     renderRefmodDraftList();
   } else if (target === 'imgRef') {
-    if (state.image.refs.length < 9) state.image.refs.push({ path: d.path, url: d.url, thumbUrl: d.thumb_url || buildThumbUrl(d.url, '', 360), name: d.orig_name });
+    if (state.image.refs.length >= imageReferenceLimit()) return toast(`最多支持 ${imageReferenceLimit()} 张参考图片`);
+    state.image.refs.push({ path: d.path, url: d.url, thumbUrl: d.thumb_url || buildThumbUrl(d.url, '', 360), name: d.orig_name });
     invokeAction('renderImgRefList');
   } else if (target === 'vidControl' || target === 'swapControl') {
     const kind = target === 'vidControl' ? 'video' : 'swap';
@@ -1304,7 +1316,9 @@ export function syncSwapExtraRole(idx, field, val) {
 }
 
 export function renderSwapExtras() {
+  const rocm = rocmImageEngine();
   const isRemake = state.swap.engine === 'viggle_swap' || state.swap.engine === 'viggle_edit';
+  const showCudaRefOpts = !rocm && !isRemake;
   const len = state.swap.extraRefs.length;
   const html = state.swap.extraRefs.map((x, i) => {
     const roleVal = String(x.role || 'outfit');
@@ -1320,8 +1334,8 @@ export function renderSwapExtras() {
       <div class="ref-role-row">
         <select class="ref-role-sel" onchange="syncSwapExtraRole(${i},'role',this.value)" title="参考用途">${roleOpts}</select>
         ${isCustom ? `<input type="text" class="ref-role-custom" data-swap-extra-custom="${i}" value="${esc(x.customRole || '')}" placeholder="自定义用途" oninput="syncSwapExtraRole(${i},'customRole',this.value)" />` : ''}
-        ${!isRemake ? `<select style="width:auto;min-width:66px;padding:2px 4px;font-size:11px;" onchange="setRefItemMod('swapExtra',${i},'sizeMode',this.value)"><option value="">Auto</option><option value="match"${x.sizeMode === 'match' ? ' selected' : ''} data-i18n-skip>:match</option><option value="max"${x.sizeMode === 'max' ? ' selected' : ''} data-i18n-skip>:max</option></select>` : ''}
-        ${!isRemake ? `<button type="button" class="btn btn-sm${x.promptOnly ? ' btn-blue' : ''}" style="padding:1px 6px;font-size:11px;" title="纯语义读入提示词（不编码潜空间）" onclick="event.stopPropagation();toggleRefPromptOnly('swapExtra',${i})" data-i18n-skip>:prompt</button>` : ''}
+        ${showCudaRefOpts ? `<select style="width:auto;min-width:66px;padding:2px 4px;font-size:11px;" onchange="setRefItemMod('swapExtra',${i},'sizeMode',this.value)"><option value="">Auto</option><option value="match"${x.sizeMode === 'match' ? ' selected' : ''} data-i18n-skip>:match</option><option value="max"${x.sizeMode === 'max' ? ' selected' : ''} data-i18n-skip>:max</option></select>` : ''}
+        ${showCudaRefOpts ? `<button type="button" class="btn btn-sm${x.promptOnly ? ' btn-blue' : ''}" style="padding:1px 6px;font-size:11px;" title="纯语义读入提示词（不编码潜空间）" onclick="event.stopPropagation();toggleRefPromptOnly('swapExtra',${i})" data-i18n-skip>:prompt</button>` : ''}
         ${_refChipOrdHtml('swapExtra', i, len)}
         <button class="btn btn-sm" onclick="event.stopPropagation();state.swap.extraRefs.splice(${i},1);renderSwapExtras();updateCli()">×</button>
       </div>

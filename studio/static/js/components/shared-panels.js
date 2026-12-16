@@ -7,6 +7,21 @@ import {
   state,
   store,
   DEFAULT_STEP,
+  rocmImageEngine,
+  rocmCanvas,
+  rocmT2V,
+  rocmSwapDeclaredEngines,
+  rocmSwapReadyEngines,
+  ROCM_SWAP_ENGINE_ORDER,
+  ROCM_SWAP_ENGINE_CKPTS,
+  rocmSwapAllowedAttention,
+  syncRocmVideoAttention,
+  syncRocmSwapAttention,
+  rocmImageModels,
+  imageReferenceLimit,
+  rocmAcceleration,
+  rocmCache,
+  rocmPika,
 } from '../core/store-schema.js';
 import {
   esc,
@@ -361,20 +376,25 @@ export function renderTopHardware() {
   const commitAvail = env.commit_avail_gb || 0;
   const telaVer = doc.tela_version ? ` · tela ${doc.tela_version}` : '';
 
-  if (!doc.cc_supported) {
+  // AMD/ROCm engines report a gfx arch and hipBLAS, so no CUDA toolkit or sm_ gating applies.
+  const isRocm = (env.backend || doc.backend) === 'rocm';
+  const archStr = isRocm ? (doc.gpu_arch || 'ROCm') : `sm_${cc}`;
+  const archTag = isRocm ? ` · ${archStr}` : '';
+
+  if (!doc.cc_supported && !isRocm) {
     dot.className = 'dot err';
     txt.textContent = `${gpuPrefix}${gpu} (sm_${cc})${cudaTag} · 架构不支持`;
     bT.textContent = `${gpuPrefix}显卡架构暂不支持 (sm_${cc})`;
     bS.textContent = '官方 Tela 预编译包需 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 v0.5.20+';
     return;
   }
-  const isTuring = cc >= 75 && cc < 86;
-  const envOk = env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false;
+  const isTuring = !isRocm && cc >= 75 && cc < 86;
+  const envOk = rocmImageEngine() ? doc.hip_device_ok !== false : (env.cublas_ok && env.ffmpeg_ok && env.driver?.driver_ok !== false);
   const anyReady = models.ready_for_swap || models.ready_for_video || models.ready_for_image || models.ready_for_upscale;
 
   if (!envOk) {
     dot.className = 'dot warn';
-    txt.textContent = `${gpuPrefix}${gpu} (${vram}G)${telaVer}${cudaTag} · 需补齐运行库`;
+    txt.textContent = `${gpuPrefix}${gpu} (${vram}G)${telaVer}${cudaTag}${archTag} · 需补齐运行库`;
   } else if (isTuring) {
     dot.className = 'dot warn';
     txt.textContent = `${gpuPrefix}${gpu} (sm_${cc} Turing · ${vram}G)${telaVer}${cudaTag} · 需自编译内核`;
@@ -432,6 +452,7 @@ export function inferVideoTargetRoleJs() {
   }
   if (sub === 'extend') return (state.video.refmods || []).length > 0 ? 'ref2va' : 'fl2va';
   if (sub === 'dub') return 'any';
+  if (rocmT2V()) return 'fl2va';
   const hasStdRef = !!(state.video.singlePath || state.video.refmods.length);
   return (sub === 'fl2va' || !hasStdRef) ? 'fl2va' : 'ref2va';
 }
@@ -469,9 +490,20 @@ export function buildGroupedLoraHtml(loras, wantRole, allowAuto, isNativeImage =
 export function populateModelSelectors() {
   const m = appStatus?.models || {};
   const dits = m.available_dit || [];
-  const videoDits = dits.filter(d => d.role !== 'image' && d.role !== 'remake_swap' && d.role !== 'remake_edit');
-  const swapDits = dits.filter(d => d.role !== 'image');
-  const imgDits = dits.filter(d => d.role !== 'remake_swap' && d.role !== 'remake_edit');
+  const videoDits = rocmT2V() ? dits.filter(d => d.rocm_video_int4 && ['fl2va', 'ref2va'].includes(d.role) && d.precision === 'int4') : dits.filter(d => d.role !== 'image' && d.role !== 'remake_swap' && d.role !== 'remake_edit');
+  const rocmDeclared = rocmImageEngine() ? rocmSwapDeclaredEngines() : [];
+  const rocmRoleToEngine = { ref2va: 'ref2va', remake_swap: 'viggle_swap', remake_edit: 'viggle_edit' };
+  const swapDits = rocmImageEngine()
+    ? dits.filter(d => {
+        const eng = rocmRoleToEngine[d.role];
+        if (!eng || !rocmDeclared.includes(eng) || d.precision !== 'int4' || d.compatible === false) return false;
+        const base = String(d.filename || '').split(/[\\/]/).pop().toLowerCase();
+        return (ROCM_SWAP_ENGINE_CKPTS[eng] || []).includes(base);
+      })
+    : dits.filter(d => d.role !== 'image');
+  const imgDits = rocmImageEngine()
+    ? rocmImageModels()
+    : dits.filter(d => d.role !== 'remake_swap' && d.role !== 'remake_edit');
   const loras = m.available_loras || [];
   const tes = m.available_text_encoders || [];
   const vaes = m.available_image_vaes || [];
@@ -484,15 +516,18 @@ export function populateModelSelectors() {
   // L1 hard rule: Video & Image exclude Viggle Remake checkpoints; Video & Swap exclude image-only checkpoints
   _spFillKeep('pvCkpt', optDit(videoDits, '自动选择最佳视频底座'), 'auto');
   _spFillKeep('psCkpt', optDit(swapDits, '自动匹配当前换人/编辑底座'), 'auto');
-  _spFillKeep('piCkpt', optDit(imgDits, '自动（默认优先 H3-Image，未装时自动降级视频底座）'), 'auto');
+  _spFillKeep('piCkpt', optDit(imgDits, rocmImageEngine() ? 'ROCm · H3 Image (W4A8 / INT8)' : '自动（默认优先 H3-Image，未装时自动降级视频底座）'), 'auto');
 
-  const teHtml = `<option value="">默认 Qwen3-VL 32B INT8</option>` +
-    tes.map(t => `<option value="${esc(t.filename)}">${esc(t.label)} (${t.size_gb}G)</option>`).join('');
-  ['pvTextEnc', 'psTextEnc', 'piTextEnc'].forEach(id => _spFillKeep(id, teHtml, ''));
+  const teOptions = items => `<option value="">默认 Qwen3-VL 32B INT8</option>` +
+    items.map(t => `<option value="${esc(t.filename)}">${esc(t.label)} (${t.size_gb}G)</option>`).join('');
+  const teHtml = teOptions(tes);
+  _spFillKeep('pvTextEnc', rocmT2V() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
+  _spFillKeep('psTextEnc', rocmImageEngine() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
+  _spFillKeep('piTextEnc', rocmImageEngine() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
 
-  const vaeHtml = `<option value="auto">自动（优先 Ostris 2D 去网格）</option>` +
+  const vaeHtml = (rocmImageEngine() ? '<option value="auto">Auto · H3 Image FP16</option>' : `<option value="auto">自动（优先 Ostris 2D 去网格）</option>`) +
     vaes.map(v => `<option value="${esc(v.filename)}">${esc(v.label)}</option>`).join('') +
-    `<option value="off">关闭（回退 3D Video VAE）</option>`;
+    (rocmImageEngine() ? '' : `<option value="off">关闭（回退 3D Video VAE）</option>`);
   _spFillKeep('piImgVae', vaeHtml, 'auto');
 
   const dwdHtml = `<option value="">不使用 DWD</option>` +
@@ -644,12 +679,12 @@ export function refreshCompatibilitySelects() {
 
   // Group LoRAs by matching role in BOTH Beginner & Pro
   const vidRole = inferVideoTargetRoleJs();
-  const vidLoraHtml = buildGroupedLoraHtml(loras, vidRole, true, false);
+  const vidLoraHtml = rocmT2V() ? '<option value="none">LoRA off</option>' : buildGroupedLoraHtml(loras, vidRole, true, false);
   _spFillKeep('bVidLora', vidLoraHtml, state.video.lora, true);
   _spFillKeep('pvLora', vidLoraHtml, state.video.lora, true);
   state.video.lora = document.getElementById('pvLora')?.value || 'auto';
 
-  const swapLoraHtml = buildGroupedLoraHtml(loras, 'ref2va', true, false);
+  const swapLoraHtml = rocmImageEngine() ? '<option value="none">LoRA off</option>' : buildGroupedLoraHtml(loras, 'ref2va', true, false);
   _spFillKeep('bSwapLora', swapLoraHtml, state.swap.lora, true);
   _spFillKeep('psLora', swapLoraHtml, state.swap.lora, true);
   state.swap.lora = document.getElementById('psLora')?.value || 'auto';
@@ -657,7 +692,7 @@ export function refreshCompatibilitySelects() {
   const imgCkpt = document.getElementById('piCkpt')?.value || 'auto';
   const isImgInpaint = state.image.submode === 'inpaint';
   const isNativeImg = !isImgInpaint && (imgCkpt === 'auto' ? !!m.has_h3_image_dit : imgCkpt.toLowerCase().includes('image'));
-  const imgLoraHtml = isImgInpaint
+  const imgLoraHtml = rocmImageEngine() ? '<option value="none">LoRA off</option>' : isImgInpaint
     ? buildGroupedLoraHtml(loras, 'ref2va', true, false)
     : buildGroupedLoraHtml(loras, 'image', false, isNativeImg);
   _spFillKeep('bImgLora', imgLoraHtml, state.image.lora, true);
@@ -709,7 +744,17 @@ export function refreshCompatibilitySelects() {
   };
 
   // L0 + version gating for Attention quant, Video VAE decode, DnA --ref-cache, and samplers
-  gateSelect(['pvAttnQuant', 'psAttnQuant'], 'auto', v => v === 'fp4' && ((cc > 0 && cc < 120) || caps.attn_fp4 === false));
+  for (const id of ['pvAttnQuant', 'psAttnQuant']) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    if (id === 'pvAttnQuant' && syncRocmVideoAttention(sel)) continue;
+    if (id === 'psAttnQuant' && rocmImageEngine()) { syncRocmSwapAttention(sel); continue; }
+    for (const opt of sel.options) {
+      if (opt.value === 'fp4') opt.disabled = (cc > 0 && cc < 120) || caps.attn_fp4 === false;
+      else opt.disabled = false;
+    }
+    if (sel.selectedOptions[0]?.disabled) sel.value = 'auto';
+  }
   gateSelect(['pvVaeDec', 'psVaeDec'], 'int8', v => (
     (v === 'int4' && cc >= 90)
     || (v === 'int8:bf16' && caps.vae_bf16 === false)
@@ -721,6 +766,15 @@ export function refreshCompatibilitySelects() {
     || (['euler_ancestral', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'].includes(v) && caps.multistep_samplers === false)
   ));
 
+  if (rocmImageEngine()) syncRocmSwapAttention(document.getElementById('bSwapAttnQuant'));
+  if (rocmImageEngine()) {
+    for (const id of ['psDitQuant']) {
+      const qSel = document.getElementById(id);
+      if (!qSel) continue;
+      for (const opt of qSel.options) opt.disabled = opt.value !== 'auto';
+      qSel.value = 'auto';
+    }
+  }
   invokeAction('enforceManualFoolproofing');
   syncAllSearchSelects();
 }
@@ -728,9 +782,31 @@ export function refreshCompatibilitySelects() {
 export function updateImgEngineBadge() {
   const m = appStatus?.models || {};
   const isInpaint = state.image.submode === 'inpaint';
+  const rocm = rocmImageEngine();
+  const native = isInpaint && rocmCanvas();
+  const unavailable = isInpaint && rocm && !native;
+  document.getElementById('rocmImageGuide')?.classList?.toggle('hidden', !rocm);
+  document.getElementById('cudaImageGuide')?.classList?.toggle('hidden', rocm);
+  const pImgPromptEl = document.getElementById('pImgPrompt');
+  if (rocm && pImgPromptEl?.placeholder) pImgPromptEl.placeholder = pImgPromptEl.placeholder.replace('<Picture 1..9>', '<Picture 1..N>');
+  if (typeof document.querySelectorAll === 'function') document.querySelectorAll('[data-image-ref-limit]').forEach(el => el.textContent = String(imageReferenceLimit()));
+  if (typeof document.querySelectorAll === 'function') document.querySelectorAll('#bImgSubSeg [data-val="inpaint"], #pImgSubSeg [data-val="inpaint"]').forEach(btn => {
+    btn.disabled = rocm && !rocmCanvas();
+    btn.textContent = rocm ? '局部重绘' : '局部重绘 / FaceFix';
+    btn.title = btn.disabled ? '请更新 ROCm 引擎以启用局部重绘' : '';
+  });
+  for (const id of ['biFacefix', 'piFacefix', 'bImgColorMatch', 'piColorMatch']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = id.endsWith('Facefix') ? rocm : native;
+    if (rocm && id.endsWith('Facefix')) el.checked = false;
+    if (native && id.endsWith('ColorMatch')) el.value = 'off';
+    if (!native && id.endsWith('ColorMatch')) el.value = state.image.colorMatch || 'off';
+  }
+  if (rocm) state.image.facefix = false;
   const ckpt = document.getElementById('piCkpt')?.value || 'auto';
   const isAuto = ckpt === 'auto';
-  const hitsH3Img = !isInpaint && (isAuto ? !!m.has_h3_image_dit : ckpt.toLowerCase().includes('image'));
+  const hitsH3Img = !isInpaint && (rocm ? rocmImageModels().length > 0 : isAuto ? !!m.has_h3_image_dit : ckpt.toLowerCase().includes('image'));
   const dits = m.available_dit || [];
   const loras = m.available_loras || [];
   const hasAny = dits.length > 0;
@@ -753,13 +829,16 @@ export function updateImgEngineBadge() {
   ['bImgEngineBadge', 'pImgEngineBadge'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
-    if (isInpaint) {
+    if (unavailable) {
+      el.className = 'badge b-red';
+      el.textContent = '请更新 ROCm 引擎以启用局部重绘';
+    } else if (isInpaint) {
       el.className = 'badge b-blue';
-      el.textContent = '局部重绘 · Ref2VA + Pika';
+      el.textContent = native ? 'ROCm · H3 Image · 局部重绘' : '局部重绘 · Ref2VA + Pika';
     } else if (hitsH3Img) {
       el.className = 'badge b-green';
       el.textContent = '默认原生 H3-Image · 6步 PDD';
-    } else if (hasAny) {
+    } else if (!rocm && hasAny) {
       el.className = 'badge b-amber';
       el.textContent = isAuto ? '已自动降级：视频底座单帧' : '已手动指定：视频底座单帧';
     } else {
@@ -770,9 +849,13 @@ export function updateImgEngineBadge() {
   ['bImgEngineNote', 'pImgEngineNote'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
-    if (isInpaint) {
+    if (unavailable || (rocm && !isInpaint)) {
+      el.style.color = unavailable ? 'var(--red)' : 'var(--ink-3)';
+      el.textContent = unavailable ? '请更新 ROCm 引擎以启用局部重绘' : 'ROCm · H3 Image · W4A8 / INT8 · Qwen3-VL INT8 · FP16 VAE';
+    } else if (isInpaint) {
       el.style.color = 'var(--blue)';
-      el.innerHTML = `${chipsHtml}<div>静帧局部重绘 / FaceFix 自动匹配 Ref2VA 底座 + Pika LoRA；换背景建议 denoise 0.9–1.0；蒙版白=重绘、黑=锁死。</div>`;
+      if (native) el.textContent = '白色重绘，黑色保留，灰色渐变。关闭全图调色和 FaceFix。';
+      else el.innerHTML = `${chipsHtml}<div>静帧局部重绘 / FaceFix 自动匹配 Ref2VA 底座 + Pika LoRA；换背景建议 denoise 0.9–1.0；蒙版白=重绘、黑=锁死。</div>`;
     } else if (hitsH3Img) {
       el.style.color = 'var(--ink-3)';
       el.innerHTML = `${chipsHtml}<div>图像模式默认优先使用 <b>原生 H3-Image</b>（6 步极速 4–16MP）；仅在未安装 H3-Image 时才自动向下降级为视频底座出单帧。</div>`;
@@ -814,7 +897,7 @@ export function mountStage() {
 
 export function renderProRail() {
   const rails = {
-    video: [
+    video: rocmT2V() ? [['01', '主模型', 'FL2VA / Ref2VA', 'pv-1'], ['02', '提示词', '32 kHz · AAC', 'pv-2'], ['03', '画幅', '24 fps', 'pv-3'], ['04', '采样', 'Euler · CFG', 'pv-4']] : [
       ['01', '流派与底座', '配方 · DiT · LoRA', 'pv-1'],
       ['02', '素材与剧本', '参考 · AI写词 · 音轨', 'pv-2'],
       ['03', '画布与滑窗', '官方像素 · 长视频', 'pv-3'],
@@ -831,7 +914,7 @@ export function renderProRail() {
     ],
     image: [
       ['01', '生图底座', 'H3-Image · 2D VAE', 'pi-1'],
-      ['02', '画面与参考图', 'AI写词 · 1–9张合拍', 'pi-2'],
+      ['02', '画面与参考图', `AI写词 · 1–${imageReferenceLimit()}张合拍`, 'pi-2'],
       ['03', '像素与采样', '4K/5K · 步数 · 种子', 'pi-3'],
       ['04', '高清超分', 'RelayVSR · SeedVR2 · 直出', 'pi-4']
     ],
@@ -915,7 +998,11 @@ export function updateStepSummaries() {
   if (state.swap.extraRefs?.length) swapMatParts.push(`+${state.swap.extraRefs.length}图`);
   if (state.swap.controlnet && state.swap.controlnet !== 'off') swapMatParts.push('CN');
   setCardSummary('ps-2', swapMatParts.join(' · '));
-  setCardSummary('ps-3', `${state.swap.aspect === 'custom' ? getActiveCanvasSize('swap') : (state.swap.aspect || 'auto')} · ${state.swap.aspect === 'custom' ? '自定义' : (state.swap.mp || '0.5') + 'MP'} · ${state.swap.durMode === 'preview_5s' ? '5s试片' : '全长'}`);
+  const swFramesExplicit = state.swap.frames != null && String(state.swap.frames).trim() !== '';
+  const swDurTxt = swFramesExplicit
+    ? `${Math.max(5, Math.round(numOr(state.swap.frames, 0)))}帧 · 24fps`
+    : (state.swap.durMode === 'preview_5s' ? '5s试片' : '全长');
+  setCardSummary('ps-3', `${state.swap.aspect === 'custom' ? getActiveCanvasSize('swap') : (state.swap.aspect || 'auto')} · ${state.swap.aspect === 'custom' ? '自定义' : (state.swap.mp || '0.5') + 'MP'} · ${swDurTxt}`);
   const swPipe = _calcPipelineSizeInfo('swap');
   setCardSummary('ps-4', swPipe.luEnabled ? `${swPipe.luLabel} ${swPipe.luScale}× → ${swPipe.stage2Size}` : `关闭 · ${swPipe.baseSize}`);
   setCardSummary('ps-5', swPipe.upEnabled ? `${swPipe.upLabel} ${swPipe.upScale}× → ${swPipe.finalSize}` : `关闭 · ${swPipe.stage2Size}`);
@@ -955,7 +1042,9 @@ export function updateStepSummaries() {
   const effStepDesc = (task === 'video' && plan?.effective?.step_desc) ? plan.effective.step_desc : '自动步';
   const pvStepTxt = pvKnotPts >= 2 ? `${pvKnotPts - 1}步(Sigmas)` : (pvSteps > 0 ? `${pvSteps}步` : effStepDesc);
   const pvCfg = document.getElementById('pvCfg')?.value || '1.0';
-  setCardSummary('pv-4', `${pvSamp} · ${pvStepTxt} · CFG ${pvCfg}`);
+  const accel = rocmT2V() ? rocmAcceleration.mode : 'off';
+  const accelLabel = accel === 'off' ? '' : accel === 'czx15' ? (rocmAcceleration.route === 'fast' ? ' · CZX 15 Fast' : ' · CZX 15') : rocmCache(accel) ? ` · ${accel === 'taylor' ? 'Taylor' : 'TeaCache'} ${rocmAcceleration.tea}` : ` · ${rocmPika(accel) ? (rocmAcceleration.route === 'fast' ? 'Pika Flex Fast' : 'Pika Flex') : rocmAcceleration.route === 'fast' ? 'LightX2V Fast' : rocmAcceleration.route === 'sol' ? 'LightX2V SOL' : 'LightX2V'} × ${rocmAcceleration.strength}`;
+  setCardSummary('pv-4', `${pvSamp} · ${pvStepTxt} · CFG ${pvCfg}${accelLabel}`);
   const vidPipe = _calcPipelineSizeInfo('video');
   setCardSummary('pv-5', vidPipe.luEnabled ? `${vidPipe.luLabel} ${vidPipe.luScale}× → ${vidPipe.stage2Size}` : `关闭 · ${vidPipe.baseSize}`);
   setCardSummary('pv-6', vidPipe.upEnabled ? `${vidPipe.upLabel} ${vidPipe.upScale}× → ${vidPipe.finalSize}` : `关闭 · ${vidPipe.stage2Size}`);
@@ -1035,7 +1124,7 @@ export function setTask(t) {
     document.getElementById('b-' + k)?.classList.toggle('hidden', k !== t);
     document.getElementById('p-' + k)?.classList.toggle('hidden', k !== t);
   });
-  const ctas = { swap: getSwapCtaLabel(), video: '开始生成有声视频', image: '生成超清大图', upscale: '开始原生高清超分' };
+  const ctas = { swap: getSwapCtaLabel(), video: rocmT2V() ? '生成视频' : '开始生成有声视频', image: '生成超清大图', upscale: '开始原生高清超分' };
   document.getElementById('bCta').textContent = ctas[t] || '开始生成';
   document.getElementById('pCta').textContent = ctas[t] || '开始生成';
   mountStage();

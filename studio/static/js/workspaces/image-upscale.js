@@ -2,7 +2,7 @@
  * Tela Studio Image Gen & Standalone Native Upscaler Workspaces
  * ========================================================================== */
 
-import { state } from '../core/store-schema.js';
+import { state, rocmImageEngine, rocmCanvas, imageReferenceLimit } from '../core/store-schema.js';
 import {
   esc,
   numOr,
@@ -40,7 +40,8 @@ export function setImgSubmode(sub) {
   document.querySelectorAll('#bImgSubSeg .seg-item, #pImgSubSeg .seg-item').forEach(b => b.classList.toggle('active', b.dataset.val === state.image.submode));
   document.getElementById('bi-inp-box')?.classList.toggle('hidden', state.image.submode !== 'inpaint');
   document.getElementById('pi-inp-box')?.classList.toggle('hidden', state.image.submode !== 'inpaint');
-  if (state.image.submode === 'inpaint' && state.image.lora === 'none') state.image.lora = 'auto';
+  if (rocmImageEngine()) state.image.lora = 'none';
+  else if (state.image.submode === 'inpaint' && state.image.lora === 'none') state.image.lora = 'auto';
   else if (state.image.submode === 'standard' && state.image.lora === 'auto') state.image.lora = 'none';
   updateImgEngineBadge();
   refreshCompatibilitySelects();
@@ -82,7 +83,7 @@ export function syncImgField(field, val) {
     if (pEl && document.activeElement !== pEl) pEl.value = val;
   }
   if (field === 'colorMatch') {
-    const cm = val === 'reinhard' ? 'reinhard' : 'off';
+    const cm = val === 'reinhard' && !(state.image.submode === 'inpaint' && rocmCanvas()) ? 'reinhard' : 'off';
     state.image.colorMatch = cm;
     const bCm = document.getElementById('bImgColorMatch');
     const pCm = document.getElementById('piColorMatch');
@@ -140,7 +141,7 @@ export function syncInpaintField(kind, field, val) {
   else if (field === 'maskGrow') st.maskGrow = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskFeather') st.maskFeather = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskInvert') st.maskInvert = !!val;
-  else if (field === 'facefix') st.facefix = !!val;
+  else if (field === 'facefix') st.facefix = kind === 'image' && rocmImageEngine() ? false : !!val;
   else if (field === 'diffDiffusion') st.diffDiffusion = val || 'auto';
 
   const px = kind === 'video' ? ['bv', 'pv'] : ['bi', 'pi'];
@@ -203,7 +204,7 @@ export async function aiImagePrompt(btn) {
 
 export function fillImgTemplate() {
   const sub = state.image.submode || 'standard';
-  const refsN = Array.isArray(state.image.refs) ? Math.min(9, state.image.refs.length) : 0;
+  const refsN = Array.isArray(state.image.refs) ? Math.min(imageReferenceLimit(), state.image.refs.length) : 0;
   if (sub === 'inpaint' && state.image.facefix) {
     syncImgField('prompt', 'Restore sharp natural facial features, clear eyes, and authentic skin pores inside the masked area, seamlessly matching the surrounding skin tone, directional lighting, and subtle film grain.');
     return;

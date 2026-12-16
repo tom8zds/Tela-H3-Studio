@@ -5,6 +5,8 @@
 
 import {
   state, DEFAULT_STEP, SchemaMigrator, saveWorkspacePrefs,
+  rocmImageEngine, rocmCanvas, rocmSamplingParams,
+  setRocmVideoControls, setRocmSwapControls, ensureRocmDom,
 } from '../core/store-schema.js';
 import {
   esc, numOr, toast, registerActions, _parseSizePairJs, getActiveCanvasSize, buildThumbUrl,
@@ -51,6 +53,12 @@ function _pqSetVal(id, v) {
 
 export async function loadStatus() {
   try {
+    ensureRocmDom();
+    try {
+      if (typeof document !== 'undefined' && document.getElementById?.('bSwapDur') && typeof globalThis.syncSwapField === 'function') {
+        globalThis.syncSwapField('dur', state.swap.durMode);
+      }
+    } catch {}
     appStatus = await callApiJson('/api/status');
     document.getElementById('verTag').textContent = 'v' + (appStatus.version || '0.5.3');
     const wasBooted = !!window._booted;
@@ -62,6 +70,8 @@ export async function loadStatus() {
     }
     renderTopHardware();
     populateModelSelectors();
+    setRocmVideoControls(!wasBooted);
+    setRocmSwapControls(!wasBooted);
     setSwapEngine(state.swap.engine || 'ref2va', { preserveMp: true, preserveCkpt: true, silent: true });
     if (!wasBooted) {
       if (appStatus.config?.expert_override_default) toggleExpertOverride(true, { skipSave: true });
@@ -476,16 +486,22 @@ function _pqSharedV0521Fields(pfx, isPro) {
 
 function _pqBuildSwapPayload(forSubmit = false) {
   const isPro = mode === 'pro';
+  const rocmSwapMode = rocmImageEngine();
+  const rocmEngine = rocmSwapMode ? (state.swap.engine || 'ref2va') : '';
+  const rocmAllowExtra = rocmSwapMode && ['ref2va', 'viggle_edit'].includes(rocmEngine);
   const clipDur = state.swap.durMode === 'preview_5s' ? 5.0 : (state.swap.vidMeta?.duration || 15.0);
   const isRemake = state.swap.engine === 'viggle_swap' || state.swap.engine === 'viggle_edit';
+  const explicitSwapFrames = state.swap.frames != null && String(state.swap.frames).trim() !== ''
+    ? Math.max(0, Math.round(numOr(state.swap.frames, 0))) : null;
   const body = {
     swap_engine: state.swap.engine || 'ref2va',
+    ...(rocmSwapMode ? { frames: explicitSwapFrames } : {}),
     checkpoint: isPro ? document.getElementById('psCkpt').value : 'auto',
     lora: isRemake ? 'none' : state.swap.lora,
     lora_strength: state.swap.loraStr,
     extra_loras: (isPro && !isRemake) ? _serializeExtraLoras('swap') : [],
     dit_quant: isPro ? (document.getElementById('psDitQuant')?.value || 'auto') : 'auto',
-    attn_quant: isPro ? (document.getElementById('psAttnQuant')?.value || 'auto') : 'auto',
+    attn_quant: rocmSwapMode ? (state.swap.attnQuant || document.getElementById(isPro ? 'psAttnQuant' : 'bSwapAttnQuant')?.value || 'auto') : (isPro ? (document.getElementById('psAttnQuant')?.value || 'auto') : 'auto'),
     vae_dec_quant: isPro ? (document.getElementById('psVaeDec')?.value || 'int8') : 'int8',
     text_encoder: isPro ? document.getElementById('psTextEnc').value : '',
     ref_tokens: (!isRemake && isPro) ? document.getElementById('psRefTokens').value : 'full',
@@ -495,7 +511,9 @@ function _pqBuildSwapPayload(forSubmit = false) {
     keyframe_until: isRemake ? (state.swap.keyframeUntil ?? 0.9) : 0.9,
     ref_mask: isPro ? state.swap.maskPath : '',
     role_image: state.swap.rolePath || (forSubmit ? '' : (state.swap.refmods.length ? '' : '<role_image>')),
-    extra_ref_images: state.swap.extraRefs.map(x => isRemake ? x.path : _formatRefWithModifiers(x)),
+    extra_ref_images: rocmSwapMode
+      ? (rocmAllowExtra ? state.swap.extraRefs.map(x => x.path) : [])
+      : state.swap.extraRefs.map(x => isRemake ? x.path : _formatRefWithModifiers(x)),
     extra_ref_roles: resolveSwapExtraRoles(state.swap.extraRefs),
     swap_scene_note: String(state.swap.sceneNote || ''),
     refmods: _normalizeRefmodItems(state.swap.refmods),
@@ -542,6 +560,25 @@ function _pqBuildSwapPayload(forSubmit = false) {
     extra_args: isPro ? document.getElementById('psExtra').value : '',
     expert_override: isPro && expertOverride
   };
+  if (rocmSwapMode) {
+    Object.assign(body, {
+      checkpoint: isPro ? (document.getElementById('psCkpt').value || 'auto') : 'auto',
+      lora: 'none', lora2: '', lora_mode: 'auto', lora_strength: 1.0, extra_loras: [],
+      ref_tokens: 'full', use_codecopsd: false, ref_cache: 'off',
+      pins: rocmEngine === 'viggle_edit' ? (state.swap.pins || '') : '', keyframe_until: 0.9,
+      ref_mask: '', refmods: [],
+      extra_ref_images: rocmAllowExtra ? state.swap.extraRefs.map(x => x.path) : [],
+      blur_mode: 'none', audio_mode: 'auto',
+      steps: 0, cfg: 1, sampler: 'auto', knots: '', shift: '',
+      spark_mode: 'off', spark_reblock_reuse: 'off', window_mode: 'auto', window_frames: 141, window_overlap: 39,
+      window_blend: 'auto', window_rope: 'local', dit_quant: 'auto', vae_dec_quant: 'int8', cuda_graph: 'auto',
+      crf: 16, pix_fmt: 'yuv420p', upscaler: 'off', latent_upscaler: 'off', controlnet: 'off', control_media: '',
+      dials: [], extra_args: '', expert_override: false,
+      text_encoder: isPro ? (document.getElementById('psTextEnc').value || '') : '',
+      guide_mp: isPro ? (document.getElementById('psGuideMp').value || 'auto') : 'auto',
+    });
+    for (const k of ['extra_ref_roles', 'swap_scene_note', 'guidance', 'slg', 'refiner_residency', 'metadata_mode']) delete body[k];
+  }
   if (!forSubmit) body.clip_duration = clipDur;
   return body;
 }
@@ -691,7 +728,8 @@ function _pqBuildVideoPayload(forSubmit = false) {
     dials: isPro ? _serializeDials('video') : [],
     ..._pqSharedV0521Fields('pv', isPro),
     extra_args: isPro ? document.getElementById('pvExtra').value : '',
-    expert_override: isPro && expertOverride
+    expert_override: isPro && expertOverride,
+    ...rocmSamplingParams()
   };
 }
 
@@ -719,7 +757,7 @@ function _pqBuildImagePayload() {
     mask_feather: isImgInpaint ? (Number(state.image.maskFeather) || 0) : 0,
     denoise: isImgInpaint ? (Number(state.image.denoise) || 0.75) : 0.75,
     diff_diffusion: isImgInpaint ? (state.image.diffDiffusion || 'auto') : 'auto',
-    facefix: isImgInpaint ? !!state.image.facefix : false,
+    facefix: isImgInpaint && !rocmCanvas() ? !!state.image.facefix : false,
     refmods: _normalizeRefmodItems(state.image.refmods),
     steps: isPro ? Math.round(numOr(document.getElementById('piSteps').value, 0)) : 0,
     cfg: isPro ? (Number(document.getElementById('piCfg').value) || 1.0) : 1.0,
@@ -728,7 +766,7 @@ function _pqBuildImagePayload() {
     batch_count: Number(state.image.batchCount) || 1,
     batch_seed_mode: state.image.batchSeedMode || 'random',
     ..._pqSharedUpscaleFields(state.image),
-    color_match: state.image.colorMatch || 'off',
+    color_match: isImgInpaint && rocmCanvas() ? 'off' : (state.image.colorMatch || 'off'),
     dials: isPro ? _serializeDials('image') : [],
     ..._pqSharedV0521Fields('pi', isPro),
     extra_args: isPro ? document.getElementById('piExtra').value : '',
@@ -741,6 +779,7 @@ function _pqValidateSwap() {
     return state.swap.engine === 'viggle_edit' ? '请先上传编辑参考图和待编辑原视频' : '请先上传角色参考图和原动作视频';
   }
   if (state.swap.engine === 'viggle_edit' && !state.swap.customPrompt.trim()) return '请输入视频编辑指令';
+  if (rocmImageEngine() && state.swap.vidMeta && state.swap.vidMeta.has_audio === false) return '原动作视频不含音轨';
   return '';
 }
 
@@ -768,6 +807,7 @@ function _pqValidateVideo() {
 
 function _pqValidateImage() {
   if (state.image.submode === 'inpaint') {
+    if (rocmImageEngine() && !rocmCanvas()) return '请更新 ROCm 引擎以启用局部重绘';
     if (!state.image.canvasPath) return '局部重绘模式请先上传待修改底图 (--canvas)';
     if (state.image.facefix && !state.image.maskPath) return '开启 --facefix 局部精修请先上传黑白遮罩 (--mask)';
   }
@@ -1506,11 +1546,12 @@ export function toggleHistorySelectOne(id, checked) {
   if (selAll) selAll.checked = historyItems.length > 0 && historyItems.every(it => historySelected.has(it.id));
 }
 
-export function _historyParamsTableHtml(params) {
+export function _historyParamsTableHtml(params, profile) {
   if (!params || typeof params !== 'object') return '';
   const keys = [
-    'checkpoint', 'lora', 'lora_strength', 'swap_engine', 'video_submode', 'aspect', 'mp', 'megapixels',
+    'checkpoint', 'lora', 'lora_strength', 'swap_engine', 'swap_cli', 'frames', 'guide_mp', 'video_submode', 'aspect', 'mp', 'megapixels',
     'seconds', 'duration_mode', 'sampler', 'steps', 'cfg', 'seed', 'out_name',
+    'rocm_video_preset', 'rocm_lightx_sol', 'rocm_vae_ck', 'rocm_lora_wmma', 'step_cache_thresh', 'step_cache_alpha', 'attn_quant', 'shift', 'lora_mode', 'audio_mode', 'step_cache', 'spark_mode',
     'guidance', 'slg', 'refiner_residency', 'metadata_mode', 'extend_frames', 'extend_soft',
     'upscaler', 'scale', 'quant', 'detail', 'interval', 'color_fix', 'batch_size', 'overlap', 'tile', 'tile_overlap', 'noise',
   ];
@@ -1521,6 +1562,17 @@ export function _historyParamsTableHtml(params) {
       rows.push(`<tr><td class="mono" data-i18n-skip>${esc(k)}</td><td class="mono" data-i18n-skip>${esc(typeof v === 'object' ? JSON.stringify(v) : String(v))}</td></tr>`);
     }
   });
+  if (profile && typeof profile === 'object') {
+    const fields = ['attention', 'gemm', 'adapter_gemm', 'video_rope', 'ck_packing', 'step_cache', 'vae_ck_int8', 'vae_dpp', 'vae_fused', 'reuse_v',
+      'frames', 'padded_frames', 'steps', 'actual_nfe', 'rows', 'tile_rows', 'fast_preset', 'dense_warmup_steps', 'free_at_plan_mib', 'slot_policy', 'resident_limit', 'preloaded', 'stream_slot', 'block_hits', 'block_loads', 'step_hits', 'step_loads', 'step_attention',
+      'vae_tiles', 'vae_batches', 'vae_batch_capacity', 'vae_setup_s', 'vae_tiles_s',
+      'wmma_local_fence', 'compact_panels', 'gpu_event_capture', 'gpu_intervals_nested', 'input_vision_s', 'conditioning_s', 'preload_s', 'sampling_excluding_preload_s', 'step_s', 'audio_decode_s', 'video_decode_and_mux_s', 'total_s'];
+    for (const key of fields) {
+      const value = profile[key];
+      if (value == null) continue;
+      rows.push(`<tr><td class="mono" data-i18n-skip>ROCm · ${key}</td><td class="mono" data-i18n-skip>${esc(Array.isArray(value) ? value.join(', ') : String(value))}</td></tr>`);
+    }
+  }
   if (!rows.length) return '';
   return `<details class="fold" style="padding:4px 8px;"><summary style="font-size:11.5px;">查看完整参数</summary><table class="td-kv">${rows.join('')}</table></details>`;
 }
@@ -1577,7 +1629,7 @@ export function renderHistoryPane() {
         ${(st === 'done' && it.result_url) ? `<a class="btn btn-sm" href="${esc(it.result_url)}" download>下载</a>` : ''}
         <button type="button" class="btn btn-sm" onclick="deleteHistoryTask('${esc(it.id)}')">删除</button>
       </div>
-      ${_historyParamsTableHtml(it.params)}
+      ${_historyParamsTableHtml(it.params, it.result?.rocm_video_profile)}
     </div>`;
   }).join('');
 }
