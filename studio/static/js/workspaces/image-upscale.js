@@ -271,6 +271,193 @@ export function syncUpscaleField(field, val) {
   invokeAction('schedulePreview');
 }
 
+function _iuUpscaleAppStatus() {
+  return (typeof globalThis !== 'undefined' ? globalThis.appStatus : null);
+}
+
+export function rocmVideoUpscaleCapability() {
+  if (!rocmImageEngine()) return null;
+  const vu = _iuUpscaleAppStatus()?.env?.doctor?.capabilities?.video_upscale;
+  if (!vu || vu.available !== true || vu.target !== 'video'
+      || !Array.isArray(vu.models) || !vu.models.includes('relayvsr')
+      || vu.standalone !== true || vu.chained !== false || vu.image !== false
+      || vu.seedvr2 !== false) return null;
+  return vu;
+}
+function _rocmUpscaleCapScales(vu) {
+  const out = [];
+  for (const raw of (Array.isArray(vu?.scales) ? vu.scales : [])) {
+    if (typeof raw === 'boolean') continue;
+    const n = Number(raw);
+    if ((n === 2 || n === 4) && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+export function rocmUpscaleSupportedScales() {
+  return _rocmUpscaleCapScales(rocmVideoUpscaleCapability());
+}
+function _rocmUpscaleScaleOf(rec, key) {
+  const n = Number(rec?.[key]);
+  if (n === 2 || n === 4) return n;
+  const fn = String(rec?.filename || '').toLowerCase();
+  return /(?:x4|_4x)/.test(fn) ? 4 : 2;
+}
+function _rocmUpscaleAssetStatus(scale) {
+  const m = _iuUpscaleAppStatus()?.models || {};
+  const ckpts = (m.available_upscalers || []).filter(u => String(u?.family || '').toLowerCase() === 'relayvsr'
+    && u?.compatible !== false && _rocmUpscaleScaleOf(u, 'scale_factor') === scale);
+  const vaes = (m.available_upscaler_vaes || []).filter(v => String(v?.family || '').toLowerCase() === 'relayvsr'
+    && _rocmUpscaleScaleOf(v, v?.upscale_factor != null ? 'upscale_factor' : 'scale_factor') === scale);
+  return { ckpts, vaes };
+}
+export function rocmUpscaleReadyScales() {
+  const sup = rocmUpscaleSupportedScales();
+  if (!sup.length) return [];
+  const m = _iuUpscaleAppStatus()?.models || {};
+  if (Array.isArray(m.available_upscalers) || Array.isArray(m.available_upscaler_vaes)) {
+    return sup.filter(scale => {
+      const st = _rocmUpscaleAssetStatus(scale);
+      return st.ckpts.length > 0 && st.vaes.length > 0;
+    });
+  }
+  if (Array.isArray(m.rocm_upscale_ready_scales)) {
+    const declared = m.rocm_upscale_ready_scales.map(Number);
+    return sup.filter(scale => declared.includes(scale));
+  }
+  return [];
+}
+export function rocmUpscaleBf16Allowed(scale) {
+  const vu = rocmVideoUpscaleCapability();
+  if (!vu) return false;
+  const allowed = Array.isArray(vu.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16'];
+  if (!allowed.includes('bf16')) return false;
+  const rec = _rocmUpscaleAssetStatus(scale).ckpts[0];
+  if (!rec) return false;
+  const prec = String(rec.precision || '').toLowerCase();
+  if (prec === 'int8') return false;
+  if (prec === 'bf16' || prec === 'fp16') return true;
+  return rec.supports_bf16_optout === true;
+}
+const _rocmUpscaleOrig = new WeakMap();
+function _rocmUpscaleSaveOrig(el) {
+  if (!el || _rocmUpscaleOrig.has(el)) return;
+  _rocmUpscaleOrig.set(el, { disabled: !!el.disabled, title: el.title || '' });
+}
+function _rocmUpscaleRestoreOrig(el) {
+  const orig = el && _rocmUpscaleOrig.get(el);
+  if (!orig) return;
+  el.disabled = orig.disabled;
+  el.title = orig.title;
+}
+export function setRocmUpscaleControls(initial) {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const active = rocmImageEngine();
+  const vu = active ? rocmVideoUpscaleCapability() : null;
+  const sup = vu ? rocmUpscaleSupportedScales() : [];
+  const ready = vu ? rocmUpscaleReadyScales() : [];
+  const x4Ready = ready.includes(4);
+  const u = state.upscale;
+  const engineIds = ['bUpEngine', 'puEngine'];
+  const scaleIds = ['bUpScale', 'puScale'];
+  const quantIds = ['bUpQuant', 'puQuant'];
+  if (!active) {
+    for (const id of [...engineIds, ...scaleIds, ...quantIds]) {
+      const sel = document.getElementById(id);
+      if (!sel) continue;
+      _rocmUpscaleRestoreOrig(sel);
+      for (const opt of [...(sel.options || [])]) _rocmUpscaleRestoreOrig(opt);
+    }
+    return;
+  }
+  if (vu) {
+    let target = String(u.upscaler || 'relayvsr').trim().toLowerCase();
+    if (target === 'relayvsr-x2' || target === 'relayvsr_x2') target = 'relayvsr';
+    if (!['relayvsr', 'relayvsr-x4'].includes(target)) target = 'relayvsr';
+    if (target === 'relayvsr-x4' && !x4Ready) target = 'relayvsr';
+    if (target === 'relayvsr' && !sup.includes(2) && x4Ready) target = 'relayvsr-x4';
+    u.upscaler = target;
+    u.scale = target === 'relayvsr-x4' ? 4 : 2;
+    const allowedQuant = Array.isArray(vu.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16'];
+    const q = String(u.quant || 'int8').toLowerCase();
+    const bf16Ok = rocmUpscaleBf16Allowed(u.scale);
+    // The select exposes int8/bf16 only; capability-only "auto" normalizes to the
+    // executable default while the compiler still accepts explicit auto overrides.
+    if (q === 'bf16' && allowedQuant.includes('bf16') && bf16Ok) u.quant = 'bf16';
+    else if (q !== 'int8' && !allowedQuant.includes('int8') && allowedQuant.includes('bf16') && bf16Ok) u.quant = 'bf16';
+    else u.quant = 'int8';
+  } else {
+    u.upscaler = 'relayvsr';
+    u.scale = 2;
+    u.quant = 'int8';
+  }
+  for (const id of engineIds) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    _rocmUpscaleSaveOrig(sel);
+    for (const opt of [...(sel.options || [])]) {
+      _rocmUpscaleSaveOrig(opt);
+      const v = String(opt.value || '').toLowerCase();
+      let dis = false;
+      let title = '';
+      if (!vu) {
+        dis = true;
+        title = '当前 ROCm 引擎不支持独立视频超分';
+      } else if (v.includes('seedvr2')) {
+        dis = true;
+        title = 'ROCm 独立超分仅支持 RelayVSR';
+      } else if (v === 'relayvsr-x4') {
+        dis = !sup.includes(4) || !x4Ready;
+        if (dis) title = !sup.includes(4) ? '当前 ROCm 引擎未声明 ×4 倍率' : '缺少 RelayVSR ×4 主权重或 VAE，未下载前不可用';
+      } else if (v === 'relayvsr' || v === 'relayvsr-x2') {
+        dis = !sup.includes(2);
+        if (dis) title = '当前 ROCm 引擎未声明 ×2 倍率';
+      }
+      const orig = _rocmUpscaleOrig.get(opt) || { title: '' };
+      opt.disabled = dis;
+      opt.title = dis ? title : (orig.title || '');
+    }
+    sel.disabled = !vu;
+    sel.title = vu ? '' : '当前 ROCm 引擎不支持独立视频超分';
+    sel.value = u.upscaler;
+  }
+  for (const id of quantIds) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    _rocmUpscaleSaveOrig(sel);
+    const allowedAllowed = Array.isArray(vu?.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16'];
+    const bf16Ok = vu ? rocmUpscaleBf16Allowed(u.scale) : false;
+    for (const opt of [...(sel.options || [])]) {
+      _rocmUpscaleSaveOrig(opt);
+      const v = String(opt.value || '').toLowerCase();
+      let dis = false;
+      let title = '';
+      if (v === 'bf16') {
+        dis = !bf16Ok;
+        if (dis) title = vu ? '当前超分权重不支持 BF16，请使用 INT8' : '当前 ROCm 引擎不支持独立视频超分';
+      } else if (!allowedAllowed.includes(v)) {
+        dis = true;
+        title = '当前 ROCm 引擎不支持该权重精度';
+      }
+      const orig = _rocmUpscaleOrig.get(opt) || { title: '' };
+      opt.disabled = dis;
+      opt.title = dis ? title : (orig.title || '');
+    }
+    sel.disabled = false;
+    sel.value = u.quant;
+  }
+  for (const id of scaleIds) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    _rocmUpscaleSaveOrig(sel);
+    sel.value = String(u.scale);
+    sel.disabled = true;
+  }
+  const isRelay = !String(u.upscaler || '').toLowerCase().includes('seedvr2');
+  document.getElementById('bUpRelayRow')?.classList?.toggle('hidden', !isRelay);
+  document.getElementById('bUpSeedRow')?.classList?.toggle('hidden', isRelay);
+  document.getElementById('puRelayOptsRow')?.classList?.toggle('hidden', !isRelay);
+  document.getElementById('puSeedOptsRow')?.classList?.toggle('hidden', isRelay);
+}
 export function renderUpscaleDrops() {
   const u = state.upscale;
   const isVid = u.inputMediaType === 'video' || /\.(mp4|mov|mkv|webm|avi)$/i.test(u.inputName || '');
@@ -308,3 +495,13 @@ registerActions({
   renderUpscaleDrops,
   clearUpscaleInput,
 });
+
+if (typeof globalThis !== 'undefined') {
+  Object.assign(globalThis, {
+    rocmVideoUpscaleCapability,
+    rocmUpscaleSupportedScales,
+    rocmUpscaleReadyScales,
+    rocmUpscaleBf16Allowed,
+    setRocmUpscaleControls,
+  });
+}

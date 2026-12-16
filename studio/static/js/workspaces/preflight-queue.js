@@ -30,6 +30,7 @@ import {
 } from '../components/media-prompt.js';
 import {
   renderUpscaleDrops, syncImgField, syncInpaintField, syncUpscaleField,
+  rocmVideoUpscaleCapability, rocmUpscaleReadyScales, setRocmUpscaleControls,
 } from './image-upscale.js';
 import {
   _shotBaseName, aiVideoPrompt, applyFieldHighlights, clearVidDub, clearVidExtend, drawSig,
@@ -72,6 +73,7 @@ export async function loadStatus() {
     populateModelSelectors();
     setRocmVideoControls(!wasBooted);
     setRocmSwapControls(!wasBooted);
+    setRocmUpscaleControls(!wasBooted);
     setSwapEngine(state.swap.engine || 'ref2va', { preserveMp: true, preserveCkpt: true, silent: true });
     if (!wasBooted) {
       if (appStatus.config?.expert_override_default) toggleExpertOverride(true, { skipSave: true });
@@ -589,25 +591,29 @@ export function buildSwapPayload(forSubmit = false) {
 
 function _pqBuildUpscalePayload() {
   const isPro = mode === 'pro';
+  const u = state.upscale;
+  const isRelay = !String(u.upscaler || '').toLowerCase().includes('seedvr2');
+  const rocmRelay = rocmImageEngine() && isRelay;
+  const quant = String(u.quant || 'int8').toLowerCase();
   return {
-    input_path: state.upscale.inputPath || '',
-    upscaler: state.upscale.upscaler || 'relayvsr',
-    scale: Number(state.upscale.scale) || 2,
-    quant: state.upscale.quant || 'int8',
-    detail: Number.isFinite(Number(state.upscale.detail)) ? Number(state.upscale.detail) : 1.0,
-    interval: Math.round(numOr(state.upscale.interval, 15)),
-    color_fix: state.upscale.colorFix || 'lab',
-    batch_size: Math.round(numOr(state.upscale.batchSize, 0)),
-    overlap: Math.round(numOr(state.upscale.overlap, 2)),
-    tile: Math.round(numOr(state.upscale.tile, 0)),
-    tile_overlap: Math.round(numOr(state.upscale.tileOverlap, 64)),
-    noise: Math.max(0, Math.min(2, numOr(state.upscale.noise, 1.0))),
+    input_path: u.inputPath || '',
+    upscaler: u.upscaler || 'relayvsr',
+    scale: Number(u.scale) || 2,
+    quant: rocmRelay && !['int8', 'bf16'].includes(quant) ? 'int8' : (u.quant || 'int8'),
+    detail: Number.isFinite(Number(u.detail)) ? Number(u.detail) : 1.0,
+    interval: Math.round(numOr(u.interval, 15)),
+    color_fix: rocmRelay ? 'lab' : (u.colorFix || 'lab'),
+    batch_size: rocmRelay ? 0 : Math.round(numOr(u.batchSize, 0)),
+    overlap: rocmRelay ? 2 : Math.round(numOr(u.overlap, 2)),
+    tile: rocmRelay ? 0 : Math.round(numOr(u.tile, 0)),
+    tile_overlap: rocmRelay ? 64 : Math.round(numOr(u.tileOverlap, 64)),
+    noise: rocmRelay ? 1.0 : Math.max(0, Math.min(2, numOr(u.noise, 1.0))),
     crf: isPro ? Math.round(numOr(document.getElementById('puCrf')?.value, 16)) : 16,
     pix_fmt: isPro ? (document.getElementById('puPixFmt')?.value || 'yuv420p') : 'yuv420p',
     seed: isPro ? Math.round(numOr(document.getElementById('puSeed')?.value, -1)) : -1,
-    out_name: state.upscale.outName || '',
-    batch_count: Number(state.upscale.batchCount) || 1,
-    batch_seed_mode: state.upscale.batchSeedMode || 'random',
+    out_name: u.outName || '',
+    batch_count: Number(u.batchCount) || 1,
+    batch_seed_mode: u.batchSeedMode || 'random',
     extra_args: isPro ? (document.getElementById('puExtra')?.value || '') : ''
   };
 }
@@ -784,7 +790,20 @@ function _pqValidateSwap() {
 }
 
 function _pqValidateUpscale() {
-  return !state.upscale.inputPath ? '请先选择或拖入要超分的视频或图片文件' : '';
+  const u = state.upscale;
+  if (!u.inputPath) return '请先选择或拖入要超分的视频或图片文件';
+  if (rocmImageEngine()) {
+    if (!rocmVideoUpscaleCapability()) return '当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 独立超分能力）';
+    if (!/\.(mp4|mov|mkv|webm|avi)$/i.test(String(u.inputPath || '').trim())) {
+      return 'ROCm 独立视频超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），图片及其他文件请使用 CUDA 版超分。';
+    }
+    const low = String(u.upscaler || '').toLowerCase();
+    if (low.includes('seedvr2')) return 'ROCm 独立视频超分仅支持 RelayVSR；SeedVR2 请使用 CUDA 版。';
+    if (low === 'relayvsr-x4' && !rocmUpscaleReadyScales().includes(4)) {
+      return '缺少 RelayVSR ×4 主权重或 VAE，未下载前不可用。';
+    }
+  }
+  return '';
 }
 
 function _pqValidateVideo() {
