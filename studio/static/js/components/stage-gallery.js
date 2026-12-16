@@ -7,6 +7,12 @@ import {
   state,
   GAL_PAGE_SIZE,
   SchemaMigrator,
+  rocmT2V,
+  rocmImageEngine,
+  rocmSwapAllowedAttention,
+  selectRocmAcceleration,
+  restoreRocmAcceleration,
+  syncSwapAttn,
 } from '../core/store-schema.js';
 import {
   esc,
@@ -386,7 +392,8 @@ export function renderActiveStage() {
     if (has) {
       const seedTag = (it.meta?.seed != null && Number(it.meta.seed) >= 0) ? `seed=${it.meta.seed}` : '';
       const durTag = it.meta?.duration ? `${it.meta.duration}s` : '';
-      document.getElementById('stSwapMeta').textContent = [it.meta?.size || '', durTag, seedTag, it.elapsed_text || '', it.time_str || ''].filter(Boolean).join(' · ');
+      const framesTag = it.meta?.frames ? `${it.meta.frames}帧` : '';
+      document.getElementById('stSwapMeta').textContent = [it.meta?.size || '', durTag, framesTag, seedTag, it.elapsed_text || '', it.time_str || ''].filter(Boolean).join(' · ');
       document.getElementById('stSwapDl').href = it.url;
       const activeMode = _activeSwapCompareMode();
       const [activeOutId, activeOrigId] = _swapPaneIds(activeMode);
@@ -706,6 +713,7 @@ export function applyMetaParamsToWorkspace(kind, rawParams) {
       state.video.lastName = _shotBaseName(p.last_frame);
       state.video.lastUrl = p.last_frame ? ((p.last_frame === prevL && state.video.lastUrl) ? state.video.lastUrl : _restoreUploadUrl(p.last_frame)) : '';
     }
+    if (rocmT2V()) selectRocmAcceleration('off', false);
     if (p.video_submode != null || p.ref_image != null || p.canvas_path != null || p.dub_video != null || p.extend_clip != null) {
       const allowedSubs = ['standard', 'multiref', 'fl2va', 'inpaint', 'shots', 'extend', 'dub'];
       const sub = allowedSubs.includes(p.video_submode) ? p.video_submode : (p.dub_video ? 'dub' : (p.extend_clip ? 'extend' : 'standard'));
@@ -804,6 +812,7 @@ export function applyMetaParamsToWorkspace(kind, rawParams) {
     syncControlField('video', 'controlnet', p.controlnet || 'off');
     _sgApplyV0521Fields('pv', p);
     if (p.extra_args != null) document.getElementById('pvExtra').value = p.extra_args;
+    restoreRocmAcceleration(p);
     activeRecipeId = '';
     state.video.proCustomized = true;
     invokeAction('renderRecipePills');
@@ -918,6 +927,8 @@ export function applyMetaParamsToWorkspace(kind, rawParams) {
   if (p.mp) syncSwapField('mp', p.mp);
   if (p.duration_mode) syncSwapField('dur', p.duration_mode);
   if (p.start_sec != null) syncSwapField('start', p.start_sec);
+  if (p.frames != null) syncSwapField('frames', p.frames);
+  else syncSwapField('frames', '');
   if (p.is_turnaround != null) syncSwapField('turn', !!p.is_turnaround);
   if (p.char_type) setSwapCharType(p.char_type);
   _sgSetIfOpt('pSwapStyle', p.prompt_style || 'concise', 'concise');
@@ -928,7 +939,8 @@ export function applyMetaParamsToWorkspace(kind, rawParams) {
   _sgSetIfOpt('psCkpt', p.checkpoint || 'auto', 'auto');
   _sgSetIfOpt('psTextEnc', p.text_encoder || '', '');
   _sgSetIfOpt('psDitQuant', p.dit_quant || 'auto', 'auto');
-  _sgSetIfOpt('psAttnQuant', p.attn_quant || 'auto', 'auto');
+  _sgSetIfOpt('psAttnQuant', (rocmImageEngine() && !rocmSwapAllowedAttention().includes(p.attn_quant)) ? 'auto' : (p.attn_quant || 'auto'), 'auto');
+  if (rocmImageEngine() && document.getElementById('psAttnQuant')) syncSwapAttn(document.getElementById('psAttnQuant').value);
   _sgSetIfOpt('psVaeDec', p.vae_dec_quant || 'int8', 'int8');
   _sgSetIfOpt('psRefCache', p.ref_cache || 'off', 'off');
   _sgSetIfOpt('psGuideMp', p.guide_mp || 'auto', 'auto');

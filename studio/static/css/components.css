@@ -809,3 +809,27 @@ html[data-theme="dark"] .dep-chip.miss { color: #FCD34D; }
   color: var(--blue); text-decoration: underline; cursor: pointer;
 }
 html[data-theme="dark"] .dep-link { color: #60A5FA; }
+
+/* ROCm / AMD compatibility layout rules */
+.hw-m-top[hidden] { display: none; }
+.rocm-t2v #pv-1 .recipe-strip, .rocm-t2v #pv-1 .fold,
+.rocm-t2v #pv-5, .rocm-t2v #pv-6, .rocm-t2v #pvCnFold,
+.rocm-t2v #pv-4 .sigma-box, .rocm-t2v #pv-4 .fold,
+.rocm-t2v #bVidRefmodWrap, .rocm-t2v #pVidRefmodWrap,
+.rocm-t2v:not(.rocm-i2v) #bv-std-box, .rocm-t2v:not(.rocm-i2v) #pv-std-box,
+.rocm-t2v #b-video div:has(> :is(#bVidLatentUpscaler,#bVidUpscaler,#bVidRecipe)),
+.rocm-t2v #b-video div:has(> div > #bVidLora),
+.rocm-t2v #pv-1 div:has(> div > #pvLora), .rocm-t2v #pv-3 div.g2:has(#pvWinMode),
+.rocm-t2v #pv-4 div.g3:has(#pvSpark), .rocm-t2v #pv-4 div:has(> #pvStepCache),
+.rocm-t2v #pv-4 div:has(> #pvExtra) { display: none !important; }
+.rocm-swap #bSwapRefmodWrap,
+.rocm-swap #pSwapRefmodWrap, .rocm-swap #psCliExtraWrap,
+.rocm-swap #psMaskWrap, .rocm-swap #psLoraWrap, .rocm-swap #bSwapLoraWrap,
+.rocm-swap #bSwapBlurWrap, .rocm-swap #psRefTokensWrap,
+.rocm-swap #psRefCacheWrap, .rocm-swap #psDialFold, .rocm-swap #psCnFold,
+.rocm-swap #psBlurWrap, .rocm-swap #psAudioWrap,
+.rocm-swap #psWinModeWrap, .rocm-swap #psSparkWrap, .rocm-swap #psSparkReblockWrap,
+.rocm-swap #psWinBlendWrap, .rocm-swap #psWinManualRow, .rocm-swap #psStepsWrap,
+.rocm-swap #psSwapEncFold,
+.rocm-swap #bSwapLuWrap, .rocm-swap #bSwapUpWrap,
+.rocm-swap #ps-4, .rocm-swap #ps-5 { display: none !important; }

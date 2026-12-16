@@ -8,6 +8,11 @@ import {
   state,
   downloadStateLabels,
   MODEL_DOWNLOAD_SOURCE_NAMES,
+  rocmImageEngine,
+  rocmImageFormats,
+  ensureRocmDom,
+  renderRocmSession,
+  freeRocmSession,
 } from '../core/store-schema.js';
 import {
   esc,
@@ -242,8 +247,9 @@ export function renderGpuOptions(selEl, gpus, activeDev) {
     return;
   }
   selEl.innerHTML = list.map(g => {
-    const ccStr = g.gpu_cc ? `sm_${g.gpu_cc}` : 'CUDA';
-    const tag = g.is_blackwell ? ' · Blackwell' : (g.cc_supported === false ? ' · sm<86' : '');
+    const isAmd = g.vendor === 'amd' || g.backend === 'rocm';
+    const ccStr = isAmd ? (g.gpu_arch || 'ROCm') : (g.gpu_cc ? `sm_${g.gpu_cc}` : 'CUDA');
+    const tag = isAmd ? ' · ROCm' : (g.is_blackwell ? ' · Blackwell' : (g.cc_supported === false ? ' · sm<86' : ''));
     return `<option value="${g.index}" data-i18n-skip>GPU #${g.index} · ${esc(g.name)} (${g.vram_total_gb} GB · ${ccStr}${tag})</option>`;
   }).join('');
   selEl.value = list.some(g => g.index === activeDev) ? String(activeDev) : String(list[0].index);
@@ -299,6 +305,7 @@ export function closeModelsModal() { closeModal('modelsModal'); }
 export function openComfyModal() { openModal('comfyModal'); }
 
 export function renderModelManager() {
+  try { ensureRocmDom(); } catch {}
   const doc = store.appStatus?.env?.doctor || {};
   const env = store.appStatus?.env || {};
   const m = store.appStatus?.models || {};
@@ -310,6 +317,8 @@ export function renderModelManager() {
   const gpus = env.gpus || [];
   const activeDev = Number(env.active_gpu_device ?? doc.gpu_device ?? 0);
   const cudaVis = env.cuda_visible_devices || '';
+  const isRocm = (env.backend || doc.backend) === 'rocm';
+  const archStr = isRocm ? `ROCm ${doc.gpu_arch || ''}`.trim() : `sm_${cc || '?'}`;
 
   const gpuRow = document.getElementById('mgrGpuRow');
   if (gpuRow) {
@@ -326,31 +335,47 @@ export function renderModelManager() {
     }
   }
 
-  const opts = doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []);
+  // Precision options: ROCm ships local int8_convrot / w4a8; 50-series gets NVFP4/INT4/INT8; 30/40-series gets INT4/INT8.
+  const rocm = rocmImageEngine();
+  const opts = rocm ? rocmImageFormats() : (doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []));
+  const selectedPkgs = rocm ? new Set(['image']) : store.mgrPkgs;
+  document.getElementById('mgrAllPkgs')?.classList?.toggle('hidden', rocm);
+  document.getElementById('mgrQuantTools')?.classList?.toggle('hidden', rocm);
+  const pkgTitleEl = document.getElementById('mgrPkgTitle');
+  if (pkgTitleEl) pkgTitleEl.textContent = rocm ? 'H3 Image · Qwen3-VL INT8 · FP16 VAE' : '勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）';
+  const detailsSumEl = document.getElementById('mgrDetailsSum');
+  if (detailsSumEl) detailsSumEl.textContent = rocm ? 'ROCm · H3 Image' : '展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具';
   if (opts.length && !opts.includes(store.mgrPrec)) store.mgrPrec = opts[0];
 
   const hwBox = document.getElementById('mgrHwBox');
-  hwBox.className = 'hw-box' + (!doc.cc_supported ? ' err' : (vram > 0 && vram <= 12 ? ' warn' : ''));
+  hwBox.className = 'hw-box' + (!doc.cc_supported && !isRocm ? ' err' : (vram > 0 && vram <= 12 ? ' warn' : ''));
   const tVer = doc.tela_version ? ` · tela ${doc.tela_version}` : '';
-  const tkTag = doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '';
+  const tkTag = !isRocm && doc.cuda_toolkit ? ` · CUDA ${doc.cuda_toolkit}${doc.l2_hints ? ' (L2)' : ''}` : '';
   const devTag = gpus.length > 1 ? `GPU #${activeDev} · ` : '';
-  document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · sm_${cc || '?'}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
-  const isTuringCard = doc.cc_supported && cc >= 75 && cc < 86;
-  document.getElementById('mgrHwDesc').textContent = !doc.cc_supported
-    ? '官方 Tela 预编译包仅支持 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 tela.exe v0.5.20+。'
-    : (isTuringCard
-        ? 'Turing 架构 (sm_75)：tela v0.5.20+ 源码已支持编译运行，但 GitHub 官方发布包仅含 sm_86/89/120。'
-        : (doc.is_blackwell
-            ? 'RTX 50 系 Blackwell 架构：首选原生 NVFP4 (12.8G)，也支持 21G 魔搭直连原版 INT8 全块常驻。'
-            : '支持 Tela 50 层按块流式：推荐轻量 INT4 (11.8G)，若需魔搭阿里云直连或原版画质也可自选 21G INT8！'));
+  document.getElementById('mgrHwTitle').textContent = `${devTag}${doc.gpu_name || '未检测到 GPU'} (${vram} GB · ${archStr}${tVer}${tkTag} · 物理内存 ${ram}G / 总提交 ${commitTotal}G)`;
+  const isTuringCard = !isRocm && doc.cc_supported && cc >= 75 && cc < 86;
+  document.getElementById('mgrHwDesc').textContent = isRocm
+    ? 'AMD / ROCm 后端：int8×int8 张量核 + 分组旋转，支持 W4A8 与 INT8 图像底座，50 层按块常驻或流式。'
+    : (!doc.cc_supported
+        ? '官方 Tela 预编译包仅支持 RTX 30/40/50 系 (sm_86+)，Turing sm_75 需自编译 tela.exe v0.5.20+。'
+        : (isTuringCard
+            ? 'Turing 架构 (sm_75)：tela v0.5.20+ 源码已支持编译运行，但 GitHub 官方发布包仅含 sm_86/89/120。'
+            : (doc.is_blackwell
+                ? 'RTX 50 系 Blackwell 架构：首选原生 NVFP4 (12.8G)，也支持 21G 魔搭直连原版 INT8 全块常驻。'
+                : '支持 Tela 50 层按块流式：推荐轻量 INT4 (11.8G)，若需魔搭阿里云直连或原版画质也可自选 21G INT8！')));
 
-  const lbls = { nvfp4: 'NVFP4 (50系首选)', int4: 'INT4 轻量通用', int8: 'INT8 原版(魔搭)' };
+  const lbls = rocm
+    ? { w4a8: 'W4A8 4bit (本地推荐)', int8: 'INT8 ConvRot' }
+    : { nvfp4: 'NVFP4 (50系首选)', int4: 'INT4 轻量通用', int8: 'INT8 原版(魔搭)' };
   document.getElementById('mgrPrecSeg').innerHTML = opts.map(o =>
     `<button class="seg-item ${store.mgrPrec === o ? 'active' : ''}" onclick="mgrPrec='${o}';renderModelManager()">${lbls[o]}</button>`
   ).join('');
 
   const note = document.getElementById('mgrOomNote');
-  if (!doc.cc_supported) {
+  if (rocm) {
+    note.className = 'oom-bar';
+    note.textContent = '请关联本地 H3 Image 底座目录，下载仅包含缺少的文本编码器和图像 VAE。';
+  } else if (!doc.cc_supported) {
     note.className = 'oom-bar err';
     note.innerHTML = '<b>架构不兼容</b>：需 RTX 3060 及以上显卡。';
   } else {
@@ -365,9 +390,12 @@ export function renderModelManager() {
   }
 
   const issues = [];
-  if (!env.cublas_ok) issues.push('缺少 CUDA 运行库');
+  if (!env.cublas_ok && !isRocm) issues.push('缺少 CUDA 运行库');
   if (!env.ffmpeg_ok) issues.push('缺少完整 FFmpeg');
-  if (env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || 'NVIDIA 驱动过旧');
+  if (isRocm) {
+    if (doc.hip_device_ok === false || (env.driver?.backend === 'rocm' && env.driver.driver_ok === false))
+      issues.push(env.driver?.driver_warn || 'ROCm 运行时不可用');
+  } else if (env.driver?.driver_ok === false) issues.push(env.driver.driver_warn || 'NVIDIA 驱动过旧');
   const warnBox = document.getElementById('mgrEnvWarn');
   warnBox.classList.toggle('hidden', issues.length === 0);
   if (issues.length) document.getElementById('mgrEnvWarnTxt').textContent = '环境提示：' + issues.join(' · ');
@@ -389,7 +417,7 @@ export function renderModelManager() {
   const telaVerTxt = document.getElementById('mgrTelaVerTxt');
   const tCaps = doc.tela_caps || {};
   if (telaVerBox && telaVerTxt) {
-    const showUpgrade = !!tCaps.needs_upgrade && !!doc.tela_version;
+    const showUpgrade = !rocm && !!tCaps.needs_upgrade && !!doc.tela_version;
     telaVerBox.classList.toggle('hidden', !showUpgrade);
     if (showUpgrade) {
       telaVerTxt.textContent = `当前本机引擎为 tela ${doc.tela_version}，建议升级 bin/tela.exe 至最佳兼容版 v${tCaps.best_version || tCaps.recommended_version || '0.5.1'} 以解锁 4-bit Qwen3-VL、多视频合拍、局部重绘、RefMod 与故事板。`;
@@ -416,8 +444,8 @@ export function renderModelManager() {
   const catById = Object.fromEntries((m.catalog || []).map(c => [c.id, c]));
   const teNvfp4Ok = doc.is_blackwell || (!!tCaps.text_nvfp4_ampere && (doc.gpu_cc || 0) >= 86);
   const teId = (store.mgrPrec === 'nvfp4' && teNvfp4Ok) ? 'qwen3vl_nvfp4_awq' : (store.mgrPrec === 'int4' ? 'qwen3vl_int4' : 'qwen3vl_int8');
-  const coreIds = [teId, 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d'];
-  const pkgDefs = [
+  const coreIds = rocm ? ['qwen3vl_int8', 'image_vae_2d'] : [teId, 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d'];
+  const pkgDefs = rocm ? [{ id: 'image', title: 'H3 Image', sub: `${store.mgrPrec.toUpperCase()} · 6-step PDD`, ids: [`dit_image_${store.mgrPrec}`] }] : [
     {
       id: 'swap', title: '视频换人 & 多参',
       sub: store.mgrPrec === 'nvfp4' ? 'Ref2VA NVFP4 + Pika 6步' : (store.mgrPrec === 'int8' ? 'Singularity v1.3 INT8 + Pika 6步' : 'Ref2VA INT4 + Pika 6步'),
@@ -425,8 +453,12 @@ export function renderModelManager() {
     },
     {
       id: 'image', title: '16MP 超清生图',
-      sub: (store.mgrPrec === 'nvfp4' && doc.is_blackwell) ? '真 H3-Image NVFP4 (6步 PDD)' : '真 H3-Image INT4 (6步 PDD)',
-      ids: [(store.mgrPrec === 'nvfp4' && doc.is_blackwell) ? 'dit_image_nvfp4' : 'dit_image_int4']
+      sub: isRocm
+        ? (store.mgrPrec === 'w4a8' ? 'H3-Image 剪枝 W4A8 (6步 PDD · 本地)' : 'H3-Image 剪枝 INT8-ConvRot (6步 PDD · 本地)')
+        : ((store.mgrPrec === 'nvfp4' && doc.is_blackwell) ? '真 H3-Image NVFP4 (6步 PDD)' : '真 H3-Image INT4 (6步 PDD)'),
+      ids: [isRocm
+        ? (store.mgrPrec === 'w4a8' ? 'dit_image_w4a8' : 'dit_image_int8')
+        : ((store.mgrPrec === 'nvfp4' && doc.is_blackwell) ? 'dit_image_nvfp4' : 'dit_image_int4')]
     },
     {
       id: 'video', title: '文生视频 & 首尾帧',
@@ -476,13 +508,13 @@ export function renderModelManager() {
   ];
 
   document.getElementById('mgrPkgGrid').innerHTML = pkgDefs.map(p => {
-    const on = store.mgrPkgs.has(p.id);
+    const on = selectedPkgs.has(p.id);
     const isAddonPkg = p.id.startsWith('upscale_') || p.id.startsWith('latent_upscaler') || p.id === 'controlnet_v2';
     const pkgIds = isAddonPkg ? p.ids : [...coreIds, ...p.ids];
     const allInst = pkgIds.every(id => catById[id]?.installed);
     const missGb = pkgIds.reduce((a, id) => a + (catById[id]?.installed ? 0 : (catById[id]?.size_gb || 0)), 0);
     return `
-      <div class="pkg ${on ? 'on' : ''}" data-pkg="${p.id}" onclick="togglePkg('${p.id}')">
+      <div class="pkg ${on ? 'on' : ''}" data-pkg="${p.id}" ${rocm ? '' : `onclick="togglePkg('${p.id}')"`}>
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong style="font-size:13.5px;">${p.title}</strong>
           <span class="badge ${allInst ? 'b-green' : (on ? 'b-blue' : '')}">${allInst ? '文件已齐' : (on ? '已选' : '未选')}</span>
@@ -492,14 +524,17 @@ export function renderModelManager() {
       </div>`;
   }).join('');
 
-  const hasBasePkg = ['swap', 'image', 'video', 'remake'].some(id => store.mgrPkgs.has(id));
+  const hasBasePkg = ['swap', 'image', 'video', 'remake'].some(id => selectedPkgs.has(id));
   const wantIds = new Set(hasBasePkg ? coreIds : []);
-  pkgDefs.forEach(p => { if (store.mgrPkgs.has(p.id)) p.ids.forEach(id => wantIds.add(id)); });
-  const missingList = [...wantIds].filter(id => catById[id] && !catById[id].installed);
+  pkgDefs.forEach(p => { if (selectedPkgs.has(p.id)) p.ids.forEach(id => wantIds.add(id)); });
+  const localOnly = id => rocm && ['dit_image_w4a8', 'dit_image_int8'].includes(id);
+  const missing = [...wantIds].filter(id => catById[id] && !catById[id].installed);
+  const missingList = missing.filter(id => !localOnly(id));
   const totalGb = missingList.reduce((a, id) => a + (catById[id]?.size_gb || 0), 0);
   document.getElementById('mgrDlTotal').textContent = totalGb.toFixed(1) + ' GB';
   document.getElementById('mgrDlCount').textContent = missingList.length ? `共 ${missingList.length} 个未安装文件（支持断点续传与防残缺校验）` : '所选组合已全部就绪！';
-  document.getElementById('mgrDlBtn').disabled = !doc.cc_supported || missingList.length === 0;
+  if (rocm && missing.some(localOnly)) document.getElementById('mgrDlCount').textContent = '请关联本地 H3 Image 底座目录';
+  document.getElementById('mgrDlBtn').disabled = !doc.cc_supported || (rocm && opts.length === 0) || missingList.length === 0;
 
   const inc = m.incompatible_dit || [];
   const incBox = document.getElementById('mgrIncompatBox');
@@ -510,8 +545,8 @@ export function renderModelManager() {
   }
 
   const detailsFold = document.getElementById('mgrDetailsFold');
-  if (detailsFold && missingList.length > 0) detailsFold.open = true;
-  const sortedCat = [...(m.catalog || [])].sort((a, b) => {
+  if (detailsFold && missing.length > 0) detailsFold.open = true;
+  const sortedCat = (m.catalog || []).filter(c => !rocm || wantIds.has(c.id) || c.installed).sort((a, b) => {
     const ar = wantIds.has(a.id) ? 0 : 1;
     const br = wantIds.has(b.id) ? 0 : 1;
     if (ar !== br) return ar - br;
@@ -531,7 +566,7 @@ export function renderModelManager() {
         <div><b>${esc(c.name)}</b> ${isReq ? '<span class="badge b-amber">本组合必需</span> ' : ''}<span class="badge ${c.installed ? 'b-green' : 'b-blue'}">${esc(label)}</span></div>
         <div class="sub mono" style="overflow:hidden;text-overflow:ellipsis;">${esc(c.category)}/${esc(c.filename)} · ${c.size_gb} GB</div>
       </div>
-      ${c.installed || dlActive ? '' : `<button class="btn btn-sm" onclick="downloadSingleModel('${esc(c.id)}')">单独下载</button>`}
+      ${c.installed || dlActive || localOnly(c.id) ? '' : `<button class="btn btn-sm" onclick="downloadSingleModel('${esc(c.id)}')">单独下载</button>`}
     </div>`;
   }).join('');
 
@@ -740,7 +775,7 @@ export async function downloadSelectedBundle() {
   try {
     const res = await callApiJson('/api/download-bundle', {
       method: 'POST',
-      body: JSON.stringify({ path, precision: store.mgrPrec, playstyles: [...store.mgrPkgs], download_source: dlSource })
+      body: JSON.stringify({ path, precision: store.mgrPrec, playstyles: rocmImageEngine() ? ['image'] : [...store.mgrPkgs], download_source: dlSource })
     });
     if (store.appStatus?.config) store.appStatus.config.model_download_source = res.download_source || dlSource;
     syncModelDownloadSourceSelects(res.download_source || dlSource);
@@ -952,6 +987,7 @@ export function captureSettingsSnapshot() {
 }
 
 export function fillSettingsModal() {
+  try { ensureRocmDom(); } catch {}
   switchSettingsTab(store.activeSettingsTab || 'models');
   syncThemeControls();
   const c = store.appStatus?.config || {};
@@ -975,6 +1011,11 @@ export function fillSettingsModal() {
       : '尚未配置完整版 FFmpeg';
   }
   refreshSettingsGpuAndVram();
+  const showSession = rocmImageEngine() && store.appStatus?.env?.doctor?.capabilities?.studio_session === 1;
+  document.getElementById('cfgRocmSession')?.classList?.toggle('hidden', !showSession);
+  const resident = document.getElementById('cfgRocmResident');
+  if (resident) resident.checked = c.rocm_resident !== false;
+  if (showSession) renderRocmSession(env.rocm_session);
   const rMode = c.ram_budget_mode === 'custom' ? 'custom' : 'auto';
   const rModeEl = document.getElementById('cfgRamBudgetMode');
   if (rModeEl) rModeEl.value = rMode;
@@ -1183,6 +1224,8 @@ export async function saveSettings(opts = {}) {
       vram_budget_custom_gb: store.cfgVramBudgetMode === 'custom'
         ? customGbVal
         : (Number.isFinite(customGbVal) && customGbVal >= minG && customGbVal <= maxG ? customGbVal : 0),
+      ...(rocmImageEngine() && store.appStatus?.env?.doctor?.capabilities?.studio_session === 1
+        ? { rocm_resident: !!document.getElementById('cfgRocmResident')?.checked } : {}),
       ram_budget_mode: ramMode,
       ram_budget_custom_gb: ramMode === 'custom' ? ramGbVal : (Number.isFinite(ramGbVal) && ramGbVal >= 4 && ramGbVal <= maxRam ? ramGbVal : 0),
       spill_dir: (document.getElementById('cfgSpillDir')?.value || '').trim(),
@@ -1340,7 +1383,9 @@ export function renderUpdateModal() {
   const telaCard = document.getElementById('updTelaCard');
   const telaBadge = document.getElementById('updTelaBadge');
   telaCard.className = 'upd-card';
+  const isRocmEngine = tc.backend === 'rocm';
   const stMap = {
+    rocm_local: { cls: 'ok', bcls: 'b-green', lbl: 'ROCm 本机引擎' },
     optimal: { cls: 'ok', bcls: 'b-green', lbl: '最佳兼容' },
     compatible_upgradable: { cls: 'info', bcls: 'b-blue', lbl: '已兼容 · 可选升级' },
     upgrade_required: { cls: 'warn', bcls: 'b-amber', lbl: '建议升级引擎' },
@@ -1352,11 +1397,15 @@ export function renderUpdateModal() {
   telaBadge.className = 'badge ' + m.bcls;
   telaBadge.textContent = m.lbl;
   document.getElementById('updTelaLocal').textContent = tc.tela_exists ? (tc.local_version ? 'v' + tc.local_version : '未知') : '未安装';
-  document.getElementById('updTelaBest').textContent = 'v' + (tc.best_version || '0.5.22');
-  document.getElementById('updTelaMin').textContent = 'v' + (tc.min_version || '0.5.1');
+  // A self-built ROCm engine has no upstream 0.5.x target: show it as not applicable instead of "needs v0.5.22".
+  document.getElementById('updTelaBest').textContent = isRocmEngine ? '不适用（自研后端）' : 'v' + (tc.best_version || '0.5.22');
+  document.getElementById('updTelaMin').textContent = isRocmEngine ? '不适用' : 'v' + (tc.min_version || '0.5.1');
   document.getElementById('updTelaSummary').textContent = tc.summary || '正在核对本机 Tela 引擎版本...';
   const tLink = document.getElementById('updTelaLink');
-  if (tLink && tc.releases_url) tLink.href = tc.releases_url;
+  if (tLink) {
+    tLink.classList?.toggle('hidden', isRocmEngine);
+    if (!isRocmEngine && tc.releases_url) tLink.href = tc.releases_url;
+  }
 
   const backups = info.backups || localMeta.backups || [];
   const bakWrap = document.getElementById('updBackupsWrap');
@@ -1544,6 +1593,8 @@ registerActions({
   closeModelsModal,
   openComfyModal,
   renderModelManager,
+  renderRocmSession,
+  freeRocmSession,
   setMgrPrec,
   togglePkg,
   toggleMgrPkg,

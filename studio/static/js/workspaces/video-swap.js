@@ -2,7 +2,12 @@
  * Tela Studio Character Swap & Video Generation (Storyboard/Sampling) Workspaces
  * ========================================================================== */
 
-import { state, PIKA_6STEP_KNOTS } from '../core/store-schema.js';
+import {
+  state, PIKA_6STEP_KNOTS,
+  rocmImageEngine, rocmT2V, rocmVideoHint, rocmSwapReadyEngines,
+  swapExtraRefLimit, setRocmSwapModeClass, syncRocmAcceleration,
+  selectRocmAcceleration, rocmAcceleration, rocmPika,
+} from '../core/store-schema.js';
 import { esc, numOr, toast, setFieldHint, registerActions, invokeAction, secToFrames, getActiveCanvasSize, refreshResolutionLabels, _refreshCustomSizeUi, buildThumbUrl } from '../core/binding-actions.js';
 import { callApiJson, callStartTaskWatch } from '../core/api-stream.js';
 import { _refreshChainedUpscaleUi, autoRecipeLabel, expandStep, getSwapCtaLabel, inferLoraFamilyJs, inferVideoTargetRoleJs, refreshCompatibilitySelects, refreshOom, renderExtraLoras, setMode, syncSearchSelect, syncSparkReblockReuse, updateStepSummaries } from '../components/shared-panels.js';
@@ -52,16 +57,23 @@ function _vsApplySamplingPreset({ sampler, steps = 0, knots = '', shift = '', cf
 
 export function setSwapEngine(eng, opts = {}) {
   const prevEng = state.swap.engine || 'ref2va';
-  const nextEng = ['ref2va', 'viggle_swap', 'viggle_edit'].includes(eng) ? eng : 'ref2va';
+  const rocm = rocmImageEngine();
+  const nextEng = ['ref2va', 'viggle_swap', 'viggle_edit'].includes(eng)
+    ? eng
+    : (rocm ? (state.swap.engine || 'ref2va') : 'ref2va');
   state.swap.engine = nextEng;
+  setRocmSwapModeClass(nextEng);
   const isRemake = nextEng === 'viggle_swap' || nextEng === 'viggle_edit';
   const isEdit = nextEng === 'viggle_edit';
+  const allowExtra = !rocm || nextEng === 'ref2va' || nextEng === 'viggle_edit';
+  const allowPins = rocm ? nextEng === 'viggle_edit' : isRemake;
 
   document.querySelectorAll('#bSwapEngineSeg .seg-item, #pSwapEngineSeg .seg-item').forEach(b => {
     b.classList.toggle('active', b.dataset.val === nextEng);
   });
-  _vsToggleIds(['bSwapPinsRow', 'psPinsRow'], !isRemake);
-  _vsToggleIds(['bSwapExtraWrap', 'pSwapExtraWrap'], isEdit);
+  _vsToggleIds(['bSwapPinsRow', 'psPinsRow'], !allowPins);
+  _vsToggleIds(['bSwapExtraWrap', 'pSwapExtraWrap'], rocm ? !allowExtra : !isEdit);
+  _vsToggleIds(['psKeyframeUntilWrap'], rocm);
   _vsToggleIds(['bSwapRef2vaFields', 'bSwapBlurWrap', 'psRef2vaDescWrap', 'psSwapFlagsRow', 'psResetPromptBtn', 'bSwapWatchPromptBtn', 'psWatchPromptBtn', 'bSwapDetectCutsBtn', 'pSwapDetectCutsBtn'], isEdit);
   _vsToggleIds(['bSwapEditFields'], !isEdit);
   _vsToggleIds(['bSwapLoraWrap', 'bSwapOptsRow'], isEdit);
@@ -79,13 +91,14 @@ export function setSwapEngine(eng, opts = {}) {
   if (pT2) pT2.textContent = isEdit ? '编辑参考帧、原视频与编辑指令' : '角色图、原视频与定向指令';
   const pPL = document.getElementById('psPromptLabel');
   if (pPL) pPL.textContent = isEdit ? '视频编辑指令（必填，直接送入 Viggle Edit）' : '最终换人提示词（可自定义微调）';
+  if (rocm) _vsToggleIds(['psFillTplBtn'], isEdit);
 
   if (task === 'swap') {
     const lbl = getSwapCtaLabel();
     ['bCta', 'pCta'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = lbl; });
   }
   if (!opts.preserveMp && prevEng !== nextEng) {
-    if (isRemake && state.swap.mp === '0.98') {
+    if (isRemake && state.swap.mp === '0.98' && !rocmImageEngine()) {
       state.swap.mp = '0.57';
       _vsSetValPair('bSwapMp', 'pSwapMp', '0.57');
     } else if (!isRemake && (state.swap.mp === '0.38' || state.swap.mp === '0.57')) {
@@ -123,10 +136,32 @@ export function setSwapEngine(eng, opts = {}) {
 }
 
 export function updateSwapPinsHint() {
-  const clipDur = state.swap.durMode === 'preview_5s' ? 5.0 : (state.swap.vidMeta?.duration || 15.0);
-  const estF = Math.max(1, Math.round(clipDur * 24));
+  let estF;
+  if (rocmImageEngine()) {
+    const dur = Number(state.swap.vidMeta?.duration || 0);
+    const mode = state.swap.durMode || 'preview_5s';
+    const explicit = state.swap.frames != null && String(state.swap.frames).trim() !== '';
+    if (explicit) {
+      estF = Math.max(0, Math.round(numOr(state.swap.frames, 0)));
+    } else if (mode === 'full') {
+      estF = dur > 0 ? Math.max(0, Math.round(dur * 24)) : 360;
+    } else {
+      let start = Math.max(0, Number(state.swap.startSec || 0));
+      if (dur > 0) {
+        if (dur <= 5.5) start = 0;
+        else if (start + 5.17 > dur) start = Math.max(0, Math.round((dur - 5.20) * 100) / 100);
+        estF = Math.min(124, Math.max(0, Math.round((dur - start) * 24)));
+      } else {
+        estF = 124;
+      }
+    }
+  } else {
+    const clipDur = state.swap.durMode === 'preview_5s' ? 5.0 : (state.swap.vidMeta?.duration || 15.0);
+    estF = Math.max(1, Math.round(clipDur * 24));
+  }
+  estF = Math.max(0, estF);
   const refCnt = Math.max(1, (state.swap.rolePath ? 1 : 0) + state.swap.extraRefs.length);
-  const msg = `当前片段约 ${estF} 帧 (0..${estF - 1}) · 参考图 ${refCnt} 张（可填帧号或 none,0，留空=不锚定）`;
+  const msg = `当前片段约 ${estF} 帧 (0..${Math.max(0, estF - 1)}) · 参考图 ${refCnt} 张（可填帧号或 none,0，留空=不锚定）`;
   ['bSwapPinsHint', 'psPinsHint'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.textContent = msg;
@@ -151,13 +186,21 @@ export function syncSwapField(field, val) {
   } else if (field === 'dur') {
     state.swap.durMode = val;
     _vsSetValPair('bSwapDur', 'pSwapDur', val);
-    document.getElementById('bSwapStartWrap').classList.toggle('hidden', val !== 'preview_5s');
+    document.getElementById('bSwapStartWrap')?.classList?.toggle('hidden', val !== 'preview_5s');
+    document.getElementById('pSwapStartWrap')?.classList?.toggle('hidden', val !== 'preview_5s');
   } else if (field === 'start') {
     const raw = String(val ?? '').trim();
     if (raw !== '' && !raw.endsWith('.') && raw !== '-') {
       state.swap.startSec = numOr(raw, 0);
     }
     _vsSetValPair('bSwapStart', 'pSwapStart', val);
+  } else if (field === 'frames') {
+    const rawFrames = String(val ?? '').trim();
+    state.swap.frames = rawFrames === '' ? null : Math.max(0, Math.round(numOr(rawFrames, 0)));
+    for (const id of ['bSwapFrames', 'psSwapFrames']) {
+      const el = document.getElementById(id);
+      if (el && document.activeElement !== el) el.value = state.swap.frames == null ? '' : String(state.swap.frames);
+    }
   } else if (field === 'pins') {
     state.swap.pins = String(val || '');
     ['bSwapPins', 'psPins'].forEach(id => { const el = document.getElementById(id); if (el && el.value !== state.swap.pins) el.value = state.swap.pins; });
@@ -257,7 +300,8 @@ export function renderSwapDrops() {
     : (isEdit
         ? `<div class="swatch" style="background:#2563EB;">关键帧</div><div style="font-size:13px;font-weight:600;">编辑参考图 #1${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '修图后的关键帧'}</div>`
         : `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">新角色照片${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '正面全身 / 半身'}</div>`);
-  const durStr = state.swap.vidMeta?.duration ? `${state.swap.vidMeta.width}×${state.swap.vidMeta.height} · ${state.swap.vidMeta.duration}s` : 'MP4 / MOV';
+  const audioWarn = rocmImageEngine() && state.swap.vidMeta && state.swap.vidMeta.has_audio === false ? ' · ⚠ 无音轨' : '';
+  const durStr = state.swap.vidMeta?.duration ? `${state.swap.vidMeta.width}×${state.swap.vidMeta.height} · ${state.swap.vidMeta.duration}s${audioWarn}` : 'MP4 / MOV';
   const vThumb = state.swap.vidThumbUrl || buildThumbUrl(state.swap.vidUrl, '', 360);
   const vHtml = state.swap.vidUrl
     ? `<img class="drop-thumb" loading="lazy" src="${esc(vThumb)}" data-fallback-src="${esc(state.swap.vidUrl)}" onerror="onThumbImgError(this)" style="cursor:pointer;" /><span class="drop-replace" onclick="event.stopPropagation();pickFile('swapVid')">更换</span><div style="font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-skip>${esc(state.swap.vidName)}</div><div class="sub mono">${durStr}</div>`
@@ -423,7 +467,7 @@ export function fillSwapTemplate() {
   const style = document.getElementById('pSwapStyle')?.value || 'concise';
   const targetRaw = (state.swap.target || '').trim();
   const roleRaw = (state.swap.roleDesc || '').trim();
-  const extraN = Array.isArray(state.swap.extraRefs) ? Math.min(6, state.swap.extraRefs.length) : 0;
+  const extraN = Array.isArray(state.swap.extraRefs) ? Math.min(swapExtraRefLimit(), state.swap.extraRefs.length) : 0;
   const txt = buildSwapTemplateText({
     style,
     target: targetRaw ? `the ${targetRaw}` : 'the main person',
@@ -520,7 +564,7 @@ export function setVidSubmode(sub) {
     extend: '适用：上传前续视频片段无缝续写（--extend）；支持锚定尾帧数、接缝位置或开启 :soft 软引导。',
     dub: '适用：上传已有视频进行无损画质 AI 配音（--dub，直通 -c:v copy 仅合成 32kHz 同步立体声）。',
   };
-  ['bVidSubmodeHint', 'pVidSubmodeHint'].forEach(hid => { const hEl = document.getElementById(hid); if (hEl) hEl.textContent = subHints[sub] || ''; });
+  ['bVidSubmodeHint', 'pVidSubmodeHint'].forEach(hid => { const hEl = document.getElementById(hid); if (hEl) hEl.textContent = rocmT2V() ? rocmVideoHint(sub) : subHints[sub] || ''; });
   const map = { std: 'standard', multi: 'multiref', fl: 'fl2va', inp: 'inpaint', shots: 'shots', ext: 'extend', dub: 'dub' };
   Object.keys(map).forEach(k => _vsToggleIds(['bv-' + k + '-box', 'pv-' + k + '-box'], map[k] !== sub));
   _vsToggleIds(['bVidPromptCard', 'pVidPromptWrap'], sub === 'shots');
@@ -528,7 +572,7 @@ export function setVidSubmode(sub) {
   if (sub === 'shots') setShotsMode(state.video.shotsMode || 'frames', { silent: true });
   if (!expertOverride) {
     const wantRefCkpt = sub === 'multiref' || sub === 'inpaint' || (sub === 'shots' && state.video.shotsMode === 'refmod');
-    const wantFlCkpt = sub === 'fl2va' || (sub === 'shots' && state.video.shotsMode !== 'refmod');
+    const wantFlCkpt = (rocmT2V() && sub === 'standard' && !!state.video.singlePath) || sub === 'fl2va' || (sub === 'shots' && state.video.shotsMode !== 'refmod');
     const ckptEl = document.getElementById('pvCkpt');
     const ckptVal = ckptEl?.value || 'auto';
     if (ckptVal !== 'auto') {
@@ -547,6 +591,7 @@ export function setVidSubmode(sub) {
       mappedLora = _findSameFamilyLoraForRole(prevLora, role) || 'auto';
     }
     refreshCompatibilitySelects();
+    if (rocmT2V()) syncRocmAcceleration();
     if (mappedLora) {
       syncVidField('lora', mappedLora, { silent: true });
       invokeAction('schedulePreview', true);
@@ -555,11 +600,12 @@ export function setVidSubmode(sub) {
   } else {
     refreshCompatibilitySelects();
   }
+  if (rocmT2V()) syncRocmAcceleration();
   invokeAction('schedulePreview', true);
 }
 
 export function alignSamplingForLora(val, silent = false) {
-  if (expertOverride) return;
+  if (rocmT2V() || expertOverride) return;
   const fam = inferLoraFamilyJs(val);
   const dwdEl = document.getElementById('pvDwd');
   if (dwdEl && fam !== 'none') dwdEl.value = '';
@@ -592,6 +638,7 @@ export function alignSamplingForLora(val, silent = false) {
 
 export function onVideoCkptChange() {
   refreshCompatibilitySelects();
+  if (rocmT2V()) syncRocmAcceleration();
   const ckpt = document.getElementById('pvCkpt')?.value || 'auto';
   const low = ckpt.toLowerCase();
   if (!expertOverride) {
@@ -617,11 +664,25 @@ export function onSwapCkptChange() {
   if (!expertOverride && ckpt !== 'auto') {
     if (ckpt.includes('viggle') || ckpt.includes('remake')) {
       const wantEng = ckpt.includes('edit') ? 'viggle_edit' : 'viggle_swap';
+      if (rocmImageEngine() && !rocmSwapReadyEngines().includes(wantEng)) {
+        const ckEl = document.getElementById('psCkpt');
+        if (ckEl) ckEl.value = 'auto';
+        refreshCompatibilitySelects();
+        invokeAction('schedulePreview');
+        return;
+      }
       if (state.swap.engine !== wantEng) {
         setSwapEngine(wantEng, { preserveCkpt: true });
         return;
       }
     } else if (state.swap.engine !== 'ref2va') {
+      if (rocmImageEngine() && !rocmSwapReadyEngines().includes('ref2va')) {
+        const ckEl = document.getElementById('psCkpt');
+        if (ckEl) ckEl.value = 'auto';
+        refreshCompatibilitySelects();
+        invokeAction('schedulePreview');
+        return;
+      }
       setSwapEngine('ref2va', { preserveCkpt: true });
       return;
     }
@@ -846,6 +907,7 @@ export function enforceManualFoolproofing() {
       const verBlocked = (v === 'res_multistep' && caps.res_multistep === false)
         || (v === 'res_2s' && caps.res_2s === false)
         || (['euler_ancestral', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'].includes(v) && caps.multistep_samplers === false);
+      if (rocmT2V()) return verBlocked || !['auto', rocmPika(rocmAcceleration.mode) ? 'lcm' : 'euler'].includes(v);
       if (verBlocked) return true;
       if (expertOverride || v === 'auto') return false;
       if (hasDwd) return v !== 'piflow';
@@ -860,7 +922,7 @@ export function enforceManualFoolproofing() {
       : (fam === 'anyflow2' ? 'AnyFlow2 推荐 euler'
       : (winMode === 'manual' && multistepList.includes(curSamp) ? '多步求解器分窗需配 --window-blend pin'
       : (fam === 'none' ? '原生支持 euler / dpmpp / er_sde 等' : '')))));
-    setFieldHint('pvSamplerHint', !expertOverride ? sampHint : '');
+    setFieldHint('pvSamplerHint', rocmT2V() ? (rocmPika(rocmAcceleration.mode) ? 'ROCm · LCM' : 'ROCm · Euler') : (!expertOverride ? sampHint : ''));
   }
 
   // 2. pvStepCache & 3. pvWinMode
@@ -884,10 +946,10 @@ export function enforceManualFoolproofing() {
   const warmVal = Number(document.getElementById('pvWarm')?.value || 0);
   setFieldHint(
     'pvSparkHint',
-    (mpSec >= 6.0 && (spVal === 'off' || warmVal >= 0.1))
+    (!rocmT2V() && mpSec >= 6.0 && (spVal === 'off' || warmVal >= 0.1))
       ? `⚠ 当前 ${state.video.mp}MP × ${state.video.seconds}s 属于高负载，关闭 Spark 或 warmup=${warmVal} 会让前几步走 Dense 注意力大幅抬高显存与耗时。`
       : '',
-    (mpSec >= 6.0 && (spVal === 'off' || warmVal >= 0.1)) ? 'warn' : ''
+    (!rocmT2V() && mpSec >= 6.0 && (spVal === 'off' || warmVal >= 0.1)) ? 'warn' : ''
   );
 
   // 7. Swap psRefTokens vs psWinMode & codec_gazer foolproofing
@@ -1111,13 +1173,16 @@ export function syncVidField(field, val, opts = {}) {
   }
 
   const sz = getActiveCanvasSize('video');
-  const f = secToFrames(state.video.seconds);
+  const f = rocmT2V() ? Math.round(state.video.seconds * 24) : secToFrames(state.video.seconds);
   const realSec = (f / 24).toFixed(2);
-  document.getElementById('bVidSizePill').textContent = `${sz} · ${f}f (${realSec}s)`;
+  const bSizePill = document.getElementById('bVidSizePill');
+  if (bSizePill) bSizePill.textContent = `${sz} · ${f}f (${realSec}s)`;
   const bSnap = document.getElementById('bVidCustomSnapLbl');
   if (bSnap) bSnap.textContent = `→ ${f}f (${realSec}s)`;
-  document.getElementById('pvGeoInfo').textContent = `${sz} · ${state.video.aspect === 'custom' ? '自定义' : state.video.mp + 'MP'} · ${f} 帧 (${realSec}s)`;
-  document.getElementById('pVidCustomFramesLbl').textContent = `目标 ${state.video.seconds}s → 贴合最近 17k+5 网格：${f} 帧 (实际 ${realSec}s)`;
+  const pvGeo = document.getElementById('pvGeoInfo');
+  if (pvGeo) pvGeo.textContent = `${sz} · ${state.video.aspect === 'custom' ? '自定义' : state.video.mp + 'MP'} · ${f} 帧 (${realSec}s)`;
+  const pCustomFrames = document.getElementById('pVidCustomFramesLbl');
+  if (pCustomFrames) pCustomFrames.textContent = rocmT2V() ? `${f}f · ${realSec}s · 24 fps` : `目标 ${state.video.seconds}s → 贴合最近 17k+5 网格：${f} 帧 (实际 ${realSec}s)`;
   if (field === 'seconds') invokeAction('updateDialogueHint');
   refreshResolutionLabels();
   _refreshCustomSizeUi('video');
@@ -1161,6 +1226,7 @@ export function onBeginnerRecipeChange(rid) {
 }
 
 export function resetVideoToAuto() {
+  if (rocmT2V()) selectRocmAcceleration('off', false);
   activeRecipeId = '';
   state.video.proCustomized = false;
   [
@@ -1315,8 +1381,8 @@ export function renderVidMultiList() {
     return `<div class="ref-chip" draggable="true" data-ref-group="vidMulti" data-ref-idx="${idx}" title="可拖动调整参考顺序">
       <div style="display:flex;align-items:center;gap:8px;min-width:0;"><span class="ref-drag-handle" data-i18n-skip>⋮⋮</span>${thumb}<span class="badge b-blue mono">${esc(tag)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-skip>${esc(it.name)}</span></div>
       <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
-        ${isImg ? `<select style="width:auto;min-width:66px;padding:2px 4px;font-size:11px;" onchange="setRefItemMod('vidMulti',${idx},'sizeMode',this.value)"><option value="">Auto</option><option value="match"${it.sizeMode === 'match' ? ' selected' : ''} data-i18n-skip>:match</option><option value="max"${it.sizeMode === 'max' ? ' selected' : ''} data-i18n-skip>:max</option></select>` : ''}
-        ${!isAud ? `<button type="button" class="btn btn-sm${it.promptOnly ? ' btn-blue' : ''}" style="padding:1px 6px;font-size:11px;" title="纯语义读入提示词（不编码潜空间）" onclick="event.stopPropagation();toggleRefPromptOnly('vidMulti',${idx})" data-i18n-skip>:prompt</button>` : ''}
+        ${isImg && !rocmT2V() ? `<select style="width:auto;min-width:66px;padding:2px 4px;font-size:11px;" onchange="setRefItemMod('vidMulti',${idx},'sizeMode',this.value)"><option value="">Auto</option><option value="match"${it.sizeMode === 'match' ? ' selected' : ''} data-i18n-skip>:match</option><option value="max"${it.sizeMode === 'max' ? ' selected' : ''} data-i18n-skip>:max</option></select>` : ''}
+        ${!isAud && !rocmT2V() ? `<button type="button" class="btn btn-sm${it.promptOnly ? ' btn-blue' : ''}" style="padding:1px 6px;font-size:11px;" title="纯语义读入提示词（不编码潜空间）" onclick="event.stopPropagation();toggleRefPromptOnly('vidMulti',${idx})" data-i18n-skip>:prompt</button>` : ''}
         ${_refChipOrdHtml('vidMulti', idx, len)}
         <button class="btn btn-sm" onclick="event.stopPropagation();state.video.multiItems.splice(${idx},1);renderVidMultiList();updateCli()">×</button>
       </div>
