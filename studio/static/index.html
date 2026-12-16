@@ -1508,13 +1508,13 @@
         </div>
         <div class="g2 hidden" id="bSwapRocmFields">
           <div>
-            <div class="lbl">输出帧数 (5+17k)</div>
+            <div class="lbl">输出帧数</div>
             <input type="number" class="mono" id="bSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" />
           </div>
           <div>
-            <div class="lbl">注意力精度 (attn)</div>
+            <div class="lbl">注意力精度</div>
             <select id="bSwapAttnQuant" onchange="syncSwapAttn(this.value)">
-              <option value="auto">自动 (ck-int8-tiled)</option>
+              <option value="auto">自动</option>
             </select>
           </div>
         </div>
@@ -3015,7 +3015,7 @@
           </div>
           <div class="g2">
             <div id="psStepsWrap"><div class="lbl">步数 (0=自动匹配 LoRA)</div><input type="number" class="mono" id="psSteps" value="0" min="0" max="50" oninput="schedulePreview()" /></div>
-            <div id="psRocmSwapFields" class="hidden"><div class="lbl">输出帧数 (5+17k)</div><input type="number" class="mono" id="psSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" /></div>
+            <div id="psRocmSwapFields" class="hidden"><div class="lbl">输出帧数</div><input type="number" class="mono" id="psSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" /></div>
             <div><div class="lbl">随机种子 (-1随机)</div><input type="number" class="mono" id="psSeed" value="-1" oninput="schedulePreview()" /></div>
           </div>
           <div id="psSwapFlagsRow" style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--ink-2);">
@@ -5516,7 +5516,7 @@ function syncRocmSwapAttention(sel) {
   if (!sel.dataset.rocmSwap) sel.dataset.rocmOriginal = sel.innerHTML;
   const cur = sel.value;
   const choices = rocmSwapAllowedAttention();
-  const opts = [['auto', '自动 (ck-int8-tiled)'], ...choices.map(v => [v, v])];
+  const opts = [['auto', '自动'], ...choices.map(v => [v, v])];
   sel.innerHTML = opts.map(([v, label]) => `<option value="${esc(v)}">${esc(I18n.text(label))}</option>`).join('');
   sel.dataset.rocmSwap = '1';
   if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
@@ -5549,8 +5549,8 @@ function setRocmSwapControls(initial) {
       }
     } else {
       hint = caps?.swap === true
-        ? '当前 ROCm 引擎换人能力不完整（需要 remake-swap / swap_engines / swap_attention），请更新 ROCm 引擎；CUDA 版换人不受影响。'
-        : '当前 ROCm 引擎不支持视频换人（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。';
+        ? '当前 ROCm 引擎换人能力不完整：缺少 remake-swap / swap_engines / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。'
+        : '当前 ROCm 引擎不支持视频换人；请更新 ROCm 引擎（支持 Viggle Remake Swap / remake-swap 的 gfx1100 引擎），CUDA 版换人不受影响。';
     }
   }
   for (const id of ['bSwapRocmHint', 'pSwapRocmHint']) {
@@ -10892,7 +10892,7 @@ async function submitGeneration(skipWarningConfirm = false, queueMode = false) {
         return toast('请输入视频编辑指令');
       }
       if (rocmImageEngine()) {
-        if (state.swap.vidMeta && state.swap.vidMeta.has_audio === false) return toast('ROCm 换人强制保留原声，请上传包含音轨的有声视频');
+        if (state.swap.vidMeta && state.swap.vidMeta.has_audio === false) return toast('原动作视频不含音轨');
       }
     }
     if (task === 'upscale') {

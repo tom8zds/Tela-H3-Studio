@@ -750,6 +750,13 @@ class RocmSwapTests(unittest.TestCase):
             '追加服装 / 道具 / 关键帧参考图（可选 &lt;Picture 2..7&gt;）',
             '自动匹配当前换人/编辑底座', '开始人物替换', '当前片段约 ',
             '输入视频编辑指令（如：移除山坡上的风力发电机，保持光照与镜头运动不变）...',
+            # Original pro attention label is preserved; ROCm-only labels stay concise.
+            '<div class="lbl">注意力精度 (attn)</div>',
+            '<div class="lbl">输出帧数</div>', '<div class="lbl">注意力精度</div>',
+            '<option value="auto">自动</option>', "const opts = [['auto', '自动'],",
+            "toast('原动作视频不含音轨')",
+            '当前 ROCm 引擎换人能力不完整：缺少 remake-swap / swap_engines / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。',
+            '当前 ROCm 引擎不支持视频换人；请更新 ROCm 引擎（支持 Viggle Remake Swap / remake-swap 的 gfx1100 引擎），CUDA 版换人不受影响。',
         ]:
             self.assertIn(needle, html)
         # Adaptation-only labels, resident experimental/acceptance banners and renamed copy are removed.
@@ -761,9 +768,22 @@ class RocmSwapTests(unittest.TestCase):
             'stSwapRocmNote', 'identity_verified === false', 'ROCM_SWAP_ENGINE_AUTO_LABELS',
             '开始 Ref2VA 经典换人', '当前输出 ${', 'ROCm 6步', 'ROCm 引擎默认调度',
             '参考图: ${', '已开放 ',
+            '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
+            '需要 remake-swap', '需要支持 Viggle Remake Swap', '请上传包含音轨的有声视频',
         ]:
             self.assertNotIn(forbidden, html)
+        self.assertEqual(html.count('<div class="lbl">注意力精度 (attn)</div>'), 1)
+        self.assertEqual(html.count('<div class="lbl">输出帧数</div>'), 2)
         self.assertNotIn('<video id="vidSwapOut" controls muted', html)
+        locale = json.loads((Path(__file__).resolve().parents[1] / 'studio' / 'static' / 'locales' / 'en.json').read_text(encoding='utf-8'))
+        self.assertEqual(locale['输出帧数'], 'Output frames')
+        self.assertEqual(locale['注意力精度'], 'Attention precision')
+        self.assertEqual(locale['自动'], 'Auto')
+        self.assertEqual(locale['原动作视频不含音轨'], 'Source motion video has no audio track')
+        self.assertEqual(locale['无音轨'], 'no audio track')
+        self.assertIn('remake-swap / swap_engines / swap_attention', locale['当前 ROCm 引擎换人能力不完整：缺少 remake-swap / swap_engines / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。'])
+        self.assertNotIn('需要', locale)
+        self.assertNotIn('请上传包含音轨的有声视频', locale)
 
     def test_generic_child_process_env_does_not_inherit_swap_overrides(self):
         cfg = copy.deepcopy(self.cfg)
