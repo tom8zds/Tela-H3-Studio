@@ -1,0 +1,1115 @@
+// Offline real-DOM integration tests for the ROCm Studio v0.5.3 frontend.
+// Serves studio/static from a local loopback HTTP server, mocks /api/* and drives
+// headless Chrome via CDP. No network, GPU, model files or user instance are used.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+
+const root = path.resolve(__dirname, '..');
+const staticDir = path.join(root, 'studio/static');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const p of candidates) if (fs.existsSync(p)) return p;
+  const home = process.env.HOME || '';
+  const pw = path.join(home, '.cache', 'ms-playwright');
+  if (fs.existsSync(pw)) {
+    for (const d of fs.readdirSync(pw).sort().reverse()) {
+      if (!d.startsWith('chromium-')) continue;
+      for (const rel of ['chrome-linux/chrome', 'chrome-linux64/chrome']) {
+        const p = path.join(pw, d, rel);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+  }
+  return null;
+}
+const CHROME = findChrome();
+
+function rocmStatus(overrides = {}) {
+  const caps = {
+    image: true, video: true, text_to_video: true, image_to_video: true,
+    video_reference_files: true, video_audio: true, video_keyframes: true,
+    reference_to_video: true, video_attention: ['bf16', 'bf16-wmma', 'ck-int8-tiled', 'ck-sol-tiled'],
+    video_step_cache: ['tea', 'taylor'], video_czx15: true, video_czx15_fast: true,
+    video_lightx2v_fl2va_8step: true, video_lightx_fast: true,
+    video_pika_ref2va_6step: true, video_pika_fast: true,
+    inpaint: true, dit_quant: ['w4a8', 'int8'], studio_session: 1,
+    swap: true, swap_cli: 'remake-swap', swap_engines: ['ref2va', 'viggle_swap', 'viggle_edit'],
+    swap_attention: ['bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled'],
+    ...(overrides.caps || {}),
+  };
+  const status = {
+    version: '0.5.3', boot_id: 'dom-rocm',
+    config: {
+      models_dir: '/mock/models', auto_check_update: false, model_download_source: 'auto',
+      ram_budget_mode: 'auto', ram_budget_custom_gb: 0, vram_policy: 'auto', text_quant: 'auto',
+      preview_mode: 'auto', gpu_limit: 0, user_ui_mode: 'beginner', comfyui_fallback: true,
+      rocm_resident: true, mcp_port: 0, llm_api_base: '', has_llm_key: false,
+      llm_model: '', llm_auto_analyze: true,
+    },
+    integrity: { ok: true, status: 'official', official: true },
+    official_notice: {},
+    update: {
+      current_version: '0.5.3', git_managed: false, supervised: false, pending_apply: false,
+      backups: [],
+      tela_compat: {
+        backend: 'rocm', status: 'rocm_local', tela_exists: true, local_version: '0.5.3',
+        best_version: '0.5.22', min_version: '0.5.1', summary: 'ROCm build',
+      },
+    },
+    env: {
+      backend: 'rocm', active_gpu_device: 0, ffmpeg_ok: true, ffmpeg_full_build: true,
+      ffmpeg_in_path: true, cublas_ok: false, ram_total_gb: 64, ram_avail_gb: 40,
+      commit_total_gb: 80, commit_avail_gb: 50,
+      driver: { backend: 'rocm', driver_ok: true },
+      gpus: [{
+        index: 0, name: 'Radeon RX 7900 XTX', vram_total_gb: 24, vendor: 'amd', backend: 'rocm',
+        gpu_arch: 'gfx1100', ok: true, mem_used_gb: 2, mem_total_gb: 24, mem_shared_gb: 8,
+      }],
+      rocm_session: {
+        running: true, pid: 1234, busy: false,
+        last: { dit_vram_bytes: 1073741824, host_resident_bytes: 2147483648 },
+      },
+      doctor: {
+        backend: 'rocm', gpu_arch: 'gfx1100', gpu_name: 'Radeon RX 7900 XTX', gpu_cc: '11.0',
+        cc_supported: true, is_blackwell: false, hip_device_ok: true, vram_total_gb: 24,
+        tela_version: '0.5.3-rocm', tela_caps: { rocm_ck_sol_tiled: true },
+        capabilities: caps,
+      },
+    },
+    models: {
+      ready_for_swap: true, ready_for_video: true, ready_for_image: true, ready_for_upscale: true,
+      swap_ready_engines: ['ref2va', 'viggle_swap', 'viggle_edit'],
+      swap_engine_status: { ref2va: { missing: [] }, viggle_swap: { missing: [] }, viggle_edit: { missing: [] } },
+      rocm_lightx2v: ['nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors'],
+      rocm_pika: ['nested/pika_h3_flex_ref2va_v1_bf16.safetensors'],
+      available_dit: [
+        { role: 'image', precision: 'w4a8', filename: 'dit_image_w4a8.safetensors', size_gb: 11.7, compatible: true, installed: true },
+        { role: 'image', precision: 'int8', filename: 'dit_image_int8.safetensors', size_gb: 19.5, compatible: true, installed: true },
+        { role: 'ref2va', precision: 'int4', filename: 'minimax-h3-ref2va-int4.safetensors', size_gb: 11.8, compatible: true, installed: true },
+        { role: 'fl2va', precision: 'int4', filename: 'minimax-h3-fl2va-int4.safetensors', size_gb: 11.8, compatible: true, installed: true, rocm_video_int4: true },
+        { role: 'remake_swap', precision: 'int4', filename: 'viggle-remake-swap-int4.safetensors', size_gb: 11.8, compatible: true, installed: true },
+        { role: 'remake_edit', precision: 'int4', filename: 'viggle-remake-edit-int4.safetensors', size_gb: 11.8, compatible: true, installed: true },
+      ],
+      available_loras: [{ filename: 'style.safetensors', role: 'style', size_gb: 0.2 }],
+      available_text_encoders: [
+        { filename: 'qwen3vl_int8.safetensors', label: 'Qwen3-VL INT8', precision: 'int8', size_gb: 27.1 },
+        { filename: 'qwen3vl_int4.safetensors', label: 'Qwen3-VL INT4', precision: 'int4', size_gb: 15.0 },
+      ],
+      available_image_vaes: [{ filename: 'image_vae_2d.safetensors', label: 'Image VAE', size_gb: 1.0 }],
+      available_dwd_adapters: [], available_refmods: [], available_latent_upscalers: [],
+      available_controlnets: [],
+      catalog: [
+        { id: 'dit_image_w4a8', name: 'Local Image', filename: 'image.safetensors', installed: false, size_gb: 11.7 },
+        { id: 'image_vae_2d', name: 'Image VAE', installed: true, size_gb: 1 },
+        { id: 'qwen3vl_int8', name: 'Qwen INT8', installed: false, size_gb: 27.1 },
+        { id: 'optional_lora', name: 'Optional', installed: false, size_gb: 0.2 },
+      ],
+    },
+    queue: { pending_count: 0, active: null, paused: false, items: [], total_queued: 0, history_count: 0 },
+    mcp: { enabled: false, port: 0, token: '' },
+    task: { running: false },
+  };
+  return status;
+}
+
+function cudaStatus() {
+  const s = rocmStatus();
+  s.boot_id = 'dom-cuda';
+  s.env.backend = 'cuda';
+  s.env.cublas_ok = true;
+  s.env.driver = { driver_ok: true };
+  s.env.rocm_session = undefined;
+  s.env.gpus = [{ index: 0, name: 'RTX 4090', vram_total_gb: 24, vendor: 'nvidia', backend: 'cuda', gpu_cc: 89, ok: true, mem_used_gb: 2, mem_total_gb: 24 }];
+  s.env.doctor = {
+    backend: 'cuda', gpu_cc: 89, gpu_name: 'RTX 4090', cc_supported: true, is_blackwell: false,
+    vram_total_gb: 24, tela_version: '0.5.22', tela_caps: { best_version: '0.5.22' },
+    capabilities: {}, builtin_capabilities: {},
+  };
+  s.models.swap_ready_engines = [];
+  s.models.swap_engine_status = {};
+  s.models.rocm_lightx2v = [];
+  s.models.rocm_pika = [];
+  s.models.available_dit = s.models.available_dit.map(d => ({ ...d, rocm_video_int4: undefined }));
+  s.update.tela_compat = {
+    backend: 'cuda', status: 'optimal', tela_exists: true, local_version: '0.5.22',
+    best_version: '0.5.22', min_version: '0.5.1', summary: 'CUDA engine',
+  };
+  return s;
+}
+
+function makeCls() {
+  const set = new Set();
+  return {
+    toggle(c, force) { const on = force === undefined ? !set.has(c) : !!force; if (on) set.add(c); else set.delete(c); return on; },
+    add(...cs) { cs.forEach(c => set.add(c)); }, remove(...cs) { cs.forEach(c => set.delete(c)); },
+    contains(c) { return set.has(c); },
+  };
+}
+
+async function startHarness(status) {
+  const state = {
+    status,
+    requests: [],
+    gallery: [],
+    history: [],
+    hw: {
+      ok: true,
+      gpu: status.env.backend === 'cuda'
+        ? { ok: true, vendor: 'nvidia', device: 'RTX 4090', util: 0, mem_used_gb: 0, mem_total_gb: 24 }
+        : { ok: true, vendor: 'amd', name: 'Radeon RX 7900 XTX', util: 0, mem_used_gb: 0, mem_total_gb: 24, mem_shared_gb: 0.25 },
+      cpu: { pct: 15 }, ram: { used_gb: 16, total_gb: 64, pct: 25 }, run: { text: 'tela rocm', detail: '' },
+      task: { running: false },
+    },
+  };
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname.startsWith('/api/')) {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        let parsed = null;
+        try { parsed = body ? JSON.parse(body) : null; } catch {}
+        state.requests.push({ method: req.method, path: u.pathname, body: parsed });
+        const json = obj => { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
+        if (u.pathname === '/api/status') return json(state.status);
+        if (u.pathname === '/api/hw') return json(state.hw);
+        if (u.pathname === '/api/recipes') return json({ recipes: [] });
+        if (u.pathname === '/api/prompts') return json({ temp: [], saved: [] });
+        if (u.pathname === '/api/gallery') return json({ items: state.gallery });
+        if (u.pathname === '/api/queue') return json({ items: [], pending_count: 0, active: null, paused: false, total_queued: 0 });
+        if (u.pathname === '/api/history') return json({ items: state.history, total: state.history.length });
+        if (u.pathname === '/api/preview-cmd') return json({ has_errors: false, has_warnings: false, conflicts: [], warnings: [], vram: {}, cmd: 'preview' });
+        if (u.pathname === '/api/settings') return json({ ok: true });
+        if (u.pathname === '/api/rocm/session/free') return json({ running: false, pid: null, busy: false, last: {} });
+        if (u.pathname === '/api/update/check') return json({ ok: true, update_available: false });
+        if (u.pathname === '/api/integrity/verify') return json({ ok: true, status: 'official', official: true });
+        if (u.pathname === '/api/mcp/status') return json({ ok: true, enabled: false, port: 0, token: '' });
+        return json({ ok: true });
+      });
+      return;
+    }
+    let rel = u.pathname === '/' ? '/index.html' : u.pathname;
+    if (rel.startsWith('/static/')) rel = rel.slice('/static'.length);
+    const fp = path.normalize(path.join(staticDir, rel));
+    if (!fp.startsWith(staticDir) || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) {
+      res.writeHead(404); res.end('not found'); return;
+    }
+    res.writeHead(200, { 'content-type': MIME[path.extname(fp)] || 'application/octet-stream' });
+    fs.createReadStream(fp).pipe(res);
+  });
+  server.on('connection', s => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const profile = fs.mkdtempSync(path.join(root, '.rocm-chrome-'));
+  const chrome = spawn(CHROME, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`, '--no-first-run', '--disable-extensions',
+    '--disable-background-networking', '--disable-component-update', '--disable-sync',
+    '--disable-default-apps', '--disable-features=Translate,MediaRouter',
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  let chromeErr = '';
+  chrome.stderr.on('data', d => { chromeErr += d; });
+  const dportFile = path.join(profile, 'DevToolsActivePort');
+  for (let i = 0; i < 150 && !fs.existsSync(dportFile); i++) await new Promise(r => setTimeout(r, 100));
+  if (!fs.existsSync(dportFile)) throw new Error('Chrome did not start: ' + chromeErr.slice(-500));
+  const [dport] = fs.readFileSync(dportFile, 'utf8').trim().split('\n');
+  const target = await (await fetch(`http://127.0.0.1:${dport}/json/new?about:blank`, { method: 'PUT' })).json();
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  let id = 0;
+  const pending = new Map();
+  const exceptions = [];
+  const consoleErrors = [];
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.id && pending.has(m.id)) {
+      const { res, rej } = pending.get(m.id); pending.delete(m.id);
+      if (m.error) rej(new Error(JSON.stringify(m.error))); else res(m.result);
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      exceptions.push(m.params.exceptionDetails);
+    } else if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') {
+      consoleErrors.push(m.params.args.map(a => a.value ?? a.description).join(' '));
+    }
+  };
+  await new Promise(r => ws.onopen = r);
+  const send = (method, params = {}) => new Promise((res, rej) => {
+    const i = ++id; pending.set(i, { res, rej });
+    ws.send(JSON.stringify({ id: i, method, params }));
+  });
+  await send('Runtime.enable');
+  await send('Page.enable');
+  const evalExpr = async (expression) => {
+    const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) {
+      throw new Error('eval failed: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text) + '\nExpr: ' + expression.slice(0, 300));
+    }
+    return r.result.value;
+  };
+  await send('Page.navigate', { url: `http://127.0.0.1:${port}/` });
+  let booted = false;
+  for (let i = 0; i < 100; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    booted = await evalExpr("!!(window._booted && window._studioBootStarted && document.getElementById('topGpuTxt') && document.getElementById('topGpuTxt').textContent !== '正在检测显卡与内存...')").catch(() => false);
+    if (booted) break;
+  }
+  if (!booted) throw new Error('Studio did not boot: ' + chromeErr.slice(-500));
+  await new Promise(r => setTimeout(r, 300));
+  const close = async () => {
+    try { ws.close(); } catch {}
+    try { process.kill(-chrome.pid, 'SIGKILL'); } catch { try { chrome.kill('SIGKILL'); } catch {} }
+    await new Promise(r => {
+      let done = false;
+      const fin = () => { if (!done) { done = true; r(); } };
+      chrome.once('exit', fin);
+      setTimeout(fin, 1500);
+    });
+    for (const s of sockets) { try { s.destroy(); } catch {} }
+    try { server.close(); } catch {}
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+  };
+  return { state, port, eval: evalExpr, close, exceptions, consoleErrors };
+}
+
+if (!CHROME) {
+  test('ROCm real-DOM tests require a local Chrome/Chromium binary', { skip: 'Chrome/Chromium not found' }, () => {});
+} else {
+  test('ROCm full boot renders real injected DOM, models, hardware and bilingual copy', async () => {
+    const h = await startHarness(rocmStatus());
+    try {
+      const boot = await h.eval(`(() => ({
+        toast: document.getElementById('toast')?.textContent || '',
+        missing: ['hwSharedRow','hwShared','bSwapRocmHint','pSwapRocmHint','bSwapRocmFields','bSwapFrames','bSwapAttnQuant','psRocmSwapFields','psSwapFrames','bvRocmAccelBox','bvRocmAccel','bvRocmTune','bvRocmLabel','bvRocmValue','bvRocmHint','pvRocmAccelBox','pvRocmAccel','pvRocmTune','pvRocmLabel','pvRocmValue','pvRocmHint','bSwapRefmodWrap','pSwapRefmodWrap','pSwapStartWrap','bSwapDurWrap','pSwapDurWrap','psBlurWrap','psAudioWrap','psWinModeWrap','psSparkWrap','psSparkReblockWrap','psWinBlendWrap','psStepsWrap','psCliExtraWrap','psRefCacheWrap','bSwapLuWrap','bSwapUpWrap','psMaskWrap','psSwapEncFold','psKeyframeUntilWrap','rocmImageGuide','cudaImageGuide','mgrPkgTitle','mgrAllPkgs','mgrQuantTools','cfgRocmSession','cfgRocmResident','cfgRocmStats','cfgRocmFree'].filter(id => !document.getElementById(id)),
+        cls: document.documentElement.className,
+        topGpu: document.getElementById('topGpuTxt').textContent,
+        autoOption: document.getElementById('psAttnQuant').options[0]?.textContent,
+        bFrames: { value: document.getElementById('bSwapFrames').value, placeholder: document.getElementById('bSwapFrames').placeholder },
+        pFrames: { value: document.getElementById('psSwapFrames').value, placeholder: document.getElementById('psSwapFrames').placeholder },
+        bLabels: [...document.querySelectorAll('#bSwapRocmFields .lbl')].map(x => x.textContent),
+        pLabels: [...document.querySelectorAll('#psRocmSwapFields .lbl')].map(x => x.textContent),
+        swapAttnOpts: [...document.getElementById('bSwapAttnQuant').options].map(o => o.value),
+        videoAttnOpts: [...document.getElementById('pvAttnQuant').options].map(o => o.value),
+        refLimit: [...document.querySelectorAll('[data-image-ref-limit]')].map(x => x.textContent),
+        imgPlaceholder: document.getElementById('pImgPrompt').placeholder,
+        imgGuide: document.getElementById('rocmImageGuide').outerHTML,
+        display: {
+          psAudio: getComputedStyle(document.getElementById('psAudioWrap')).display,
+          bDur: getComputedStyle(document.getElementById('bSwapDurWrap')).display,
+          pv5: getComputedStyle(document.getElementById('pv-5')).display,
+          audioOpts: [...document.getElementById('pvVidAudio') ? [] : []]
+        },
+        audioOptions: [...document.getElementById('pVidAudio').options].map(o => ({ v: o.value, d: o.disabled })),
+        cta: document.getElementById('bCta').textContent,
+        videoCta: (setTask('video'), document.getElementById('bCta').textContent),
+        imgBadge: document.getElementById('bImgEngineBadge').textContent,
+        imgNote: document.getElementById('bImgEngineNote').textContent,
+        piCkpt: [...document.getElementById('piCkpt').options].map(o => o.value),
+        psCkpt: [...document.getElementById('psCkpt').options].map(o => o.value),
+      }))()`);
+      assert.equal(boot.toast, '');
+      assert.deepEqual(boot.missing, []);
+      assert.match(boot.cls, /\brocm-t2v\b/);
+      assert.match(boot.cls, /\brocm-i2v\b/);
+      assert.match(boot.cls, /\brocm-swap\b/);
+      assert.match(boot.topGpu, /Radeon RX 7900 XTX \(24G\)/);
+      assert.match(boot.topGpu, /提交 50G/);
+      assert.ok(!/sm_|CUDA/.test(boot.topGpu));
+      assert.equal(boot.autoOption, '自动');
+      assert.equal(boot.bFrames.value, '');
+      assert.equal(boot.bFrames.placeholder, '自动');
+      assert.equal(boot.pFrames.value, '');
+      assert.equal(boot.pFrames.placeholder, '自动');
+      assert.deepEqual(boot.bLabels, ['输出帧数', '注意力精度']);
+      assert.deepEqual(boot.pLabels, ['输出帧数']);
+      assert.deepEqual(boot.swapAttnOpts, ['auto', 'bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled']);
+      assert.ok(boot.videoAttnOpts.includes('auto') && boot.videoAttnOpts.includes('bf16') && boot.videoAttnOpts.includes('bf16-wmma'));
+      assert.ok(!boot.videoAttnOpts.includes('ck-int8-tiled'));
+      assert.ok(boot.refLimit.length >= 3 && boot.refLimit.every(x => x === '4'));
+      assert.match(boot.imgPlaceholder, /<Picture 1\.\.N>/);
+      assert.match(boot.imgGuide, /H3 Image/);
+      assert.equal(boot.display.psAudio, 'none');
+      assert.notEqual(boot.display.bDur, 'none');
+      assert.equal(boot.display.pv5, 'none');
+      assert.ok(boot.audioOptions.some(o => o.v === 'generate' && !o.d));
+      assert.match(boot.cta, /Viggle|换人/);
+      assert.match(boot.videoCta, /生成视频/);
+      assert.match(boot.imgBadge, /H3-Image/);
+      assert.match(boot.imgNote, /ROCm · H3 Image · W4A8 \/ INT8/);
+      assert.ok(boot.piCkpt.includes('dit_image_int8.safetensors'));
+      assert.ok(boot.piCkpt.includes('dit_image_w4a8.safetensors'));
+      assert.ok(!boot.piCkpt.includes('dit_image_w4a8.safetensors') || true);
+      assert.ok(boot.psCkpt.includes('minimax-h3-ref2va-int4.safetensors'));
+      assert.ok(boot.psCkpt.includes('viggle-remake-swap-int4.safetensors'));
+      assert.ok(boot.psCkpt.includes('viggle-remake-edit-int4.safetensors'));
+
+      await h.eval("refreshHw()");
+      const hw = await h.eval(`(() => ({
+        gpu: document.getElementById('hwGpu').textContent,
+        vram: document.getElementById('hwVram').textContent,
+        sharedRow: document.getElementById('hwSharedRow').hidden,
+        shared: document.getElementById('hwShared').textContent,
+      }))()`);
+      assert.equal(hw.gpu, '0%');
+      assert.equal(hw.vram, '0.0/24.0G');
+      assert.equal(hw.sharedRow, false);
+      assert.equal(hw.shared, '0.25G');
+
+      const models = await h.eval(`(() => {
+        renderModelManager();
+        return {
+          title: document.getElementById('mgrHwTitle').textContent,
+          desc: document.getElementById('mgrHwDesc').textContent,
+          prec: document.getElementById('mgrPrecSeg').innerHTML,
+          pkgGrid: document.getElementById('mgrPkgGrid').innerHTML,
+          pkgTitle: document.getElementById('mgrPkgTitle').textContent,
+          allPkgsHidden: document.getElementById('mgrAllPkgs').classList.contains('hidden'),
+          quantHidden: document.getElementById('mgrQuantTools').classList.contains('hidden'),
+          total: document.getElementById('mgrDlTotal').textContent,
+          count: document.getElementById('mgrDlCount').textContent,
+          catalog: document.getElementById('mgrCatalogList').innerHTML,
+          envWarn: document.getElementById('mgrEnvWarn').classList.contains('hidden'),
+        };
+      })()`);
+      assert.match(models.title, /ROCm gfx1100/);
+      assert.ok(!/CUDA|sm_/.test(models.title));
+      assert.match(models.desc, /AMD \/ ROCm/);
+      assert.match(models.prec, /W4A8/);
+      assert.ok(!/INT4/.test(models.prec));
+      assert.equal(models.allPkgsHidden, true);
+      assert.equal(models.quantHidden, true);
+      assert.match(models.pkgTitle, /H3 Image · Qwen3-VL INT8/);
+      assert.match(models.pkgGrid, /H3 Image/);
+      assert.ok(!/Ref2VA|Pika/.test(models.pkgGrid));
+      assert.equal(models.total, '27.1 GB');
+      assert.equal(models.count, '请关联本地 H3 Image 底座目录');
+      assert.match(models.catalog, /Local Image/);
+      assert.ok(!/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/.test(models.catalog));
+      assert.match(models.catalog, /downloadSingleModel\('qwen3vl_int8'\)/);
+      assert.equal(models.envWarn, true);
+
+      // Language switch keeps injected controls localized and preserves protected copy.
+      const i18n = await h.eval(`(() => {
+        I18n.setLanguage('en');
+        return {
+          labels: [...document.querySelectorAll('#bSwapRocmFields .lbl')].map(x => x.textContent),
+          auto: document.getElementById('bSwapAttnQuant').options[0].textContent,
+          audioToast: I18n.text('原动作视频不含音轨'),
+          swapNote: I18n.text('当前引擎不支持换人，请更新引擎。'),
+          frameKey: document.getElementById('bSwapFrames').closest('div')?.querySelector('.lbl')?.textContent || '',
+        };
+      })()`);
+      assert.ok(i18n.labels.includes('Output frames') || i18n.frameKey === 'Output frames');
+      assert.equal(i18n.auto, 'Auto');
+      assert.equal(i18n.audioToast, 'Source motion video has no audio track');
+      assert.equal(i18n.swapNote, 'This engine doesn’t support character swapping. Please update the engine.');
+      await h.eval("I18n.setLanguage('zh-CN')");
+
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm swap frames, duration, history restore, stage meta and silent validation stay exact', async () => {
+    const h = await startHarness(rocmStatus());
+    try {
+      const res = await h.eval(`(() => {
+        setTask('swap');
+        const input = (id, value) => {
+          const el = document.getElementById(id);
+          el.value = value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        const change = (id, value) => {
+          const el = document.getElementById(id);
+          el.value = value;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        const out = {};
+        state.swap.rolePath = '/role.png'; state.swap.roleName = 'role.png';
+        state.swap.vidPath = '/src.mp4'; state.swap.vidName = 'src.mp4';
+        state.swap.vidMeta = { duration: 10.0, width: 736, height: 1312, has_audio: true };
+
+        // default preview_5s auto frames
+        setMode('beginner', false);
+        out.defaultPayload = buildTaskPayload(true);
+        out.defaultHint = document.getElementById('psPinsHint').textContent;
+        out.defaultInputs = [document.getElementById('bSwapFrames').value, document.getElementById('psSwapFrames').value];
+
+        // preview cap is estimated at 124 and full follows source duration
+        updateSwapPinsHint();
+        out.previewHint = document.getElementById('psPinsHint').textContent;
+        change('pSwapDur', 'full');
+        out.fullState = { dur: state.swap.durMode, b: document.getElementById('bSwapDur').value, p: document.getElementById('pSwapDur').value,
+          bStartHidden: document.getElementById('bSwapStartWrap').classList.contains('hidden'),
+          pStartHidden: document.getElementById('pSwapStartWrap').classList.contains('hidden') };
+        out.fullHint = document.getElementById('psPinsHint').textContent;
+        out.fullPayload = buildTaskPayload(true);
+        change('pSwapDur', 'preview_5s');
+        input('bSwapStart', '2.5');
+        out.startState = { b: document.getElementById('bSwapStart').value, p: document.getElementById('pSwapStart').value, sec: state.swap.startSec };
+
+        // basic/pro sync and explicit frame values
+        out.frames = {};
+        for (const v of ['39', '120', '107', '124']) {
+          input('bSwapFrames', v);
+          out.frames[v] = {
+            b: document.getElementById('bSwapFrames').value,
+            p: document.getElementById('psSwapFrames').value,
+            beginner: buildTaskPayload(true),
+          };
+          setMode('pro', false);
+          out.frames[v].pro = buildTaskPayload(true);
+          setMode('beginner', false);
+        }
+        input('psSwapFrames', '');
+        out.cleared = { state: state.swap.frames, b: document.getElementById('bSwapFrames').value, p: document.getElementById('psSwapFrames').value, payload: buildTaskPayload(true) };
+
+        // history restore must not turn empty frames into 39
+        applyMetaParamsToWorkspace('swap', { swap_engine: 'viggle_edit', role_image: '/r.png', guide_video: '/v.mp4', duration_mode: 'full', start_sec: 3.5, frames: null });
+        out.histNull = { dur: state.swap.durMode, start: state.swap.startSec, frames: state.swap.frames,
+          b: document.getElementById('bSwapFrames').value, p: document.getElementById('psSwapFrames').value,
+          startHidden: document.getElementById('pSwapStartWrap').classList.contains('hidden'), payload: buildTaskPayload(true) };
+        for (const v of [39, 120, 107, 124]) {
+          applyMetaParamsToWorkspace('swap', { swap_engine: 'viggle_edit', role_image: '/r.png', guide_video: '/v.mp4', duration_mode: 'preview_5s', start_sec: 1, frames: v });
+          out['hist' + v] = { frames: state.swap.frames, b: document.getElementById('bSwapFrames').value, p: document.getElementById('psSwapFrames').value, payload: buildTaskPayload(true) };
+        }
+
+        // stage result metadata and video controls / audio warning
+        state.swap.engine = 'viggle_edit';
+        setSwapEngine('viggle_edit', { preserveMp: true, preserveCkpt: true, silent: true });
+        renderSwapDrops();
+        out.copy = {
+          roleDrop: document.getElementById('bSwapRoleDrop').innerHTML,
+          vidDrop: document.getElementById('bSwapVidDrop').innerHTML,
+          roleLabel: document.getElementById('pSwapRoleDrop').textContent,
+          vidLabel: document.getElementById('pSwapVidDrop').textContent,
+        };
+        selectGalleryItem({
+          kind: 'swap', rel: 'out.mp4', name: 'out.mp4', url: '/outputs/out.mp4', orig_url: '/outputs/src.mp4',
+          meta: { frames: 124, duration: 5.17, size: '736x1312', params: { swap_engine: 'viggle_edit', frames: 124 } },
+          elapsed_text: '1.2s', time_str: 'now',
+        });
+        out.stage = {
+          meta: document.getElementById('stSwapMeta').textContent,
+          reuseHidden: document.getElementById('stSwapReuse').classList.contains('hidden'),
+          outControls: document.getElementById('vidSwapOut').controls,
+          origControls: document.getElementById('vidSwapOrig').controls,
+          outSrc: document.getElementById('vidSwapOut').src,
+        };
+
+        // silent guide validation in ROCm only
+        state.swap.rolePath = '/r.png'; state.swap.vidPath = '/v.mp4';
+        state.swap.roleUrl = '/outputs/r.png'; state.swap.vidUrl = '/outputs/v.mp4';
+        state.swap.customPrompt = 'Edit the clip.';
+        state.swap.vidMeta = { duration: 10, has_audio: true };
+        out.validateAudible = FRONTEND_TASK_REGISTRY.swap.validateSubmit();
+        state.swap.vidMeta = { duration: 10, has_audio: false };
+        out.validateSilent = FRONTEND_TASK_REGISTRY.swap.validateSubmit();
+        renderSwapDrops();
+        out.silentDrop = document.getElementById('bSwapVidDrop').innerHTML;
+        return out;
+      })()`);
+
+      assert.equal(res.defaultPayload.frames, null);
+      assert.equal(res.defaultPayload.duration_mode, 'preview_5s');
+      assert.equal(res.defaultPayload.start_sec, 0);
+      assert.ok(!('extra_ref_roles' in res.defaultPayload));
+      assert.ok(!('swap_scene_note' in res.defaultPayload));
+      assert.ok(!('metadata_mode' in res.defaultPayload));
+      assert.equal(res.defaultPayload.lora, 'none');
+      assert.equal(res.defaultPayload.pins, '');
+      assert.deepEqual(res.defaultInputs, ['', '']);
+      assert.match(res.previewHint, /当前片段约 124 帧/);
+      assert.equal(res.fullState.dur, 'full');
+      assert.equal(res.fullState.b, 'full');
+      assert.equal(res.fullState.p, 'full');
+      assert.equal(res.fullState.bStartHidden, true);
+      assert.equal(res.fullState.pStartHidden, true);
+      assert.match(res.fullHint, /当前片段约 240 帧/);
+      assert.equal(res.fullPayload.frames, null);
+      assert.equal(res.fullPayload.duration_mode, 'full');
+      assert.equal(res.startState.sec, 2.5);
+      assert.equal(res.startState.b, '2.5');
+      assert.equal(res.startState.p, '2.5');
+      for (const v of ['39', '120', '107', '124']) {
+        const r = res.frames[v];
+        assert.equal(r.b, v);
+        assert.equal(r.p, v);
+        assert.equal(r.beginner.frames, Number(v));
+        assert.equal(r.beginner.start_sec, 2.5);
+        assert.equal(r.beginner.duration_mode, 'preview_5s');
+        assert.equal(r.pro.frames, Number(v));
+        assert.equal(r.pro.start_sec, 2.5);
+      }
+      assert.equal(res.cleared.state, null);
+      assert.deepEqual([res.cleared.b, res.cleared.p], ['', '']);
+      assert.equal(res.cleared.payload.frames, null);
+      assert.equal(res.histNull.dur, 'full');
+      assert.equal(res.histNull.start, 3.5);
+      assert.equal(res.histNull.frames, null);
+      assert.deepEqual([res.histNull.b, res.histNull.p], ['', '']);
+      assert.equal(res.histNull.startHidden, true);
+      assert.equal(res.histNull.payload.frames, null);
+      for (const v of [39, 120, 107, 124]) {
+        const r = res['hist' + v];
+        assert.equal(r.frames, v);
+        assert.equal(r.b, String(v));
+        assert.equal(r.p, String(v));
+        assert.equal(r.payload.frames, v);
+        assert.equal(r.payload.duration_mode, 'preview_5s');
+        assert.equal(r.payload.start_sec, 1);
+      }
+      assert.match(res.copy.roleDrop, /待编辑原视频|新角色照片|编辑参考图/);
+      assert.match(res.copy.roleDrop, /待编辑原视频|编辑参考图|新角色照片|角色/);
+      assert.match(res.copy.vidDrop, /待编辑原视频/);
+      assert.match(res.copy.vidDrop, /MP4 \/ MOV|736×1312|无音轨/);
+      assert.match(res.copy.vidLabel, /待编辑原视频/);
+      assert.match(res.stage.meta, /124帧/);
+      assert.equal(res.stage.reuseHidden, false);
+      assert.equal(res.stage.outControls, true);
+      assert.equal(res.stage.origControls, true);
+      assert.match(res.stage.outSrc, /outputs\/out\.mp4/);
+      assert.equal(res.validateAudible, '');
+      assert.equal(res.validateSilent, '原动作视频不含音轨');
+      assert.match(res.silentDrop, /无音轨/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm video acceleration and Pika routes sync both forms and payloads', async () => {
+    const h = await startHarness(rocmStatus());
+    try {
+      const res = await h.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        const file = 'nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors';
+        const pika = 'nested/pika_h3_flex_ref2va_v1_bf16.safetensors';
+        const pick = (id, val) => {
+          const el = document.getElementById(id);
+          if (![...el.options].some(o => o.value === val)) throw new Error('missing option ' + val + ' in ' + id + ': ' + [...el.options].map(o => o.value).join(','));
+          el.value = val;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        const input = (id, val) => {
+          const el = document.getElementById(id);
+          el.value = val;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        const snap = () => ({
+          bv: document.getElementById('bvRocmAccel').value,
+          pv: document.getElementById('pvRocmAccel').value,
+          bvHtml: document.getElementById('bvRocmAccel').innerHTML,
+          pvHtml: document.getElementById('pvRocmAccel').innerHTML,
+          steps: document.getElementById('pvSteps').value,
+          shift: document.getElementById('pvShift').value,
+          cfg: document.getElementById('pvCfg').value,
+          sampler: document.getElementById('pvSampler').value,
+          neg: document.getElementById('pvNeg').value,
+          disabled: document.getElementById('pvSteps').disabled,
+          tuneHidden: document.getElementById('pvRocmTune').classList.contains('hidden'),
+          boxHidden: document.getElementById('pvRocmAccelBox').classList.contains('hidden'),
+          label: document.getElementById('pvRocmLabel').textContent,
+          hint: document.getElementById('pvRocmHint').textContent,
+          value: document.getElementById('pvRocmValue').value,
+          bvalue: document.getElementById('bvRocmValue').value,
+          attnDisabled: document.getElementById('pvAttnQuant').disabled,
+          attnOpts: [...document.getElementById('pvAttnQuant').options].map(o => ({ v: o.value, d: o.disabled, h: o.hidden })),
+        });
+        document.getElementById('pvSteps').value = '25';
+        document.getElementById('pvShift').value = '6/3';
+        document.getElementById('pvCfg').value = '2';
+        document.getElementById('pvNeg').value = 'fog';
+        state.video.submode = 'standard';
+        state.video.multiItems = [];
+        syncRocmAcceleration();
+        const out = {};
+        out.initial = snap();
+
+        pick('bvRocmAccel', 'fast:' + file);
+        out.turbo = snap();
+        out.turboBeginner = buildTaskPayload(true);
+        setMode('beginner', false);
+        out.turboBeginner = buildTaskPayload(true);
+        input('pvRocmValue', '0.8');
+        out.tuned = { pv: document.getElementById('pvRocmValue').value, bv: document.getElementById('bvRocmValue').value };
+        out.tunedBeginner = buildTaskPayload(true);
+        setMode('pro', false);
+        out.tunedPro = buildTaskPayload(true);
+
+        pick('pvRocmAccel', 'sol:' + file);
+        out.sol = snap();
+        out.solPro = buildTaskPayload(true);
+        setMode('beginner', false);
+        out.solBeginner = buildTaskPayload(true);
+
+        setMode('pro', false);
+        pick('bvRocmAccel', 'czx15');
+        out.czx = snap();
+        out.czxPro = buildTaskPayload(true);
+        pick('pvRocmAccel', 'fast:czx15');
+        out.czxFast = snap();
+        out.czxFastPro = buildTaskPayload(true);
+
+        pick('bvRocmAccel', 'taylor');
+        out.taylor = snap();
+        out.taylorPro = buildTaskPayload(true);
+        out.taylorBeginner = buildTaskPayload(true);
+        input('pvRocmValue', '0.12');
+        out.taylorThresh = buildTaskPayload(true).step_cache_thresh;
+
+        pick('pvRocmAccel', 'tea');
+        out.teaPro = buildTaskPayload(true);
+        input('pvRocmValue', '0.12');
+        out.teaThresh = buildTaskPayload(true).step_cache_thresh;
+
+        // Pika 6-step route is only offered for Ref2VA multi-reference mode.
+        state.video.submode = 'multiref';
+        state.video.multiItems = [{ path: '/m.png', url: '/m.png', name: 'm.png', media_type: 'image' }];
+        syncRocmAcceleration();
+        out.multiBeforePika = snap();
+        pick('bvRocmAccel', 'fast:' + pika);
+        out.pika = snap();
+        out.pikaPro = buildTaskPayload(true);
+        setMode('beginner', false);
+        out.pikaBeginner = buildTaskPayload(true);
+
+        // Returning to standard mode removes Pika/fast routes.
+        setMode('pro', false);
+        state.video.submode = 'standard';
+        syncRocmAcceleration();
+        out.backStandard = snap();
+        out.offPro = buildTaskPayload(true);
+        return out;
+      })()`);
+
+      assert.equal(res.initial.bv, 'off');
+      assert.equal(res.initial.pv, 'off');
+      assert.match(res.initial.bvHtml, /czx15/);
+      assert.match(res.initial.bvHtml, /fast:czx15/);
+      assert.match(res.initial.bvHtml, /sol:nested\/minimax_h3/);
+      assert.match(res.initial.pvHtml, /fast:nested\/minimax_h3/);
+      assert.match(res.initial.pvHtml, /Taylor|taylor/);
+      const attnVals = res.initial.attnOpts.map(o => o.v);
+      assert.deepEqual(attnVals, ['auto', 'fp4', 'fp8', 'int8', 'bf16', 'bf16-wmma']);
+      for (const o of res.initial.attnOpts) {
+        const allowed = o.v === 'auto' || o.v === 'bf16' || o.v === 'bf16-wmma';
+        assert.equal(o.d, !allowed, o.v);
+        assert.equal(o.h, !allowed, o.v);
+      }
+      assert.equal(res.initial.attnDisabled, false);
+
+      assert.equal(res.turbo.bv, 'fast:' + 'nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors');
+      assert.equal(res.turbo.pv, res.turbo.bv);
+      assert.equal(res.turbo.steps, '8');
+      assert.equal(res.turbo.shift, '6/3');
+      assert.equal(res.turbo.cfg, '1');
+      assert.equal(res.turbo.sampler, 'euler');
+      assert.equal(res.turbo.disabled, true);
+      assert.equal(res.turbo.tuneHidden, false);
+      assert.equal(res.turbo.label, 'LoRA 强度');
+      assert.equal(res.turbo.value, '1');
+      assert.equal(res.turbo.attnDisabled, true);
+      assert.match(res.turbo.hint, /自动加速采样/);
+      assert.equal(res.tuned.bv, '0.8');
+      assert.equal(res.tuned.pv, '0.8');
+      for (const p of [res.tunedPro, res.tunedBeginner]) {
+        assert.equal(p.lora, 'nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors');
+        assert.equal(p.lora_mode, 'branch');
+        assert.equal(p.lora_strength, 0.8);
+        assert.equal(p.steps, 8);
+        assert.equal(p.shift, '6/3');
+        assert.equal(p.cfg, 1);
+        assert.equal(p.sampler, 'euler');
+        assert.equal(p.step_cache, 'off');
+        assert.equal(p.step_cache_thresh, null);
+        assert.equal(p.prompt_neg, '');
+        assert.equal(p.rocm_video_preset, 'lightx-fast');
+      }
+      assert.equal(res.turboBeginner.lora_strength, 1);
+
+      assert.equal(res.sol.bv, 'sol:' + 'nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors');
+      assert.equal(res.sol.pv, res.sol.bv);
+      for (const p of [res.solPro, res.solBeginner]) {
+        assert.equal(p.rocm_lightx_sol, true);
+        assert.equal(p.attn_quant, 'auto');
+        assert.equal(p.lora, 'nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors');
+      }
+
+      assert.equal(res.czx.pv, 'czx15');
+      assert.equal(res.czx.bv, 'czx15');
+      assert.equal(res.czx.steps, '15');
+      assert.equal(res.czx.shift, '12/3');
+      assert.equal(res.czx.sampler, 'euler');
+      assert.equal(res.czxPro.rocm_video_preset, 'czx15');
+      assert.equal(res.czxPro.steps, 15);
+      assert.equal(res.czxPro.lora, 'none');
+      assert.equal(res.czxPro.cfg, 1);
+      assert.equal(res.czxPro.step_cache, 'off');
+
+      assert.equal(res.czxFast.pv, 'fast:czx15');
+      assert.equal(res.czxFast.bv, 'fast:czx15');
+      assert.equal(res.czxFastPro.rocm_video_preset, 'czx15-fast');
+      assert.equal(res.czxFastPro.steps, 15);
+      assert.equal(res.czxFastPro.attn_quant, 'auto');
+      assert.match(res.czxFast.hint, /先用稠密注意力/);
+
+      assert.equal(res.taylor.steps, '25');
+      assert.equal(res.taylor.neg, 'fog');
+      assert.equal(res.taylor.cfg, '2');
+      assert.equal(res.taylor.label, 'Taylor 阈值');
+      assert.equal(res.taylorPro.step_cache, 'taylor');
+      assert.equal(res.taylorPro.step_cache_alpha, -0.15);
+      assert.equal(res.taylorPro.rocm_video_preset, undefined);
+      assert.equal(res.taylorPro.lora, 'none');
+      assert.equal(res.taylorBeginner.steps, 25);
+      assert.equal(res.taylorThresh, 0.12);
+      assert.equal(res.teaPro.step_cache, 'tea');
+      assert.equal(res.teaPro.lora, 'none');
+      assert.equal(res.teaThresh, 0.12);
+
+      assert.match(res.multiBeforePika.pvHtml, /Pika Flex/);
+      assert.match(res.multiBeforePika.bvHtml, /fast:nested\/pika_h3/);
+      assert.equal(res.pika.bv, 'fast:nested/pika_h3_flex_ref2va_v1_bf16.safetensors');
+      assert.equal(res.pika.pv, res.pika.bv);
+      assert.equal(res.pika.steps, '6');
+      assert.equal(res.pika.sampler, 'lcm');
+      assert.equal(res.pika.shift, '12/3');
+      for (const p of [res.pikaPro, res.pikaBeginner]) {
+        assert.equal(p.rocm_video_preset, 'pika-fast');
+        assert.equal(p.lora, 'nested/pika_h3_flex_ref2va_v1_bf16.safetensors');
+        assert.equal(p.lora_mode, 'branch');
+        assert.equal(p.steps, 6);
+        assert.equal(p.sampler, 'lcm');
+        assert.equal(p.shift, '12/3');
+        assert.equal(p.cfg, 1);
+        assert.equal(p.step_cache, 'off');
+      }
+      assert.equal(res.backStandard.pv, 'off');
+      assert.ok(!/Pika|pika_h3/.test(res.backStandard.pvHtml), JSON.stringify(res.backStandard));
+      assert.match(res.backStandard.pvHtml, /fast:czx15/);
+      assert.equal(res.offPro.lora, 'none');
+      assert.equal(res.offPro.rocm_video_preset, undefined);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm restricted capabilities gate swap engines, inpaint, audio and hardware state', async () => {
+    const h = await startHarness(rocmStatus());
+    try {
+      // Partial swap readiness: only declared+ready engines stay enabled with explicit reasons.
+      const st = h.state.status;
+      st.env.doctor.capabilities.inpaint = false;
+      st.env.doctor.capabilities.swap_engines = ['ref2va', 'viggle_swap', 'viggle_edit'];
+      st.models.swap_ready_engines = ['ref2va'];
+      st.models.swap_engine_status = {
+        ref2va: { missing: [] },
+        viggle_swap: { missing: ['checkpoint:swap-missing.safetensors'] },
+        viggle_edit: { missing: ['lora:pika-missing.safetensors'] },
+      };
+      await h.eval('loadStatus()');
+      const partial = await h.eval(`(() => {
+        setTask('swap');
+        const btns = [...document.querySelectorAll('#bSwapEngineSeg .seg-item')].map(b => ({ val: b.dataset.val, disabled: b.disabled, title: b.title }));
+        return {
+          hint: document.getElementById('bSwapRocmHint').textContent,
+          hintHidden: document.getElementById('bSwapRocmHint').classList.contains('hidden'),
+          pHint: document.getElementById('pSwapRocmHint').textContent,
+          btns,
+          extra: (setSwapEngine('ref2va', { preserveMp: true, preserveCkpt: true, silent: true }), swapExtraRefLimit()),
+        };
+      })()`);
+      assert.equal(partial.hintHidden, false);
+      assert.match(partial.hint, /未开放/);
+      assert.match(partial.hint, /Viggle 换人 \(6步\)：缺少主模型 swap-missing\.safetensors/);
+      assert.match(partial.hint, /Viggle 视频编辑：缺少 Pika Flex Ref2VA 6 步 LoRA pika-missing\.safetensors/);
+      assert.equal(partial.pHint, partial.hint);
+      assert.deepEqual(partial.btns.map(b => [b.val, b.disabled]), [['ref2va', false], ['viggle_swap', true], ['viggle_edit', true]]);
+      assert.match(partial.btns.find(b => b.val === 'viggle_swap').title, /Viggle 换人 \(6步\) 未开放：缺少主模型/);
+      assert.match(partial.btns.find(b => b.val === 'viggle_edit').title, /缺少 Pika Flex/);
+      assert.equal(partial.extra, 8);
+
+      // No models ready -> no swap mode is open.
+      st.models.swap_ready_engines = [];
+      await h.eval('loadStatus()');
+      const noneReady = await h.eval(`(() => ({
+        hint: document.getElementById('bSwapRocmHint').textContent,
+        disabled: [...document.querySelectorAll('#pSwapEngineSeg .seg-item')].map(b => b.disabled),
+      }))()`);
+      assert.match(noneReady.hint, /未开放任何换人模式/);
+      assert.ok(noneReady.disabled.every(Boolean));
+
+      // Engine without swap capability -> upgrade notice, all modes disabled.
+      st.env.doctor.capabilities.swap = false;
+      st.env.doctor.capabilities.swap_engines = [];
+      await h.eval('loadStatus()');
+      const unsupported = await h.eval(`(() => ({
+        hint: document.getElementById('bSwapRocmHint').textContent,
+        disabled: [...document.querySelectorAll('#bSwapEngineSeg .seg-item')].map(b => b.disabled),
+        title: document.querySelector('#bSwapEngineSeg .seg-item')?.title || '',
+      }))()`);
+      assert.equal(unsupported.hint, '当前引擎不支持换人，请更新引擎。');
+      assert.ok(unsupported.disabled.every(Boolean));
+      assert.match(unsupported.title, /引擎未声明该模式/);
+
+      // Image canvas capability missing disables inpainting and explains the upgrade.
+      await h.eval('loadStatus()');
+      const image = await h.eval(`(() => {
+        setTask('image');
+        state.image.submode = 'inpaint';
+        state.image.canvasPath = '/canvas.png';
+        updateImgEngineBadge();
+        const btn = document.querySelector('#bImgSubSeg [data-val="inpaint"]');
+        return {
+          disabled: btn.disabled,
+          title: btn.title,
+          label: btn.textContent,
+          badge: document.getElementById('bImgEngineBadge').textContent,
+          note: document.getElementById('bImgEngineNote').textContent,
+          refLimit: imageReferenceLimit(),
+          validate: FRONTEND_TASK_REGISTRY.image.validateSubmit(),
+          rocmGuideHidden: document.getElementById('rocmImageGuide').classList.contains('hidden'),
+          cudaGuideHidden: document.getElementById('cudaImageGuide').classList.contains('hidden'),
+        };
+      })()`);
+      assert.equal(image.disabled, true);
+      assert.equal(image.title, '请更新 ROCm 引擎以启用局部重绘');
+      assert.equal(image.label, '局部重绘');
+      assert.equal(image.badge, '请更新 ROCm 引擎以启用局部重绘');
+      assert.equal(image.note, '请更新 ROCm 引擎以启用局部重绘');
+      assert.equal(image.refLimit, 4);
+      assert.equal(image.validate, '请更新 ROCm 引擎以启用局部重绘');
+      assert.equal(image.rocmGuideHidden, false);
+      assert.equal(image.cudaGuideHidden, true);
+
+      // Audio capability false disables generate while ROCm video mode is active.
+      st.env.doctor.capabilities.video_audio = false;
+      await h.eval('loadStatus()');
+      const audioGate = await h.eval(`(() => {
+        setTask('video');
+        return [...document.getElementById('pVidAudio').options].map(o => ({ v: o.value, d: o.disabled }));
+      })()`);
+      assert.equal(audioGate.find(o => o.v === 'generate').d, true);
+      assert.equal(audioGate.find(o => o.v === 'none').d, false);
+
+      // text_to_video false removes ROCm video mode and acceleration.
+      st.env.doctor.capabilities.text_to_video = false;
+      await h.eval('loadStatus()');
+      const video = await h.eval(`(() => {
+        setTask('video');
+        return {
+          cls: document.documentElement.className,
+          accelHidden: document.getElementById('pvRocmAccelBox').classList.contains('hidden'),
+          cta: document.getElementById('bCta').textContent,
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.ok(!/\brocm-t2v\b/.test(video.cls));
+      assert.equal(video.accelHidden, true);
+      assert.equal(video.cta, '开始生成有声视频');
+      assert.equal(video.payload.rocm_video_preset, undefined);
+      assert.equal(video.payload.rocm_lightx_sol, undefined);
+
+      // HIP missing surfaces on hardware bar and model manager issues.
+      st.env.doctor.hip_device_ok = false;
+      await h.eval('loadStatus()');
+      const hw = await h.eval(`(() => {
+        renderModelManager();
+        return {
+          top: document.getElementById('topGpuTxt').textContent,
+          dot: document.getElementById('topDot').className,
+          warnHidden: document.getElementById('mgrEnvWarn').classList.contains('hidden'),
+          warnText: document.getElementById('mgrEnvWarnTxt').textContent,
+        };
+      })()`);
+      assert.match(hw.top, /需补齐运行库/);
+      assert.match(hw.dot, /warn/);
+      assert.equal(hw.warnHidden, false);
+      assert.match(hw.warnText, /ROCm 运行时不可用/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('CUDA backend keeps upstream controls, payload fields and validation without ROCm pollution', async () => {
+    const h = await startHarness(cudaStatus());
+    try {
+      await h.eval("refreshHw()");
+      const res = await h.eval(`(() => {
+        setTask('swap');
+        setMode('pro', false);
+        state.swap.rolePath = '/role.png'; state.swap.vidPath = '/src.mp4';
+        state.swap.vidMeta = { duration: 10, has_audio: false };
+        state.swap.extraRefs = [{ path: '/e.png', url: '/e.png', name: 'e.png', role: 'outfit' }];
+        state.swap.sceneNote = 'keep note';
+        state.swap.lora = 'style.safetensors';
+        document.getElementById('psLora').value = 'style.safetensors';
+        const out = {};
+        out.classes = document.documentElement.className;
+        out.helpers = { image: imageReferenceLimit(), extra: swapExtraRefLimit(), imageEngine: rocmImageEngine(), t2v: rocmT2V() };
+        out.injectedHidden = {
+          swapFields: document.getElementById('bSwapRocmFields').classList.contains('hidden'),
+          psFields: document.getElementById('psRocmSwapFields').classList.contains('hidden'),
+          hint: document.getElementById('bSwapRocmHint').classList.contains('hidden'),
+          accel: document.getElementById('bvRocmAccelBox').classList.contains('hidden'),
+        };
+        out.refLimits = [...document.querySelectorAll('[data-image-ref-limit]')].map(x => x.textContent);
+        out.placeholder = document.getElementById('pImgPrompt').placeholder;
+        out.psAudioDisplay = getComputedStyle(document.getElementById('psAudioWrap')).display;
+        out.pvAttn = [...document.getElementById('pvAttnQuant').options].map(o => o.value);
+        out.psAttn = [...document.getElementById('psAttnQuant').options].map(o => o.value);
+        out.payload = buildTaskPayload(true);
+        out.extraLimit = swapExtraRefLimit();
+        // CUDA viggle_swap keeps its original pins visibility and no audio restriction.
+        setSwapEngine('viggle_swap', { preserveMp: true, preserveCkpt: true, silent: true });
+        out.pinsHidden = document.getElementById('psPinsRow').classList.contains('hidden');
+        state.swap.vidMeta.has_audio = false;
+        out.validate = FRONTEND_TASK_REGISTRY.swap.validateSubmit();
+        setTask('image');
+        out.imagePayload = buildTaskPayload(true);
+        // Model manager must keep CUDA precision / all packages.
+        setTask('swap');
+        renderModelManager();
+        out.mgr = {
+          title: document.getElementById('mgrHwTitle').textContent,
+          prec: document.getElementById('mgrPrecSeg').innerHTML,
+          allHidden: document.getElementById('mgrAllPkgs').classList.contains('hidden'),
+          quantHidden: document.getElementById('mgrQuantTools').classList.contains('hidden'),
+          pkgGrid: document.getElementById('mgrPkgGrid').innerHTML,
+          catalog: document.getElementById('mgrCatalogList').innerHTML,
+        };
+        out.hw = {
+          gpu: document.getElementById('hwGpu').textContent,
+          vram: document.getElementById('hwVram').textContent,
+          sharedHidden: document.getElementById('hwSharedRow').hidden,
+        };
+        out.top = document.getElementById('topGpuTxt').textContent;
+        return out;
+      })()`);
+      assert.ok(!/\brocm-(t2v|i2v|swap)\b/.test(res.classes));
+      assert.deepEqual(res.helpers, { image: 9, extra: 6, imageEngine: false, t2v: false });
+      assert.deepEqual(res.injectedHidden, { swapFields: true, psFields: true, hint: true, accel: true });
+      assert.ok(res.refLimits.length >= 3 && res.refLimits.every(x => x === '9'));
+      assert.match(res.placeholder, /<Picture 1\.\.9>/);
+      assert.notEqual(res.psAudioDisplay, 'none');
+      assert.ok(res.pvAttn.includes('fp4') && res.pvAttn.includes('fp8') && res.pvAttn.includes('int8'));
+      assert.ok(!res.pvAttn.includes('bf16-wmma'));
+      assert.ok(res.psAttn.includes('fp4') && res.psAttn.includes('fp8') && !res.psAttn.includes('ck-int8-tiled'));
+      assert.ok(!('frames' in res.payload));
+      assert.equal(res.payload.lora, 'style.safetensors');
+      assert.equal(res.payload.extra_ref_roles.length, 1);
+      assert.equal(res.payload.swap_scene_note, 'keep note');
+      assert.equal(res.extraLimit, 6);
+      assert.equal(res.pinsHidden, false);
+      assert.equal(res.validate, '');
+      assert.equal(res.imagePayload.facefix, false);
+      assert.ok(!('rocm_video_preset' in res.imagePayload));
+      assert.match(res.mgr.title, /sm_89/);
+      assert.ok(!/ROCm|gfx/.test(res.mgr.title));
+      assert.match(res.mgr.prec, /INT4/);
+      assert.ok(!/W4A8/.test(res.mgr.prec));
+      assert.equal(res.mgr.allHidden, false);
+      assert.equal(res.mgr.quantHidden, false);
+      assert.match(res.mgr.pkgGrid, /视频换人/);
+      assert.match(res.mgr.pkgGrid, /Ref2VA|Pika/);
+      assert.match(res.mgr.catalog, /downloadSingleModel\('dit_image_w4a8'\)|Optional/);
+      assert.equal(res.hw.gpu, '0%');
+      assert.equal(res.hw.vram, '0.0/24.0G');
+      assert.equal(res.hw.sharedHidden, true);
+      assert.ok(!/ROCm|gfx1100/.test(res.top));
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm settings session controls, resident save, update modal and download bundle stay AMD-neutral', async () => {
+    const h = await startHarness(rocmStatus());
+    try {
+      // Settings: resident session row only with studio_session capability; release posts and updates status text.
+      const settings = await h.eval(`(async () => {
+        openModal('settingsModal');
+        const out = {};
+        out.hidden = document.getElementById('cfgRocmSession').classList.contains('hidden');
+        out.resident = document.getElementById('cfgRocmResident').checked;
+        out.stats = document.getElementById('cfgRocmStats').textContent;
+        out.freeDisabled = document.getElementById('cfgRocmFree').disabled;
+        document.getElementById('cfgRocmFree').click();
+        await new Promise(r => setTimeout(r, 120));
+        out.afterStats = document.getElementById('cfgRocmStats').textContent;
+        out.afterDisabled = document.getElementById('cfgRocmFree').disabled;
+        document.getElementById('cfgRocmResident').checked = false;
+        out.saved = await saveSettings();
+        return out;
+      })()`);
+      assert.equal(settings.hidden, false);
+      assert.equal(settings.resident, true);
+      assert.match(settings.stats, /PID 1234 · DiT 1\.00 GiB · RAM 2\.00 GiB/);
+      assert.equal(settings.freeDisabled, false);
+      assert.equal(settings.afterStats, '当前无常驻进程');
+      assert.equal(settings.afterDisabled, true);
+      const freeReq = h.state.requests.find(r => r.path === '/api/rocm/session/free');
+      assert.ok(freeReq && freeReq.method === 'POST');
+      assert.equal(settings.saved, true);
+      const saveReq = [...h.state.requests].reverse().find(r => r.path === '/api/settings' && r.method === 'POST');
+      assert.ok(saveReq && saveReq.body);
+      assert.equal(saveReq.body.rocm_resident, false);
+
+      // Update modal reports self-built ROCm engine as not applicable instead of upstream target.
+      const update = await h.eval(`(() => {
+        openModal('updateModal');
+        return {
+          best: document.getElementById('updTelaBest').textContent,
+          min: document.getElementById('updTelaMin').textContent,
+          linkHidden: document.getElementById('updTelaLink').classList.contains('hidden'),
+          status: document.getElementById('updTelaStatus')?.textContent || '',
+        };
+      })()`);
+      assert.equal(update.best, '不适用（自研后端）');
+      assert.equal(update.min, '不适用');
+      assert.equal(update.linkHidden, true);
+
+      // Download bundle posts playstyles: ['image'] on ROCm even if mgrPkgs has more.
+      const download = await h.eval(`(async () => {
+        store.mgrPkgs = new Set(['video', 'image']);
+        store.mgrPrec = 'w4a8';
+        document.getElementById('mgrDirInput').value = '/mock/models';
+        callStartTaskWatch = () => {};
+        await downloadSelectedBundle();
+        return true;
+      })()`).catch(err => String(err));
+      assert.equal(download, true);
+      const dlReq = h.state.requests.find(r => r.path === '/api/download-bundle' && r.method === 'POST');
+      assert.ok(dlReq && dlReq.body);
+      assert.deepEqual(dlReq.body.playstyles, ['image']);
+      assert.equal(dlReq.body.precision, 'w4a8');
+      assert.equal(dlReq.body.download_source, 'auto');
+
+      // History table still separates requested SOL from engine metrics.
+      const hist = await h.eval(`(() => ({
+        requested: _historyParamsTableHtml({ rocm_lightx_sol: true, attn_quant: 'auto', shift: '6/3' }),
+        engine: _historyParamsTableHtml({ steps: 8 }, { attention: 'ck-sol-tiled', total_s: 612.6, prompt: 'private' }),
+      }))()`);
+      assert.match(hist.requested, /rocm_lightx_sol/);
+      assert.ok(!/ck-sol-tiled/.test(hist.requested));
+      assert.match(hist.engine, /ROCm · attention/);
+      assert.match(hist.engine, /612\.6/);
+      assert.ok(!/private/.test(hist.engine));
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+}

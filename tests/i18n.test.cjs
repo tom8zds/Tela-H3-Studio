@@ -939,6 +939,27 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
   assert.ok(!getEl('hwDock').classList.contains('collapsed'));
   assert.equal(getEl('hwDockArrow').textContent,'›');
 
+  const savedFetch=f.context.fetch;
+  const amd={ok:true,vendor:'amd',name:'Radeon',util:null,mem_used_gb:null,mem_total_gb:16,mem_shared_gb:null};
+  f.context.fetch=async()=>({ok:true,json:async()=>({ok:true,gpu:amd})});
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwGpu').textContent,'--');
+  assert.equal(getEl('hwDockMini').textContent,'--');
+  assert.equal(getEl('hwVram').textContent,'--/16.0G');
+  assert.equal(getEl('hwSharedRow').hidden,false);
+  assert.equal(getEl('hwShared').textContent,'--');
+  Object.assign(amd,{util:0,mem_used_gb:0,mem_shared_gb:0.25});
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwGpu').textContent,'0%');
+  assert.equal(getEl('hwVram').textContent,'0.0/16.0G');
+  assert.equal(getEl('hwShared').textContent,'0.25G');
+  amd.mem_used_gb=12;
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwVramBar').style.width,'75.0%');
+  f.context.fetch=savedFetch;
+  await vm.runInContext('refreshHw()',f.context);
+  assert.equal(getEl('hwSharedRow').hidden,true);
+
   // A2: logPanel auto-collapses on non-error completion
   getEl('logPanel').classList.remove('hidden');
   vm.runInContext("startTaskWatch(false);",f.context);
@@ -1420,4 +1441,469 @@ test('v0.5.21 extend/dub submodes, guidance/slg/residency/metadata Pro/Beginner 
   assert.equal(vm.runInContext("state.video.extendSoft",f.context),true);
   assert.equal(getEl('pvGuidance').value,'zero-star');
   assert.equal(getEl('pvRefinerRes').value,'host');
+});
+
+test('ROCm swap labels, complete hints and audio toast use localized copy',async()=>{
+  const f=await fixture('en');
+  assert.equal(f.i18n.text('输出帧数'),'Output frames');
+  assert.equal(f.i18n.text('注意力精度'),'Attention precision');
+  assert.equal(f.i18n.text('自动'),'Auto');
+  assert.equal(f.i18n.text('原动作视频不含音轨'),'Source motion video has no audio track');
+  assert.equal(f.i18n.text('当前引擎不支持换人，请更新引擎。'),
+    "This engine doesn’t support character swapping. Please update the engine.");
+  const en=JSON.parse(read('studio/static/locales/en.json'));
+  assert.equal(Object.hasOwn(en,'需要'),false);
+  assert.equal(Object.hasOwn(en,'请上传包含音轨的有声视频'),false);
+});
+
+test('ROCm model manager stays on the H3 Image bundle without CUDA assumptions',async()=>{
+  const f=await fixture(); const forms=new Map();
+  const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
+  const getEl=id=>{
+    if(!forms.has(id)) forms.set(id,{id,value:'',checked:false,open:false,innerHTML:'',textContent:'',title:'',options:[],selectedOptions:[],dataset:{},style:{},childNodes:[],children:[],classList:makeCls(),
+      querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},after(){},appendChild(){},getAttribute:()=>'',setAttribute(){}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=getEl;
+  f.context.document.querySelector=()=>null;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.setTimeout=()=>{}; f.context.clearTimeout=()=>{};
+  f.context.I18n=f.i18n;
+  vm.runInContext(readFrontendScript(),f.context);
+  vm.runInContext(`
+    appStatus={version:'0.5.3',config:{models_dir:'/models',model_download_source:'auto'},
+      env:{ram_total_gb:64,ram_avail_gb:40,commit_total_gb:80,commit_avail_gb:50,ffmpeg_ok:true,cublas_ok:false,
+        doctor:{backend:'rocm',gpu_arch:'gfx1100',cc_supported:true,vram_total_gb:16,
+          capabilities:{dit_quant:['w4a8','int8']}}},
+      models:{catalog:[
+        {id:'dit_image_w4a8',name:'Local Image',filename:'image.safetensors',installed:false,size_gb:11.7},
+        {id:'image_vae_2d',name:'Image VAE',installed:true,size_gb:1},
+        {id:'qwen3vl_int8',name:'Qwen INT8',installed:false,size_gb:27.1}
+      ]}};
+    renderModelManager();
+  `,f.context);
+  assert.equal(vm.runInContext('imageReferenceLimit()',f.context),4);
+  assert.match(forms.get('mgrHwTitle').textContent,/ROCm gfx1100/);
+  assert.doesNotMatch(forms.get('mgrHwTitle').textContent,/CUDA|sm_/);
+  assert.match(forms.get('mgrPrecSeg').innerHTML,/W4A8/);
+  assert.doesNotMatch(forms.get('mgrPrecSeg').innerHTML,/INT4/);
+  assert.ok(forms.get('mgrQuantTools').classList.contains('hidden'));
+  assert.equal(forms.get('mgrAllPkgs').classList.contains('hidden'),true);
+  assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
+  vm.runInContext(`appStatus.env.driver={backend:'rocm',driver_ok:false}; renderModelManager();`,f.context);
+  assert.ok(!forms.get('mgrEnvWarn').classList.contains('hidden'));
+  vm.runInContext(`appStatus.env.driver.driver_ok=true; renderModelManager();`,f.context);
+  assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
+  assert.match(forms.get('mgrPkgGrid').innerHTML,/H3 Image/);
+  assert.doesNotMatch(forms.get('mgrPkgGrid').innerHTML,/Ref2VA|Pika/);
+  assert.equal(forms.get('mgrDlTotal').textContent,'27.1 GB');
+  assert.equal(forms.get('mgrDlCount').textContent,'请关联本地 H3 Image 底座目录');
+  const amdHtml=forms.get('mgrCatalogList').innerHTML;
+  assert.match(amdHtml,/Local Image/);
+  assert.doesNotMatch(amdHtml,/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/);
+  assert.match(amdHtml,/downloadSingleModel\('qwen3vl_int8'\)/);
+});
+
+test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match settings',async()=>{
+  const f=await fixture(); const forms=new Map(); const buttons=[{},{}];
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{id,value:'auto',checked:true,innerHTML:'',textContent:'',placeholder:'',options:[],selectedOptions:[],dataset:{},style:{},classList:{toggle(){},add(){},remove(){},contains(){return false;}},querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},getAttribute:()=>'',setAttribute(){}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.documentElement={classList:{toggle(){},add(){},remove(){}}};
+  f.context.document.querySelector=()=>null;
+  f.context.document.querySelectorAll=s=>s.includes('data-val="inpaint"')?buttons:[];
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(readFrontendScript());
+  run(`task='image'; state.image.submode='inpaint'; schedulePreview=()=>{};
+    appStatus={env:{doctor:{backend:'rocm',capabilities:{inpaint:true,dit_quant:['int8']}}},
+      models:{available_dit:[{role:'image',precision:'int8'},{role:'image',precision:'w4a8'},{role:'ref2va',precision:'int8'}]}};
+    Object.assign(state.image,{submode:'inpaint',canvasPath:'底图.png',maskPath:'遮罩.png',maskGrow:4,
+      maskFeather:8,maskInvert:true,diffDiffusion:'on',denoise:0.75,facefix:true,colorMatch:'reinhard',lora:'none'});
+    updateImgEngineBadge(); syncInpaintField('image','facefix',true);`);
+  assert.equal(run('rocmImageModels().length'),1);
+  assert.ok(buttons.every(b=>!b.disabled && !b.textContent.includes('FaceFix')));
+  for(const prefix of ['b','p']) {
+    assert.match(get(prefix+'ImgEngineBadge').textContent,/H3 Image/);
+    assert.equal(get(prefix+'iFacefix').checked,false);
+    assert.equal(get(prefix+'iFacefix').disabled,true);
+  }
+  for(const id of ['bImgColorMatch','piColorMatch']) {
+    assert.equal(get(id).value,'off'); assert.equal(get(id).disabled,true);
+  }
+  for(const ui of ['beginner','pro']) {
+    const p=run(`mode='${ui}'; buildTaskPayload(true)`);
+    assert.equal(p.facefix,false); assert.equal(p.color_match,'off'); assert.equal(p.lora,'none');
+    assert.equal(p.canvas_path,'底图.png'); assert.equal(p.mask_path,'遮罩.png');
+    assert.equal(p.mask_invert,true); assert.equal(p.mask_grow,4); assert.equal(p.mask_feather,8);
+    assert.equal(p.diff_diffusion,'on'); assert.equal(p.denoise,0.75);
+  }
+  run(`state.image.submode='standard'; updateImgEngineBadge()`);
+  assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
+  assert.equal(run('buildTaskPayload(true).mask_path'),'');
+  assert.equal(get('piColorMatch').disabled,false);
+  run(`state.image.submode='inpaint'; delete appStatus.env.doctor.capabilities.inpaint; updateImgEngineBadge()`);
+  assert.ok(buttons.every(b=>b.disabled));
+  assert.doesNotMatch(get('bImgEngineBadge').textContent,/Pika/);
+  run(`appStatus.env.doctor.backend='cuda'; updateImgEngineBadge(); syncInpaintField('image','facefix',true)`);
+  assert.match(get('pImgEngineBadge').textContent,/Ref2VA/);
+  assert.equal(get('piFacefix').disabled,false);
+  assert.equal(run('buildTaskPayload(true).facefix'),true);
+  assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
+});
+
+test('ROCm swap restores duration and start controls without implicit 39 frames',async()=>{
+  const f=await fixture(), forms=new Map();
+  const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{id,value:'',checked:false,textContent:'',innerHTML:'',placeholder:'',title:'',disabled:false,options:[],selectedOptions:[],dataset:{},style:{},classList:makeCls(),
+      querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},getAttribute:()=>'',setAttribute(){},removeAttribute(){}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.documentElement={classList:makeCls()};
+  f.context.document.querySelector=()=>({after(){},classList:makeCls(),dataset:{}});
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.setTimeout=()=>1; f.context.clearTimeout=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(readFrontendScript());
+  run(`task='swap';
+    ['renderSwapDrops','renderSwapExtraList','refreshCompatibilitySelects','renderExtraLoras','renderRefmodLists','syncLatentUpscale','syncSparkReblockReuse','syncChainedUpscale','syncControlField','renderDialList','schedulePreview','updateSwapCustomPreview','_refreshChainedUpscaleUi','refreshOom','updateCli','setSwapCharType'].forEach(n=>{ globalThis[n]=()=>{}; });
+    appStatus={env:{doctor:{backend:'rocm',capabilities:{swap:true,swap_engines:['viggle_swap'],swap_cli:'remake-swap',swap_attention:['ck-int8-tiled']}}}};
+    setRocmSwapControls(true);`);
+
+  // Restored original controls stay visible in ROCm mode; injected frame inputs stay auto by default.
+  const css=read('studio/static/css/components.css');
+  const html=read('studio/static/index.html');
+  const schema=read('studio/static/js/core/store-schema.js');
+  assert.ok(!css.includes('.rocm-swap #bSwapDurWrap'));
+  assert.ok(!css.includes('.rocm-swap #pSwapDurWrap'));
+  assert.ok(!css.includes('.rocm-swap #pSwapExtraWrap'));
+  assert.ok(!html.includes('id="bSwapFrames" value="39"'));
+  assert.ok(!html.includes('id="psSwapFrames" value="39"'));
+  assert.ok(html.includes('<option value="preview_5s">先试 5 秒（推荐）</option>'));
+  assert.ok(html.includes('<option value="full">完整原视频（不限时长）</option>'));
+  assert.ok(schema.includes('id="bSwapFrames" value="" placeholder="自动"'));
+  assert.ok(schema.includes('id="psSwapFrames" value="" placeholder="自动"'));
+  assert.ok(schema.includes('<div class="lbl">输出帧数</div>'));
+  assert.ok(schema.includes('<div class="lbl">注意力精度</div>'));
+
+  // Normal default is auto (null), never the legacy implicit 39.
+  assert.equal(run('state.swap.frames'), null);
+  assert.equal(get('bSwapFrames').value, '');
+  assert.equal(get('psSwapFrames').value, '');
+  assert.equal(run('state.swap.durMode'), 'preview_5s');
+  assert.equal(run('state.swap.startSec'), 0);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.frames,null,ui);
+    assert.equal(p.duration_mode,'preview_5s',ui);
+    assert.equal(p.start_sec,0,ui);
+  }
+
+  // Duration and start sync both panels and hide/show the start row together.
+  run("syncSwapField('dur','full')");
+  assert.equal(get('bSwapDur').value,'full');
+  assert.equal(get('pSwapDur').value,'full');
+  assert.equal(get('bSwapStartWrap').classList.contains('hidden'),true);
+  assert.equal(get('pSwapStartWrap').classList.contains('hidden'),true);
+  run("syncSwapField('dur','preview_5s');syncSwapField('start',2.5)");
+  assert.equal(get('bSwapStartWrap').classList.contains('hidden'),false);
+  assert.equal(get('pSwapStartWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapStart').value,2.5);
+  assert.equal(get('pSwapStart').value,2.5);
+  const moved=run("task='swap';buildTaskPayload(true)");
+  assert.equal(moved.duration_mode,'preview_5s');
+  assert.equal(moved.start_sec,2.5);
+
+  // Manual frames are explicit; clearing returns to auto; old API value 39 stays valid.
+  run("syncSwapField('frames','39')");
+  assert.equal(get('bSwapFrames').value,'39');
+  assert.equal(get('psSwapFrames').value,'39');
+  for(const ui of ['beginner','pro']) {
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.frames,39,ui);
+    assert.equal(p.start_sec,2.5,ui);
+  }
+  run("syncSwapField('frames','120')");
+  assert.equal(run("buildTaskPayload(true).frames"),120);
+  run("syncSwapField('frames','107')");
+  assert.equal(run("buildTaskPayload(true).frames"),107);
+  run("syncSwapField('frames','124')");
+  assert.equal(run("buildTaskPayload(true).frames"),124);
+  run("syncSwapField('frames','')");
+  assert.equal(run('state.swap.frames'),null);
+  assert.equal(get('bSwapFrames').value,'');
+  assert.equal(get('psSwapFrames').value,'');
+  assert.equal(run("buildTaskPayload(true).frames"),null);
+
+  // ROCm upload uses the same start-second boundary rules as the original page.
+  run("syncSwapField('start',4.0);applyUploadedFile('swapVid',{path:'/v5.mp4',url:'/u/v5.mp4',orig_name:'v5.mp4',meta:{duration:5.0}});");
+  assert.equal(run('state.swap.startSec'),0);
+  run("syncSwapField('start',8.0);applyUploadedFile('swapVid',{path:'/v10.mp4',url:'/u/v10.mp4',orig_name:'v10.mp4',meta:{duration:10.0}});");
+  assert.equal(run('state.swap.startSec'),4.5);
+
+  // Preview estimation caps at 124 and full follows the source duration; start offsets clamp.
+  run("syncSwapField('frames','');state.swap.vidMeta={duration:10.0};syncSwapField('dur','preview_5s');syncSwapField('start',0);");
+  assert.match(get('psPinsHint').textContent,/当前片段约 124 帧/);
+  run("syncSwapField('start',2);");
+  assert.match(get('psPinsHint').textContent,/当前片段约 124 帧/);
+  run("syncSwapField('dur','full');");
+  assert.match(get('psPinsHint').textContent,/当前片段约 240 帧/);
+  run("syncSwapField('dur','preview_5s');state.swap.vidMeta={duration:12.0};syncSwapField('start',10.5);");
+  assert.match(get('psPinsHint').textContent,/当前片段约 \d+ 帧/);
+  run("state.swap.vidMeta={duration:10.0};syncSwapField('start',2);");
+
+  // History restore keeps duration/start and clears auto frames instead of forcing 39.
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'full',start_sec:3.5,frames:null});");
+  assert.equal(run('state.swap.durMode'),'full');
+  assert.equal(run('state.swap.startSec'),3.5);
+  assert.equal(run('state.swap.frames'),null);
+  assert.equal(get('bSwapFrames').value,'');
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'preview_5s',start_sec:1.0,frames:39});");
+  assert.equal(run('state.swap.durMode'),'preview_5s');
+  assert.equal(run('state.swap.startSec'),1);
+  assert.equal(run('state.swap.frames'),39);
+  assert.equal(get('bSwapFrames').value,'39');
+  assert.equal(get('psSwapFrames').value,'39');
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'preview_5s',start_sec:1.0,frames:120});");
+  assert.equal(run('state.swap.frames'),120);
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'preview_5s',start_sec:1.0,frames:107});");
+  assert.equal(run('state.swap.frames'),107);
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'preview_5s',start_sec:1.0,frames:124});");
+  assert.equal(run('state.swap.frames'),124);
+
+  // Multi-route ROCm limits: Ref2VA 1..9 refs (8 extra), Edit 1..16 (15 extra),
+  // Viggle Swap stays single-reference; all share duration/start/frame payload.
+  run("appStatus.env.doctor.capabilities.swap_engines=['ref2va','viggle_swap','viggle_edit'];");
+  run("syncSwapField('dur','preview_5s');syncSwapField('start',2);syncSwapField('frames','');");
+  assert.equal(run("setSwapEngine('ref2va',{preserveMp:true,preserveCkpt:true,silent:true});swapExtraRefLimit()"),8);
+  assert.equal(get('pSwapExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),true);
+  assert.equal(get('psPinsRow').classList.contains('hidden'),true);
+  run("state.swap.extraRefs=[];for(let i=0;i<10;i++)applyUploadedFile('swapExtra',{path:'/r'+(i+2)+'.png',url:'/u'+(i+2),name:'r'+(i+2)+'.png',orig_name:'r'+(i+2)+'.png'});");
+  assert.equal(run('state.swap.extraRefs.length'),8);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.swap_engine,'ref2va',ui);
+    assert.equal(p.extra_ref_images.length,8,ui);
+    assert.equal(p.pins,'',ui);
+    assert.equal(p.frames,null,ui);
+    assert.equal(p.duration_mode,'preview_5s',ui);
+    assert.equal(p.start_sec,2,ui);
+  }
+  run("setSwapEngine('viggle_edit',{preserveMp:true,preserveCkpt:true,silent:true});syncSwapField('pins','0,1');");
+  assert.equal(run('swapExtraRefLimit()'),15);
+  assert.equal(get('pSwapExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),false);
+  assert.equal(get('psPinsRow').classList.contains('hidden'),false);
+  run("state.swap.extraRefs=[];for(let i=0;i<17;i++)applyUploadedFile('swapExtra',{path:'/e'+(i+2)+'.png',url:'/ue'+(i+2),name:'e'+(i+2)+'.png',orig_name:'e'+(i+2)+'.png'});state.swap.customPrompt='Edit the clip.';");
+  assert.equal(run('state.swap.extraRefs.length'),15);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.swap_engine,'viggle_edit',ui);
+    assert.equal(p.extra_ref_images.length,15,ui);
+    assert.equal(p.pins,'0,1',ui);
+    assert.equal(p.frames,null,ui);
+    assert.equal(p.duration_mode,'preview_5s',ui);
+    assert.equal(p.start_sec,2,ui);
+  }
+  run("setSwapEngine('viggle_swap',{preserveMp:true,preserveCkpt:true,silent:true});");
+  assert.equal(run('swapExtraRefLimit()'),0);
+  assert.equal(get('pSwapExtraWrap').classList.contains('hidden'),true);
+  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),true);
+  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),true);
+  assert.equal(get('psPinsRow').classList.contains('hidden'),true);
+  run("state.swap.extraRefs=[];applyUploadedFile('swapExtra',{path:'/s.png',url:'/us.png',name:'s.png',orig_name:'s.png'});");
+  assert.equal(run('state.swap.extraRefs.length'),0);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.swap_engine,'viggle_swap',ui);
+    assert.equal(p.extra_ref_images.length,0,ui);
+    assert.equal(p.pins,'',ui);
+    assert.equal(p.frames,null,ui);
+  }
+});
+
+test('ROCm video acceleration shares both forms and keeps Turbo separate from TeaCache',async()=>{
+  const f=await fixture(), forms=new Map();
+  const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);this.hidden=on;return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{id,value:'',innerHTML:'',textContent:'',placeholder:'',disabled:false,options:[],selectedOptions:[],dataset:{},style:{},classList:makeCls(),querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},getAttribute:()=>'',setAttribute(){}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.documentElement={classList:makeCls()};
+  f.context.document.querySelector=()=>null;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  f.context.Option=class{constructor(text,value){this.textContent=text;this.value=value;this.dataset={};this.disabled=false;this.hidden=false;}};
+  const run=s=>vm.runInContext(s,f.context);
+  run(readFrontendScript());
+  const file='nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors';
+  get('pvCkpt').value='auto'; get('pvSteps').value='25'; get('pvShift').value='6/3';
+  get('pvCfg').value='2'; get('pvNeg').value='fog';
+  run(`task='video'; schedulePreview=()=>{}; state.video.submode='standard';
+       appStatus={env:{doctor:{backend:'rocm',capabilities:{video:true,text_to_video:true}}},models:{rocm_lightx2v:['${file}']}};
+       syncRocmAcceleration()`);
+  assert.ok(get('pvRocmAccelBox').classList.hidden);
+  run(`Object.assign(appStatus.env.doctor.capabilities,{video_step_cache:['off','tea'],video_lightx2v_fl2va_8step:true});syncRocmAcceleration()`);
+  assert.match(get('bvRocmAccel').innerHTML,/768p/);
+  assert.equal(run('buildTaskPayload(true).lora'),'none');
+  run(`selectRocmAcceleration('${file}')`);
+  assert.equal(get('pvSteps').value,'8'); assert.equal(get('pvSteps').disabled,true);
+  get('bvRocmValue').value='0.8';run(`tuneRocmAcceleration(document.getElementById('bvRocmValue'))`);
+  assert.equal(get('pvRocmValue').value,'0.8');
+  for(const ui of ['pro','beginner']) {
+    const p=run(`mode='${ui}'; buildTaskPayload(true)`);
+    assert.equal(p.lora,file);assert.equal(p.lora_mode,'branch');assert.equal(p.lora_strength,0.8);
+    assert.equal(p.steps,8);assert.equal(p.step_cache,'off');assert.equal(p.step_cache_thresh,null);
+    assert.equal(p.prompt_neg,'');assert.equal(p.shift,'6/3');assert.equal(p.cfg,1);
+  }
+  assert.doesNotMatch(get('bvRocmAccel').innerHTML,/sol:/);
+  run(`Object.assign(appStatus.env.doctor,{gpu_arch:'gfx1100',tela_caps:{rocm_ck_sol_tiled:true}});syncRocmAcceleration()`);
+  assert.match(get('pvRocmAccel').innerHTML,/sol:/);
+  run(`selectRocmAcceleration('sol:${file}')`);
+  assert.equal(get('pvRocmAccel').value,'sol:'+file);
+  for (const ui of ['pro','beginner']) {
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.rocm_lightx_sol,true);assert.equal(p.attn_quant,'auto');
+  }
+  run(`selectRocmAcceleration('${file}')`);
+  assert.equal(run('buildTaskPayload(true).rocm_lightx_sol'),undefined);
+  run(`restoreRocmAcceleration({lora:'${file}',rocm_lightx_sol:true})`);
+  assert.equal(get('bvRocmAccel').value,'sol:'+file);
+  run(`selectRocmAcceleration('tea')`);
+  assert.equal(run('buildTaskPayload(true).rocm_lightx_sol'),undefined);
+  assert.equal(get('pvSteps').value,'25');assert.equal(get('pvNeg').value,'fog');assert.equal(get('pvCfg').value,'2');
+  assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.15);
+  get('pvRocmValue').value='0.12';run(`tuneRocmAcceleration(document.getElementById('pvRocmValue'))`);
+  assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.12);
+  assert.equal(run('buildTaskPayload(true).lora'),'none');
+  run(`selectRocmAcceleration('${file}');state.video.submode='multiref';syncRocmAcceleration()`);
+  assert.equal(get('pvRocmAccel').value,'off');assert.equal(get('pvSteps').value,'25');
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/768p/);
+  const pika='nested/pika_h3_flex_ref2va_v1_bf16.safetensors';
+  run(`appStatus.models.rocm_pika=['${pika}']; syncRocmAcceleration()`);
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/Pika/);
+  run(`appStatus.env.doctor.capabilities.video_pika_ref2va_6step=true;syncRocmAcceleration()`);
+  assert.match(get('pvRocmAccel').innerHTML,/Pika Flex/);
+  run(`selectRocmAcceleration('${pika}')`);
+  assert.equal(get('pvSteps').value,'6');assert.equal(get('pvSampler').value,'lcm');
+  for(const ui of ['pro','beginner']) {
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.lora,pika);assert.equal(p.steps,6);assert.equal(p.sampler,'lcm');
+    assert.equal(p.cfg,1);assert.equal(p.shift,'12/3');assert.equal(p.step_cache,'off');
+  }
+  run(`state.video.submode='standard';syncRocmAcceleration()`);
+  assert.equal(get('pvSteps').value,'25');assert.equal(get('pvRocmAccel').value,'off');
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/Pika/);
+  run(`state.video.submode='multiref';restoreRocmAcceleration({lora:'auto_pika',lora_strength:0.9})`);
+  assert.equal(run('buildTaskPayload(true).lora'),pika);
+  run(`selectRocmAcceleration('off')`);
+  assert.equal(get('pvSampler').value,'euler');assert.equal(get('pvShift').value,'6/3');
+  run(`state.video.submode='standard';appStatus.models.rocm_lightx2v=[];restoreRocmAcceleration({lora:'${file}',steps:8})`);
+  assert.equal(run('buildTaskPayload(true).lora'),file);
+  run(`selectRocmAcceleration('off');appStatus.env.doctor.backend='cuda'`);
+  assert.equal(run('Object.keys(rocmSamplingParams()).length'),0);
+});
+
+test('video history separates requested SOL and engine metrics without replaying them',async()=>{
+  const f=await fixture();
+  f.context.document.documentElement={classList:{toggle(){},add(){},remove(){}}};
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(readFrontendScript());
+  const old=run(`_historyParamsTableHtml({rocm_lightx_sol:true,attn_quant:'auto',shift:'6/3'})`);
+  assert.match(old,/rocm_lightx_sol/);assert.match(old,/attn_quant/);assert.match(old,/6\/3/);
+  assert.doesNotMatch(old,/ck-sol-tiled/);
+  const html=run(`_historyParamsTableHtml({steps:8},{attention:'ck-sol-tiled',vae_ck_int8:false,step_s:[52,53],total_s:612.6,prompt:'private',gemm:'<b>'})`);
+  assert.match(html,/ROCm · attention/);assert.match(html,/ck-sol-tiled/);assert.match(html,/vae_ck_int8/);
+  assert.doesNotMatch(run(`_historyParamsTableHtml({steps:8},{sample_mean_lora_ms:23450})`),/23450/);
+  assert.doesNotMatch(run(`_historyParamsTableHtml({steps:8},{gpu_samples_verified:true,sample_mean_lora_ms:78.5})`),/78\.5/);
+  assert.match(run(`_historyParamsTableHtml({steps:8},{gpu_event_capture:false})`),/gpu_event_capture.*false/);
+  const slot=run(`_historyParamsTableHtml({steps:8},{resident_limit:41,preloaded:42,stream_slot:true,block_loads:71})`);
+  assert.match(slot,/resident_limit.*41.*preloaded.*42.*stream_slot.*true.*block_loads.*71/);
+  assert.doesNotMatch(old,/stream_slot/);
+  assert.match(html,/52, 53/);assert.match(html,/612\.6/);assert.doesNotMatch(html,/private|<b>/);
+});
+
+test('ROCm single route configures accelerated LightX, CZX and Taylor without kernel controls',async()=>{
+  const f=await fixture(),forms=new Map();
+  const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);this.hidden=on;return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{id,value:'',innerHTML:'',textContent:'',placeholder:'',disabled:false,options:[],selectedOptions:[],dataset:{},style:{},classList:makeCls(),querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},getAttribute:()=>'',setAttribute(){}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.documentElement={classList:makeCls()};
+  f.context.document.querySelector=()=>null;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.I18n=f.i18n;
+  f.context.Option=class{constructor(text,value){this.textContent=text;this.value=value;this.dataset={};this.disabled=false;this.hidden=false;}};
+  const run=s=>vm.runInContext(s,f.context);
+  run(readFrontendScript());
+  const file='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors';
+  get('pvCkpt').value='auto'; get('pvSteps').value='25';get('pvCfg').value='1';
+  run(`task='video';schedulePreview=()=>{};state.video.submode='standard';
+    appStatus={env:{doctor:{backend:'rocm',gpu_arch:'gfx1100',tela_caps:{rocm_ck_sol_tiled:true},
+    capabilities:{video:true,text_to_video:true,video_lightx2v_fl2va_8step:true,video_step_cache:['off','tea','taylor'],
+    video_czx15:true,video_lightx_fast:true}}},models:{rocm_lightx2v:['${file}']}};
+    syncRocmAcceleration()`);
+  assert.doesNotMatch(read('studio/static/index.html'),/Rocm(?:Vae|Wmma|Sol|Alpha)Box/);
+  assert.match(get('pvRocmAccel').innerHTML,/fast:/);
+  assert.match(get('bvRocmAccel').innerHTML,/czx15/);
+  const pika='pika_h3_flex_ref2va_v1_bf16.safetensors';
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:czx15/);
+  run(`appStatus.models.rocm_pika=['${pika}'];Object.assign(appStatus.env.doctor.capabilities,{
+    video_czx15_fast:true,video_pika_ref2va_6step:true,video_pika_fast:true,
+    video_attention:['ck-sol-tiled','ck-int8-tiled'],reference_to_video:true});syncRocmAcceleration()`);
+  assert.match(get('bvRocmAccel').innerHTML,/fast:czx15/);
+  for(const ui of ['pro','beginner']){
+    run(`mode='${ui}';selectRocmAcceleration('fast:${file}')`);
+    let p=run(`buildTaskPayload(true)`);
+    assert.equal(p.rocm_video_preset,'lightx-fast');assert.equal(p.lora,file);
+    assert.equal(p.rocm_lora_wmma,undefined);assert.equal(p.rocm_vae_ck,undefined);
+    assert.equal(p.step_cache,'off');assert.equal(p.steps,8);assert.equal(p.shift,'6/3');
+    run(`selectRocmAcceleration('czx15')`);
+    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'czx15');
+    assert.equal(p.steps,15);assert.equal(p.lora,'none');assert.equal(p.shift,'12/3');
+    assert.equal(p.rocm_lightx_sol,undefined);assert.equal(p.cfg,1);assert.equal(p.step_cache,'off');
+    run(`selectRocmAcceleration('fast:czx15')`);
+    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'czx15-fast');
+    assert.equal(p.steps,15);assert.equal(p.sampler,'euler');assert.equal(p.lora,'none');assert.equal(p.attn_quant,'auto');
+    run(`restoreRocmAcceleration({rocm_video_preset:'czx15-fast',lora:'none'})`);
+    assert.equal(get('pvRocmAccel').value,'fast:czx15');
+    run(`state.video.submode='multiref';syncRocmAcceleration()`);
+    assert.match(get('bvRocmAccel').innerHTML,/fast:pika_h3/);
+    run(`selectRocmAcceleration('fast:${pika}')`);
+    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'pika-fast');
+    assert.equal(p.steps,6);assert.equal(p.sampler,'lcm');assert.equal(p.shift,'12/3');assert.equal(p.lora,pika);
+    run(`restoreRocmAcceleration({rocm_video_preset:'pika-fast',lora:'auto_pika'})`);
+    assert.equal(get('bvRocmAccel').value,'fast:'+pika);
+    run(`state.video.submode='standard';syncRocmAcceleration()`);
+    assert.equal(get('pvRocmAccel').value,'off');
+    run(`selectRocmAcceleration('taylor')`);
+    p=run('buildTaskPayload(true)');assert.equal(p.step_cache,'taylor');assert.equal(p.step_cache_alpha,-0.15);
+    assert.equal(p.rocm_video_preset,undefined);assert.equal(p.lora,'none');assert.equal(get('pvSteps').value,'25');
+  }
+  run(`restoreRocmAcceleration({lora:'${file}',rocm_video_preset:'lightx-fast'})`);
+  assert.equal(get('pvRocmAccel').value,'fast:'+file);
+  run(`restoreRocmAcceleration({lora:'none',rocm_video_preset:'czx15'})`);
+  assert.equal(get('bvRocmAccel').value,'czx15');
+  run(`state.video.submode='multiref';syncRocmAcceleration()`);
+  assert.equal(get('pvRocmAccel').value,'off');assert.doesNotMatch(get('pvRocmAccel').innerHTML,/czx15|fast:minimax/);
+  run(`state.video.submode='standard';appStatus.env.doctor.gpu_arch='gfx1030';syncRocmAcceleration()`);
+  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:|sol:/);
 });
