@@ -338,13 +338,6 @@ export function renderModelManager() {
   // Precision options: ROCm ships local int8_convrot / w4a8; 50-series gets NVFP4/INT4/INT8; 30/40-series gets INT4/INT8.
   const rocm = rocmImageEngine();
   const opts = rocm ? rocmImageFormats() : (doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []));
-  const selectedPkgs = rocm ? new Set(['image']) : store.mgrPkgs;
-  document.getElementById('mgrAllPkgs')?.classList?.toggle('hidden', rocm);
-  document.getElementById('mgrQuantTools')?.classList?.toggle('hidden', rocm);
-  const pkgTitleEl = document.getElementById('mgrPkgTitle');
-  if (pkgTitleEl) pkgTitleEl.textContent = rocm ? 'H3 Image · Qwen3-VL INT8 · FP16 VAE' : '勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）';
-  const detailsSumEl = document.getElementById('mgrDetailsSum');
-  if (detailsSumEl) detailsSumEl.textContent = rocm ? 'ROCm · H3 Image' : '展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具';
   if (opts.length && !opts.includes(store.mgrPrec)) store.mgrPrec = opts[0];
 
   const hwBox = document.getElementById('mgrHwBox');
@@ -372,10 +365,7 @@ export function renderModelManager() {
   ).join('');
 
   const note = document.getElementById('mgrOomNote');
-  if (rocm) {
-    note.className = 'oom-bar';
-    note.textContent = '请关联本地 H3 Image 底座目录，下载仅包含缺少的文本编码器和图像 VAE。';
-  } else if (!doc.cc_supported) {
+  if (!doc.cc_supported && !isRocm) {
     note.className = 'oom-bar err';
     note.innerHTML = '<b>架构不兼容</b>：需 RTX 3060 及以上显卡。';
   } else {
@@ -444,12 +434,15 @@ export function renderModelManager() {
   const catById = Object.fromEntries((m.catalog || []).map(c => [c.id, c]));
   const teNvfp4Ok = doc.is_blackwell || (!!tCaps.text_nvfp4_ampere && (doc.gpu_cc || 0) >= 86);
   const teId = (store.mgrPrec === 'nvfp4' && teNvfp4Ok) ? 'qwen3vl_nvfp4_awq' : (store.mgrPrec === 'int4' ? 'qwen3vl_int4' : 'qwen3vl_int8');
-  const coreIds = rocm ? ['qwen3vl_int8', 'image_vae_2d'] : [teId, 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d'];
-  const pkgDefs = rocm ? [{ id: 'image', title: 'H3 Image', sub: `${store.mgrPrec.toUpperCase()} · 6-step PDD`, ids: [`dit_image_${store.mgrPrec}`] }] : [
+  // ROCm downloads keep the INT8 text tower and INT4 video/swap/remake checkpoints
+  // the AMD engine loads; runtime workflow readiness is checked separately.
+  const ditPrec = rocm ? 'int4' : store.mgrPrec;
+  const coreIds = [teId, 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d'];
+  const pkgDefs = [
     {
       id: 'swap', title: '视频换人 & 多参',
-      sub: store.mgrPrec === 'nvfp4' ? 'Ref2VA NVFP4 + Pika 6步' : (store.mgrPrec === 'int8' ? 'Singularity v1.3 INT8 + Pika 6步' : 'Ref2VA INT4 + Pika 6步'),
-      ids: [store.mgrPrec === 'nvfp4' ? 'dit_ref2va_nvfp4' : (store.mgrPrec === 'int8' ? 'dit_singularity_int8' : 'dit_ref2va_int4'), 'lora_pika_ref2va_6step']
+      sub: ditPrec === 'nvfp4' ? 'Ref2VA NVFP4 + Pika 6步' : (ditPrec === 'int8' ? 'Singularity v1.3 INT8 + Pika 6步' : 'Ref2VA INT4 + Pika 6步'),
+      ids: [ditPrec === 'nvfp4' ? 'dit_ref2va_nvfp4' : (ditPrec === 'int8' ? 'dit_singularity_int8' : 'dit_ref2va_int4'), 'lora_pika_ref2va_6step']
     },
     {
       id: 'image', title: '16MP 超清生图',
@@ -462,13 +455,13 @@ export function renderModelManager() {
     },
     {
       id: 'video', title: '文生视频 & 首尾帧',
-      sub: (store.mgrPrec === 'nvfp4' ? 'FL2VA NVFP4' : (store.mgrPrec === 'int8' ? 'FL2VA 原版 INT8' : 'FL2VA INT4')) + ' + LightX2V 8步',
-      ids: [store.mgrPrec === 'nvfp4' ? 'dit_fl2va_nvfp4' : (store.mgrPrec === 'int8' ? 'dit_fl2va_int8' : 'dit_fl2va_int4'), 'lora_lightx2v_fl2va_8step']
+      sub: (ditPrec === 'nvfp4' ? 'FL2VA NVFP4' : (ditPrec === 'int8' ? 'FL2VA 原版 INT8' : 'FL2VA INT4')) + ' + LightX2V 8步',
+      ids: [ditPrec === 'nvfp4' ? 'dit_fl2va_nvfp4' : (ditPrec === 'int8' ? 'dit_fl2va_int8' : 'dit_fl2va_int4'), 'lora_lightx2v_fl2va_8step']
     },
     {
       id: 'remake', title: 'Viggle Remake 换人/编辑',
-      sub: store.mgrPrec === 'nvfp4' ? 'Viggle NVFP4 (12.8G · 50系)' : (store.mgrPrec === 'int4' ? 'Viggle INT4 (11.8G · 全通用)' : 'Viggle INT8 (19.5G)'),
-      ids: store.mgrPrec === 'nvfp4' ? ['dit_viggle_remake_swap_nvfp4', 'dit_viggle_remake_edit_nvfp4'] : (store.mgrPrec === 'int4' ? ['dit_viggle_remake_swap_int4', 'dit_viggle_remake_edit_int4'] : ['dit_viggle_remake_swap_int8', 'dit_viggle_remake_edit_int8'])
+      sub: ditPrec === 'nvfp4' ? 'Viggle NVFP4 (12.8G · 50系)' : (ditPrec === 'int4' ? 'Viggle INT4 (11.8G · 全通用)' : 'Viggle INT8 (19.5G)'),
+      ids: ditPrec === 'nvfp4' ? ['dit_viggle_remake_swap_nvfp4', 'dit_viggle_remake_edit_nvfp4'] : (ditPrec === 'int4' ? ['dit_viggle_remake_swap_int4', 'dit_viggle_remake_edit_int4'] : ['dit_viggle_remake_swap_int8', 'dit_viggle_remake_edit_int8'])
     },
     {
       id: 'upscale_relayvsr', title: 'RelayVSR ×2 极速超分',
@@ -508,13 +501,13 @@ export function renderModelManager() {
   ];
 
   document.getElementById('mgrPkgGrid').innerHTML = pkgDefs.map(p => {
-    const on = selectedPkgs.has(p.id);
+    const on = store.mgrPkgs.has(p.id);
     const isAddonPkg = p.id.startsWith('upscale_') || p.id.startsWith('latent_upscaler') || p.id === 'controlnet_v2';
     const pkgIds = isAddonPkg ? p.ids : [...coreIds, ...p.ids];
     const allInst = pkgIds.every(id => catById[id]?.installed);
     const missGb = pkgIds.reduce((a, id) => a + (catById[id]?.installed ? 0 : (catById[id]?.size_gb || 0)), 0);
     return `
-      <div class="pkg ${on ? 'on' : ''}" data-pkg="${p.id}" ${rocm ? '' : `onclick="togglePkg('${p.id}')"`}>
+      <div class="pkg ${on ? 'on' : ''}" data-pkg="${p.id}" onclick="togglePkg('${p.id}')">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong style="font-size:13.5px;">${p.title}</strong>
           <span class="badge ${allInst ? 'b-green' : (on ? 'b-blue' : '')}">${allInst ? '文件已齐' : (on ? '已选' : '未选')}</span>
@@ -524,17 +517,19 @@ export function renderModelManager() {
       </div>`;
   }).join('');
 
-  const hasBasePkg = ['swap', 'image', 'video', 'remake'].some(id => selectedPkgs.has(id));
+  const hasBasePkg = ['swap', 'image', 'video', 'remake'].some(id => store.mgrPkgs.has(id));
   const wantIds = new Set(hasBasePkg ? coreIds : []);
-  pkgDefs.forEach(p => { if (selectedPkgs.has(p.id)) p.ids.forEach(id => wantIds.add(id)); });
+  pkgDefs.forEach(p => { if (store.mgrPkgs.has(p.id)) p.ids.forEach(id => wantIds.add(id)); });
   const localOnly = id => rocm && ['dit_image_w4a8', 'dit_image_int8'].includes(id);
   const missing = [...wantIds].filter(id => catById[id] && !catById[id].installed);
   const missingList = missing.filter(id => !localOnly(id));
   const totalGb = missingList.reduce((a, id) => a + (catById[id]?.size_gb || 0), 0);
   document.getElementById('mgrDlTotal').textContent = totalGb.toFixed(1) + ' GB';
-  document.getElementById('mgrDlCount').textContent = missingList.length ? `共 ${missingList.length} 个未安装文件（支持断点续传与防残缺校验）` : '所选组合已全部就绪！';
-  if (rocm && missing.some(localOnly)) document.getElementById('mgrDlCount').textContent = '请关联本地 H3 Image 底座目录';
-  document.getElementById('mgrDlBtn').disabled = !doc.cc_supported || (rocm && opts.length === 0) || missingList.length === 0;
+  const localHint = rocm && missing.some(localOnly);
+  document.getElementById('mgrDlCount').textContent = missingList.length
+    ? `共 ${missingList.length} 个未安装文件（支持断点续传与防残缺校验）`
+    : (localHint ? '请关联本地 H3 Image 底座目录' : '所选组合已全部就绪！');
+  document.getElementById('mgrDlBtn').disabled = (!doc.cc_supported && !isRocm) || (rocm && opts.length === 0) || missingList.length === 0;
 
   const inc = m.incompatible_dit || [];
   const incBox = document.getElementById('mgrIncompatBox');
@@ -546,7 +541,7 @@ export function renderModelManager() {
 
   const detailsFold = document.getElementById('mgrDetailsFold');
   if (detailsFold && missing.length > 0) detailsFold.open = true;
-  const sortedCat = (m.catalog || []).filter(c => !rocm || wantIds.has(c.id) || c.installed).sort((a, b) => {
+  const sortedCat = [...(m.catalog || [])].sort((a, b) => {
     const ar = wantIds.has(a.id) ? 0 : 1;
     const br = wantIds.has(b.id) ? 0 : 1;
     if (ar !== br) return ar - br;
@@ -595,7 +590,7 @@ export function togglePkg(id) {
 export const toggleMgrPkg = togglePkg;
 
 export function toggleAllPkgs() {
-  store.mgrPkgs = new Set(['swap', 'image', 'video', 'remake', 'upscale_relayvsr', 'upscale_relayvsr_x4', 'upscale_seedvr2_3b', 'upscale_seedvr2_7b', 'latent_upscaler', 'controlnet_v2']);
+  store.mgrPkgs = new Set(['swap', 'image', 'video', 'remake', 'upscale_relayvsr', 'upscale_relayvsr_x4', 'upscale_seedvr2_3b', 'upscale_seedvr2_7b', 'latent_upscaler', 'latent_upscaler_lms', 'controlnet_v2']);
   renderModelManager();
 }
 
@@ -775,7 +770,7 @@ export async function downloadSelectedBundle() {
   try {
     const res = await callApiJson('/api/download-bundle', {
       method: 'POST',
-      body: JSON.stringify({ path, precision: store.mgrPrec, playstyles: rocmImageEngine() ? ['image'] : [...store.mgrPkgs], download_source: dlSource })
+      body: JSON.stringify({ path, precision: store.mgrPrec, playstyles: [...store.mgrPkgs], download_source: dlSource })
     });
     if (store.appStatus?.config) store.appStatus.config.model_download_source = res.download_source || dlSource;
     syncModelDownloadSourceSelects(res.download_source || dlSource);

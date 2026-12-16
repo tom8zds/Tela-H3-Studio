@@ -1459,12 +1459,12 @@ test('ROCm swap labels, complete hints and audio toast use localized copy',async
   assert.equal(Object.hasOwn(en,'请上传包含音轨的有声视频'),false);
 });
 
-test('ROCm model manager stays on the H3 Image bundle without CUDA assumptions',async()=>{
+test('ROCm model manager restores the complete v0.5.3 catalog and download entry points',async()=>{
   const f=await fixture(); const forms=new Map();
   const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
   const getEl=id=>{
     if(!forms.has(id)) forms.set(id,{id,value:'',checked:false,open:false,innerHTML:'',textContent:'',title:'',options:[],selectedOptions:[],dataset:{},style:{},childNodes:[],children:[],classList:makeCls(),
-      querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},after(){},appendChild(){},getAttribute:()=>'',setAttribute(){}});
+      querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},after(){},appendChild(){},getAttribute:()=>'',setAttribute(){},before(){}});
     return forms.get(id);
   };
   f.context.document.getElementById=getEl;
@@ -1473,6 +1473,14 @@ test('ROCm model manager stays on the H3 Image bundle without CUDA assumptions',
   f.context.window.addEventListener=()=>{};
   f.context.setTimeout=()=>{}; f.context.clearTimeout=()=>{};
   f.context.I18n=f.i18n;
+  const calls=[];
+  f.context.fetch=async(url,opts)=>{
+    const body=opts?.body?JSON.parse(opts.body):null;
+    calls.push({url,body});
+    if(url==='/api/download-bundle') return {ok:true,json:async()=>({ok:true,queued_models:1,download_source:body?.download_source||'auto'})};
+    if(url==='/api/download-models') return {ok:true,json:async()=>({ok:true,download_source:body?.download_source||'auto'})};
+    return {ok:true,json:async()=>({ok:true})};
+  };
   vm.runInContext(readFrontendScript(),f.context);
   vm.runInContext(`
     appStatus={version:'0.5.3',config:{models_dir:'/models',model_download_source:'auto'},
@@ -1480,32 +1488,62 @@ test('ROCm model manager stays on the H3 Image bundle without CUDA assumptions',
         doctor:{backend:'rocm',gpu_arch:'gfx1100',cc_supported:true,vram_total_gb:16,
           capabilities:{dit_quant:['w4a8','int8']}}},
       models:{catalog:[
-        {id:'dit_image_w4a8',name:'Local Image',filename:'image.safetensors',installed:false,size_gb:11.7},
+        {id:'dit_image_w4a8',name:'Local Image',category:'diffusion_models',filename:'image.safetensors',installed:false,size_gb:11.7},
         {id:'image_vae_2d',name:'Image VAE',installed:true,size_gb:1},
-        {id:'qwen3vl_int8',name:'Qwen INT8',installed:false,size_gb:27.1}
+        {id:'qwen3vl_int8',name:'Qwen INT8',category:'text_encoders',filename:'qwen.safetensors',installed:false,size_gb:27.1},
+        {id:'dit_fl2va_int4',name:'FL2VA INT4',category:'diffusion_models',filename:'fl2va.safetensors',installed:false,size_gb:11.8},
+        {id:'dit_viggle_remake_edit_int4',name:'Viggle Edit',category:'diffusion_models',filename:'viggle-edit.safetensors',installed:false,size_gb:11.8},
+        {id:'relayvsr_x2_dit',name:'RelayVSR',category:'diffusion_models',filename:'relay.safetensors',installed:false,size_gb:4.8}
       ]}};
+    mgrPkgs=new Set(['image']);
+    mgrPrec='w4a8';
     renderModelManager();
   `,f.context);
   assert.equal(vm.runInContext('imageReferenceLimit()',f.context),4);
   assert.match(forms.get('mgrHwTitle').textContent,/ROCm gfx1100/);
   assert.doesNotMatch(forms.get('mgrHwTitle').textContent,/CUDA|sm_/);
   assert.match(forms.get('mgrPrecSeg').innerHTML,/W4A8/);
+  assert.match(forms.get('mgrPrecSeg').innerHTML,/INT8 ConvRot/);
   assert.doesNotMatch(forms.get('mgrPrecSeg').innerHTML,/INT4/);
-  assert.ok(forms.get('mgrQuantTools').classList.contains('hidden'));
-  assert.equal(forms.get('mgrAllPkgs').classList.contains('hidden'),true);
+  assert.equal(forms.get('mgrQuantTools').classList.contains('hidden'),false);
+  assert.equal(forms.get('mgrAllPkgs').classList.contains('hidden'),false);
   assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
   vm.runInContext(`appStatus.env.driver={backend:'rocm',driver_ok:false}; renderModelManager();`,f.context);
   assert.ok(!forms.get('mgrEnvWarn').classList.contains('hidden'));
   vm.runInContext(`appStatus.env.driver.driver_ok=true; renderModelManager();`,f.context);
   assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
-  assert.match(forms.get('mgrPkgGrid').innerHTML,/H3 Image/);
-  assert.doesNotMatch(forms.get('mgrPkgGrid').innerHTML,/Ref2VA|Pika/);
+  const pkgHtml=forms.get('mgrPkgGrid').innerHTML;
+  for(const title of ['视频换人 & 多参','16MP 超清生图','文生视频 & 首尾帧','Viggle Remake 换人/编辑','RelayVSR ×2 极速超分','RelayVSR ×4 极速超分','SeedVR2 3B 质感超分','SeedVR2 7B Sharp 旗舰超分','H3 3D-Conv v1 潜空间二采','H3 LMS v0.1 锐度潜空间二采','Fun ControlNet-Union v2']){
+    assert.ok(pkgHtml.includes(title),title);
+  }
+  for(const id of ['swap','image','video','remake','upscale_relayvsr','upscale_relayvsr_x4','latent_upscaler','latent_upscaler_lms','controlnet_v2']){
+    assert.ok(pkgHtml.includes(`onclick="togglePkg('${id}')"`),id);
+  }
   assert.equal(forms.get('mgrDlTotal').textContent,'27.1 GB');
-  assert.equal(forms.get('mgrDlCount').textContent,'请关联本地 H3 Image 底座目录');
+  assert.equal(forms.get('mgrDlCount').textContent,'共 1 个未安装文件（支持断点续传与防残缺校验）');
   const amdHtml=forms.get('mgrCatalogList').innerHTML;
-  assert.match(amdHtml,/Local Image/);
-  assert.doesNotMatch(amdHtml,/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/);
-  assert.match(amdHtml,/downloadSingleModel\('qwen3vl_int8'\)/);
+  for(const name of ['Local Image','Image VAE','Qwen INT8','FL2VA INT4','Viggle Edit','RelayVSR']){
+    assert.ok(amdHtml.includes(name),name);
+  }
+  assert.doesNotMatch(amdHtml,/downloadSingleModel\('dit_image_w4a8'\)/);
+  for(const id of ['qwen3vl_int8','dit_fl2va_int4','dit_viggle_remake_edit_int4','relayvsr_x2_dit']){
+    assert.ok(amdHtml.includes(`downloadSingleModel('${id}')`),id);
+  }
+  vm.runInContext('toggleAllPkgs();',f.context);
+  assert.deepEqual([...vm.runInContext('[...store.mgrPkgs]',f.context)].sort(),
+    ['controlnet_v2','image','latent_upscaler','latent_upscaler_lms','remake','swap','upscale_relayvsr','upscale_relayvsr_x4','upscale_seedvr2_3b','upscale_seedvr2_7b','video']);
+  vm.runInContext(`mgrPkgs=new Set(['swap','image','video','remake','upscale_relayvsr']); mgrPrec='w4a8';`,f.context);
+  getEl('mgrDirInput').value='/models';
+  vm.runInContext('callStartTaskWatch=()=>{};',f.context);
+  await vm.runInContext('downloadSelectedBundle()',f.context);
+  await vm.runInContext(`downloadSingleModel('dit_viggle_remake_edit_int4')`,f.context);
+  const bundleCall=calls.find(c=>c.url==='/api/download-bundle');
+  assert.ok(bundleCall);
+  assert.deepEqual(bundleCall.body.playstyles,['swap','image','video','remake','upscale_relayvsr']);
+  assert.equal(bundleCall.body.precision,'w4a8');
+  assert.equal(bundleCall.body.download_source,'auto');
+  const singleCall=calls.find(c=>c.url==='/api/download-models');
+  assert.deepEqual(singleCall.body,{model_ids:['dit_viggle_remake_edit_int4'],download_source:'auto'});
 });
 
 test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match settings',async()=>{

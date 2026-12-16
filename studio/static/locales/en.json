@@ -5737,5 +5737,7 @@
   "音频模式仅支持生成或静音": "Audio mode only supports generate or mute",
   "首尾帧或多张参考图片": "first/last frames or multiple reference images",
   "首尾帧的": "for first/last frames",
-  "首尾帧需要有效的": "First/last frames require valid"
+  "首尾帧需要有效的": "First/last frames require valid",
+  "精度仅支持": "precision supports only",
+  "ROCm 精度仅支持 W4A8 或 INT8": "ROCm bundles support only W4A8 or INT8 precision"
 }

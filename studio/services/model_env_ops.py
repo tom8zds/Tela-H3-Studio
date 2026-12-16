@@ -1986,6 +1986,7 @@ def restart_studio_update_service() -> dict[str, Any]:
 def start_download_models_service(req: DownloadReq) -> dict[str, Any]:
     if LOCAL_IMAGE_DITS.intersection(req.model_ids):
         raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
+    model_ids = list(dict.fromkeys(str(mid) for mid in req.model_ids))
     cfg = app_attr("load_config", load_config)()
     if not cfg.get("models_dir"):
         raise HTTPException(status_code=400, detail="请先完成模型存放目录设置")
@@ -2004,9 +2005,9 @@ def start_download_models_service(req: DownloadReq) -> dict[str, Any]:
     tasks = app_attr("TASKS", None)
     tasks.start_task(
         "download",
-        f"环境自检 + 模型下载 · {MODEL_DOWNLOAD_SOURCE_LABELS[dl_source]} ({len(req.model_ids)} 项模型)",
+        f"环境自检 + 模型下载 · {MODEL_DOWNLOAD_SOURCE_LABELS[dl_source]} ({len(model_ids)} 项模型)",
         app_attr("_worker_download_models", _worker_download_models),
-        req.model_ids,
+        model_ids,
         mdir,
         doc.get("gpu_cc", 0),
         dl_source,
@@ -2030,14 +2031,16 @@ def start_download_bundle_service(req: DownloadBundleReq) -> dict[str, Any]:
     doc = app_attr("run_tela_doctor", run_tela_doctor)(str(models_dir))
     gpu_cc = doc.get("gpu_cc", 0)
     prec = req.precision
-    if prec == "auto":
-        prec = doc.get("recommended_precision", "int4")
-
     rocm = doc.get("backend") == "rocm"
     if rocm:
         formats_fn = app_attr("_rocm_image_formats", _rocm_image_formats)
-        if set(req.playstyles) != {"image"} or prec not in formats_fn(doc.get("capabilities") or {}):
-            raise HTTPException(status_code=400, detail="当前 ROCm 引擎仅支持 H3 Image W4A8 或 INT8 图像组合。")
+        formats = formats_fn(doc.get("capabilities") or {})
+        if prec == "auto":
+            prec = doc.get("recommended_precision") if doc.get("recommended_precision") in formats else (formats[0] if formats else "")
+        if prec not in formats:
+            raise HTTPException(status_code=400, detail="ROCm 精度仅支持 W4A8 或 INT8")
+    elif prec == "auto":
+        prec = doc.get("recommended_precision", "int4")
     try:
         target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc, rocm=rocm)
     except ValueError as exc:

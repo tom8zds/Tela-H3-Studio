@@ -156,6 +156,26 @@ function cudaStatus() {
   return s;
 }
 
+function fullModelCatalog() {
+  return [
+    { id: 'qwen3vl_int8', name: 'Qwen3-VL INT8 文本编码器', category: 'text_encoders', filename: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors', installed: false, size_gb: 27.1 },
+    { id: 'video_vae_int8', name: 'Video VAE INT8', category: 'vae', filename: 'minimax_h3_video_vae_int8_convrot.safetensors', installed: false, size_gb: 2.4 },
+    { id: 'audio_vae_fp32', name: 'Audio VAE FP32', category: 'vae', filename: 'minimax_h3_audio_vae_fp32.safetensors', installed: false, size_gb: 0.5 },
+    { id: 'image_vae_2d', name: 'Image VAE 2D', category: 'vae', filename: 'minimax_h3_image_vae_2d_fp16.safetensors', installed: true, size_gb: 1.0 },
+    { id: 'dit_image_w4a8', name: 'Local Image W4A8', category: 'diffusion_models', filename: 'minimax_h3_image_pruned_w4a8.safetensors', installed: false, size_gb: 11.69 },
+    { id: 'dit_image_int8', name: 'Local Image INT8', category: 'diffusion_models', filename: 'minimax_h3_image_pruned_int8_convrot.safetensors', installed: false, size_gb: 19.54 },
+    { id: 'dit_ref2va_int4', name: 'Ref2VA INT4', category: 'diffusion_models', filename: 'minimax-h3-ref2va-int4.safetensors', installed: false, size_gb: 11.8 },
+    { id: 'lora_pika_ref2va_6step', name: 'Pika 6步 LoRA', category: 'loras', filename: 'pika_h3_flex_ref2va_v1_bf16.safetensors', installed: false, size_gb: 2.0 },
+    { id: 'dit_fl2va_int4', name: 'FL2VA INT4', category: 'diffusion_models', filename: 'minimax-h3-fl2va-int4.safetensors', installed: false, size_gb: 11.8 },
+    { id: 'lora_lightx2v_fl2va_8step', name: 'LightX2V 8步 LoRA', category: 'loras', filename: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', installed: false, size_gb: 2.0 },
+    { id: 'dit_viggle_remake_swap_int4', name: 'Viggle 换人 INT4', category: 'diffusion_models', filename: 'viggle-remake-swap-int4.safetensors', installed: false, size_gb: 11.8 },
+    { id: 'dit_viggle_remake_edit_int4', name: 'Viggle 编辑 INT4', category: 'diffusion_models', filename: 'viggle-remake-edit-int4.safetensors', installed: false, size_gb: 11.8 },
+    { id: 'relayvsr_x2_dit', name: 'RelayVSR x2 DiT', category: 'diffusion_models', filename: 'relayvsr_x2_lightx2v_int8_convrot.safetensors', installed: false, size_gb: 4.8 },
+    { id: 'relayvsr_x2_vae', name: 'RelayVSR x2 VAE', category: 'vae', filename: 'relayvsr_flash_vae_x2_fp32.safetensors', installed: false, size_gb: 0.1 },
+    { id: 'optional_lora', name: 'Optional', category: 'loras', filename: 'opt.safetensors', installed: false, size_gb: 0.2 },
+  ];
+}
+
 function makeCls() {
   const set = new Set();
   return {
@@ -200,6 +220,8 @@ async function startHarness(status) {
         if (u.pathname === '/api/history') return json({ items: state.history, total: state.history.length });
         if (u.pathname === '/api/preview-cmd') return json({ has_errors: false, has_warnings: false, conflicts: [], warnings: [], vram: {}, cmd: 'preview' });
         if (u.pathname === '/api/settings') return json({ ok: true });
+        if (u.pathname === '/api/download-models') return json({ ok: true, download_source: parsed?.download_source || 'auto', request_id: 'single-' + state.requests.length });
+        if (u.pathname === '/api/download-bundle') return json({ ok: true, download_source: parsed?.download_source || 'auto', queued_models: (parsed?.playstyles || []).length, model_ids: parsed?.playstyles || [], request_id: 'bundle-' + state.requests.length });
         if (u.pathname === '/api/rocm/session/free') return json({ running: false, pid: null, busy: false, last: {} });
         if (u.pathname === '/api/update/check') return json({ ok: true, update_available: false });
         if (u.pathname === '/api/integrity/verify') return json({ ok: true, status: 'official', official: true });
@@ -258,6 +280,7 @@ async function startHarness(status) {
   });
   await send('Runtime.enable');
   await send('Page.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1400, deviceScaleFactor: 1, mobile: false });
   const evalExpr = async (expression) => {
     const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (r.exceptionDetails) {
@@ -274,6 +297,29 @@ async function startHarness(status) {
   }
   if (!booted) throw new Error('Studio did not boot: ' + chromeErr.slice(-500));
   await new Promise(r => setTimeout(r, 300));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const click = async (selector, index = 0) => {
+    const box = await evalExpr(`(async () => {
+      const els = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      const el = els[${index}];
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, text: (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80) };
+    })()`);
+    if (!box || box.w <= 0 || box.h <= 0) throw new Error('click target not visible: ' + selector + ' #' + index);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+    await sleep(100);
+    return box;
+  };
+  const screenshot = async (filePath) => {
+    const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, Buffer.from(shot.data, 'base64'));
+  };
   const close = async () => {
     try { ws.close(); } catch {}
     try { process.kill(-chrome.pid, 'SIGKILL'); } catch { try { chrome.kill('SIGKILL'); } catch {} }
@@ -287,14 +333,16 @@ async function startHarness(status) {
     try { server.close(); } catch {}
     try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
   };
-  return { state, port, eval: evalExpr, close, exceptions, consoleErrors };
+  return { state, port, eval: evalExpr, click, screenshot, send, close, exceptions, consoleErrors };
 }
 
 if (!CHROME) {
   test('ROCm real-DOM tests require a local Chrome/Chromium binary', { skip: 'Chrome/Chromium not found' }, () => {});
 } else {
   test('ROCm full boot renders real injected DOM, models, hardware and bilingual copy', async () => {
-    const h = await startHarness(rocmStatus());
+    const bootStatus = rocmStatus();
+    bootStatus.models.catalog = fullModelCatalog();
+    const h = await startHarness(bootStatus);
     try {
       const boot = await h.eval(`(() => ({
         toast: document.getElementById('toast')?.textContent || '',
@@ -380,7 +428,10 @@ if (!CHROME) {
           desc: document.getElementById('mgrHwDesc').textContent,
           prec: document.getElementById('mgrPrecSeg').innerHTML,
           pkgGrid: document.getElementById('mgrPkgGrid').innerHTML,
+          pkgTitles: [...document.querySelectorAll('#mgrPkgGrid .pkg strong')].map(el => el.textContent),
           pkgTitle: document.getElementById('mgrPkgTitle').textContent,
+          detailsSum: document.getElementById('mgrDetailsSum').textContent,
+          oomNote: document.getElementById('mgrOomNote').innerHTML,
           allPkgsHidden: document.getElementById('mgrAllPkgs').classList.contains('hidden'),
           quantHidden: document.getElementById('mgrQuantTools').classList.contains('hidden'),
           total: document.getElementById('mgrDlTotal').textContent,
@@ -393,17 +444,33 @@ if (!CHROME) {
       assert.ok(!/CUDA|sm_/.test(models.title));
       assert.match(models.desc, /AMD \/ ROCm/);
       assert.match(models.prec, /W4A8/);
+      assert.match(models.prec, /INT8 ConvRot/);
       assert.ok(!/INT4/.test(models.prec));
-      assert.equal(models.allPkgsHidden, true);
-      assert.equal(models.quantHidden, true);
-      assert.match(models.pkgTitle, /H3 Image · Qwen3-VL INT8/);
-      assert.match(models.pkgGrid, /H3 Image/);
-      assert.ok(!/Ref2VA|Pika/.test(models.pkgGrid));
-      assert.equal(models.total, '27.1 GB');
-      assert.equal(models.count, '请关联本地 H3 Image 底座目录');
-      assert.match(models.catalog, /Local Image/);
-      assert.ok(!/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/.test(models.catalog));
+      assert.equal(models.allPkgsHidden, false);
+      assert.equal(models.quantHidden, false);
+      assert.equal(models.pkgTitle, '勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）');
+      assert.equal(models.detailsSum, '展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具');
+      assert.match(models.oomNote, /本机真实防爆评估/);
+      assert.ok(!/下载仅包含缺少的文本编码器和图像 VAE/.test(models.oomNote));
+      assert.deepEqual(models.pkgTitles, ['视频换人 & 多参', '16MP 超清生图', '文生视频 & 首尾帧', 'Viggle Remake 换人/编辑', 'RelayVSR ×2 极速超分', 'RelayVSR ×4 极速超分', 'SeedVR2 3B 质感超分', 'SeedVR2 7B Sharp 旗舰超分', 'H3 3D-Conv v1 潜空间二采', 'H3 LMS v0.1 锐度潜空间二采', 'Fun ControlNet-Union v2']);
+      for (const id of ['swap', 'image', 'video', 'remake', 'upscale_relayvsr', 'upscale_relayvsr_x4', 'latent_upscaler_lms', 'controlnet_v2']) {
+        assert.ok(models.pkgGrid.includes(`onclick="togglePkg('${id}')"`), `package card not selectable: ${id}`);
+      }
+      assert.equal(models.total, '43.8 GB');
+      assert.equal(models.count, '共 5 个未安装文件（支持断点续传与防残缺校验）');
+      assert.equal((models.catalog.match(/class="cat-row/g) || []).length, fullModelCatalog().length);
+      assert.match(models.catalog, /Local Image W4A8/);
+      assert.match(models.catalog, /Video VAE INT8/);
+      assert.match(models.catalog, /Viggle 换人 INT4/);
+      assert.match(models.catalog, /RelayVSR x2 DiT/);
+      assert.match(models.catalog, /Optional/);
+      assert.ok(!/downloadSingleModel\('dit_image_w4a8'\)/.test(models.catalog));
+      assert.ok(!/downloadSingleModel\('dit_image_int8'\)/.test(models.catalog));
       assert.match(models.catalog, /downloadSingleModel\('qwen3vl_int8'\)/);
+      assert.match(models.catalog, /downloadSingleModel\('dit_fl2va_int4'\)/);
+      assert.match(models.catalog, /downloadSingleModel\('dit_viggle_remake_edit_int4'\)/);
+      assert.match(models.catalog, /downloadSingleModel\('relayvsr_x2_dit'\)/);
+      assert.match(models.catalog, /downloadSingleModel\('optional_lora'\)/);
       assert.equal(models.envWarn, true);
 
       // Language switch keeps injected controls localized and preserves protected copy.
@@ -1083,7 +1150,7 @@ if (!CHROME) {
       assert.equal(update.min, '不适用');
       assert.equal(update.linkHidden, true);
 
-      // Download bundle posts playstyles: ['image'] on ROCm even if mgrPkgs has more.
+      // Download bundle keeps every selected playstyle on ROCm as well.
       const download = await h.eval(`(async () => {
         store.mgrPkgs = new Set(['video', 'image']);
         store.mgrPrec = 'w4a8';
@@ -1095,7 +1162,7 @@ if (!CHROME) {
       assert.equal(download, true);
       const dlReq = h.state.requests.find(r => r.path === '/api/download-bundle' && r.method === 'POST');
       assert.ok(dlReq && dlReq.body);
-      assert.deepEqual(dlReq.body.playstyles, ['image']);
+      assert.deepEqual(dlReq.body.playstyles, ['video', 'image']);
       assert.equal(dlReq.body.precision, 'w4a8');
       assert.equal(dlReq.body.download_source, 'auto');
 
@@ -1112,4 +1179,138 @@ if (!CHROME) {
       assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
     } finally { await h.close(); }
   });
+
+  test('ROCm model manager restores v0.5.3 full catalog, multi-select and real click downloads', async () => {
+    const status = rocmStatus();
+    status.models.catalog = fullModelCatalog();
+    const h = await startHarness(status);
+    try {
+      const clickLog = [];
+      const evidenceDir = process.env.TELA_EVIDENCE_DIR || '';
+      const evidencePrefix = process.env.TELA_EVIDENCE_PREFIX || '';
+      const snap = async name => {
+        if (!evidenceDir) return;
+        await h.screenshot(path.join(evidenceDir, evidencePrefix + name));
+      };
+      const ackBox = await h.click('#btnAckOfficialNotice');
+      clickLog.push({ action: 'click', target: '#btnAckOfficialNotice', text: ackBox.text });
+      await h.eval('new Promise(r => setTimeout(r, 80))');
+      const openBox = await h.click('.topbar .top-r button.btn[onclick="openModal(\'modelsModal\')"]');
+      clickLog.push({ action: 'click', target: 'topbar 模型管家', text: openBox.text });
+      await h.eval('new Promise(r => setTimeout(r, 120))');
+      const initial = await h.eval(`(() => ({
+        open: document.getElementById('modelsModal').classList.contains('open'),
+        title: document.getElementById('mgrPkgTitle').textContent,
+        detailsSum: document.getElementById('mgrDetailsSum').textContent,
+        cards: [...document.querySelectorAll('#mgrPkgGrid .pkg')].map(el => ({
+          id: el.dataset.pkg,
+          on: el.classList.contains('on'),
+          clickable: el.getAttribute('onclick'),
+          title: el.querySelector('strong').textContent,
+        })),
+        catalogRows: document.querySelectorAll('#mgrCatalogList .cat-row').length,
+        catalogButtons: [...document.querySelectorAll('#mgrCatalogList button')].map(b => b.getAttribute('onclick')),
+        localRow: [...document.querySelectorAll('#mgrCatalogList .cat-row')].find(r => r.textContent.includes('Local Image W4A8'))?.innerHTML || '',
+        preHidden: document.getElementById('mgrAllPkgs').classList.contains('hidden'),
+        quantHidden: document.getElementById('mgrQuantTools').classList.contains('hidden'),
+      }))()`);
+      await snap('rocm-model-manager-open.png');
+      assert.equal(initial.open, true);
+      assert.equal(initial.preHidden, false);
+      assert.equal(initial.quantHidden, false);
+      assert.equal(initial.title, '勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）');
+      assert.equal(initial.detailsSum, '展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具');
+      assert.deepEqual(initial.cards.map(c => c.id), [
+        'swap', 'image', 'video', 'remake', 'upscale_relayvsr', 'upscale_relayvsr_x4',
+        'upscale_seedvr2_3b', 'upscale_seedvr2_7b', 'latent_upscaler', 'latent_upscaler_lms', 'controlnet_v2',
+      ]);
+      assert.deepEqual(initial.cards.map(c => c.title), [
+        '视频换人 & 多参', '16MP 超清生图', '文生视频 & 首尾帧', 'Viggle Remake 换人/编辑',
+        'RelayVSR ×2 极速超分', 'RelayVSR ×4 极速超分', 'SeedVR2 3B 质感超分',
+        'SeedVR2 7B Sharp 旗舰超分', 'H3 3D-Conv v1 潜空间二采', 'H3 LMS v0.1 锐度潜空间二采', 'Fun ControlNet-Union v2',
+      ]);
+      for (const card of initial.cards) assert.equal(card.clickable, `togglePkg('${card.id}')`);
+      assert.equal(initial.catalogRows, fullModelCatalog().length);
+      assert.ok(!initial.catalogButtons.some(x => /dit_image_(w4a8|int8)/.test(x)));
+      assert.ok(initial.localRow.includes('未安装'));
+      for (const id of ['qwen3vl_int8', 'dit_ref2va_int4', 'dit_fl2va_int4', 'dit_viggle_remake_swap_int4', 'dit_viggle_remake_edit_int4', 'relayvsr_x2_dit']) {
+        assert.ok(initial.catalogButtons.includes(`downloadSingleModel('${id}')`), `missing single download: ${id}`);
+      }
+
+      // All-select button and individual multi-select toggles through real clicks.
+      const allBox = await h.click('#mgrAllPkgs');
+      clickLog.push({ action: 'click', target: '#mgrAllPkgs', text: allBox.text });
+      let selected = await h.eval(`({ pkgs: [...store.mgrPkgs], on: [...document.querySelectorAll('#mgrPkgGrid .pkg.on')].map(el => el.dataset.pkg) })`);
+      assert.equal(selected.pkgs.length, initial.cards.length);
+      assert.deepEqual([...selected.pkgs].sort(), initial.cards.map(c => c.id).sort());
+      assert.deepEqual(selected.on, selected.pkgs);
+
+      for (const id of ['upscale_relayvsr_x4', 'upscale_seedvr2_3b', 'upscale_seedvr2_7b', 'latent_upscaler', 'latent_upscaler_lms', 'controlnet_v2']) {
+        const box = await h.click(`#mgrPkgGrid .pkg[data-pkg="${id}"]`);
+        clickLog.push({ action: 'click', target: `pkg[${id}] off`, text: box.text });
+      }
+      selected = await h.eval(`({ pkgs: [...store.mgrPkgs], on: [...document.querySelectorAll('#mgrPkgGrid .pkg.on')].map(el => el.dataset.pkg) })`);
+      assert.deepEqual(selected.pkgs, ['swap', 'image', 'video', 'remake', 'upscale_relayvsr']);
+      assert.deepEqual(selected.on, selected.pkgs);
+      for (const id of ['image', 'video', 'remake', 'upscale_relayvsr']) {
+        const off = await h.click(`#mgrPkgGrid .pkg[data-pkg="${id}"]`);
+        clickLog.push({ action: 'click', target: `pkg[${id}] off`, text: off.text });
+        const stateOff = await h.eval(`[...store.mgrPkgs]`);
+        assert.ok(!stateOff.includes(id), `${id} should be deselected`);
+        const on = await h.click(`#mgrPkgGrid .pkg[data-pkg="${id}"]`);
+        clickLog.push({ action: 'click', target: `pkg[${id}] on`, text: on.text });
+        const stateOn = await h.eval(`[...store.mgrPkgs]`);
+        assert.ok(stateOn.includes(id), `${id} should be selected`);
+      }
+
+      // Precision selector keeps ROCm formats; switch to INT8 by clicking the segmented button.
+      const precLabels = await h.eval(`[...document.querySelectorAll('#mgrPrecSeg .seg-item')].map(b => b.textContent)`);
+      assert.deepEqual(precLabels, ['W4A8 4bit (本地推荐)', 'INT8 ConvRot']);
+      const int8Box = await h.click('#mgrPrecSeg .seg-item', 1);
+      clickLog.push({ action: 'click', target: 'precision INT8', text: int8Box.text });
+      const prec = await h.eval(`({ mgrPrec: store.mgrPrec, active: [...document.querySelectorAll('#mgrPrecSeg .seg-item.active')].map(b => b.textContent) })`);
+      assert.equal(prec.mgrPrec, 'int8');
+      assert.deepEqual(prec.active, ['INT8 ConvRot']);
+
+      // Scroll the inline catalog and capture the full restored selection/details state.
+      await h.eval(`(() => { document.getElementById('mgrDetailsFold').open = true; document.querySelector('#modelsModal .modal-b').scrollTop = 900; })()`);
+      await h.eval('new Promise(r => setTimeout(r, 120))');
+      await snap('rocm-model-manager-selected-catalog.png');
+      await h.eval(`(() => { document.querySelector('#modelsModal .modal-b').scrollTop = 0; })()`);
+
+      // Single downloads through the rendered catalog buttons across image, video, Viggle and RelayVSR.
+      const singleIds = ['qwen3vl_int8', 'dit_fl2va_int4', 'dit_viggle_remake_swap_int4', 'dit_viggle_remake_edit_int4', 'relayvsr_x2_dit'];
+      for (const id of singleIds) {
+        const box = await h.click(`#mgrCatalogList button[onclick="downloadSingleModel('${id}')"]`);
+        clickLog.push({ action: 'click', target: `downloadSingleModel('${id}')`, text: box.text });
+        await h.eval('new Promise(r => setTimeout(r, 80))');
+      }
+      await h.eval('new Promise(r => setTimeout(r, 150))');
+      const singleReqs = h.state.requests.filter(r => r.path === '/api/download-models' && r.method === 'POST');
+      assert.deepEqual(singleReqs.map(r => r.body), singleIds.map(id => ({ model_ids: [id], download_source: 'auto' })));
+
+      // One-click bundle uses every selected playstyle and the ROCm precision.
+      const bundleBox = await h.click('#mgrDlBtn');
+      clickLog.push({ action: 'click', target: '#mgrDlBtn', text: bundleBox.text });
+      await h.eval('new Promise(r => setTimeout(r, 150))');
+      const bundleReqs = h.state.requests.filter(r => r.path === '/api/download-bundle' && r.method === 'POST');
+      assert.equal(bundleReqs.length, 1);
+      assert.deepEqual(bundleReqs[0].body, {
+        path: '/mock/models',
+        precision: 'int8',
+        playstyles: ['swap', 'image', 'video', 'remake', 'upscale_relayvsr'],
+        download_source: 'auto',
+      });
+      const closed = await h.eval(`!document.getElementById('modelsModal').classList.contains('open')`);
+      assert.equal(closed, true);
+      const clickSummary = {
+        clicks: clickLog,
+        single_requests: singleReqs.map(r => r.body),
+        bundle_request: bundleReqs[0].body,
+      };
+      console.log('ROCm model manager click log:', JSON.stringify(clickSummary));
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }

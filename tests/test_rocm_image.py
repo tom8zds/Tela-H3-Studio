@@ -144,7 +144,7 @@ class RocmImageTests(unittest.TestCase):
             self.assertEqual(missing['backend'], 'rocm')
             self.assertIn('ROCm', missing['summary'])
 
-    def test_image_only_readiness_and_bundle(self):
+    def test_image_readiness_stays_gated_while_bundle_resolves_all_features(self):
         caps = self.doc['capabilities']
         self.scan.update(ready_for_video=True, ready_for_swap=True, ready_for_upscale=True, catalog=[])
         studio._rocm_image_status(self.scan, caps)
@@ -154,9 +154,32 @@ class RocmImageTests(unittest.TestCase):
         self.scan['available_text_encoders'].pop()
         studio._rocm_image_status(self.scan, caps)
         self.assertFalse(self.scan['ready_for_image'])
+        core = ['qwen3vl_int8', 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d']
+        self.assertEqual(studio.build_bundle_model_ids('w4a8', ['image'], rocm=True), core + ['dit_image_w4a8'])
+        self.assertEqual(studio.build_bundle_model_ids('int8', ['image'], rocm=True), core + ['dit_image_int8'])
+        expected = {
+            'swap': ['dit_ref2va_int4', 'lora_pika_ref2va_6step'],
+            'video': ['dit_fl2va_int4', 'lora_lightx2v_fl2va_8step'],
+            'remake': ['dit_viggle_remake_swap_int4', 'dit_viggle_remake_edit_int4'],
+        }
         for prec in ('w4a8', 'int8'):
-            ids = studio.build_bundle_model_ids(prec, ['image'], rocm=True)
-            self.assertEqual(ids, ['qwen3vl_int8', 'image_vae_2d', 'dit_image_' + prec])
+            for style, tail in expected.items():
+                self.assertEqual(studio.build_bundle_model_ids(prec, [style], rocm=True), core + tail, (prec, style))
+        self.assertEqual(studio.build_bundle_model_ids('w4a8', ['upscale_relayvsr'], rocm=True),
+                         ['relayvsr_x2_dit', 'relayvsr_x2_vae'])
+        self.assertEqual(studio.build_bundle_model_ids('w4a8', ['upscale_relayvsr_x4'], rocm=True),
+                         ['relayvsr_x4_dit', 'relayvsr_x4_vae'])
+        self.assertEqual(studio.build_bundle_model_ids('int8', ['latent_upscaler_lms', 'controlnet_v2'], rocm=True),
+                         ['latent_upscaler_lms_v01', 'controlnet_union_v2_int8'])
+        combo = studio.build_bundle_model_ids(
+            'int8', ['swap', 'image', 'video', 'remake', 'upscale_relayvsr', 'upscale_relayvsr_x4'], rocm=True)
+        self.assertEqual(combo, core + [
+            'dit_ref2va_int4', 'lora_pika_ref2va_6step', 'dit_image_int8', 'dit_fl2va_int4',
+            'lora_lightx2v_fl2va_8step', 'dit_viggle_remake_swap_int4', 'dit_viggle_remake_edit_int4',
+            'relayvsr_x2_dit', 'relayvsr_x2_vae', 'relayvsr_x4_dit', 'relayvsr_x4_vae',
+        ])
+        self.assertEqual(len(combo), len(set(combo)))
+        self.assertFalse(any('nvfp4' in mid for mid in combo))
         with self.assertRaises(ValueError):
             studio.build_bundle_model_ids('int4', ['image'], rocm=True)
 
@@ -177,6 +200,154 @@ class RocmImageTests(unittest.TestCase):
             self.assertEqual(result['local_model_ids'], ['dit_image_w4a8'])
             self.assertEqual(result['model_ids'], ['qwen3vl_int8', 'image_vae_2d'])
             self.assertEqual(start.call_args.args[3], result['model_ids'])
+
+    def test_download_services_queue_rocm_combinations_and_single_ids(self):
+        doc = dict(self.doc, backend='rocm', recommended_precision='w4a8',
+                   capabilities={'inpaint': True, 'dit_quant': ['w4a8', 'int8']})
+        scan = {'catalog': [
+            {'id': 'qwen3vl_int8', 'installed': True},
+            {'id': 'video_vae_int8', 'installed': False},
+            {'id': 'audio_vae_fp32', 'installed': True},
+            {'id': 'image_vae_2d', 'installed': False},
+            {'id': 'dit_ref2va_int4', 'installed': True},
+            {'id': 'lora_pika_ref2va_6step', 'installed': False},
+            {'id': 'dit_image_int8', 'installed': False},
+            {'id': 'dit_fl2va_int4', 'installed': False},
+            {'id': 'lora_lightx2v_fl2va_8step', 'installed': False},
+            {'id': 'dit_viggle_remake_swap_int4', 'installed': False},
+            {'id': 'dit_viggle_remake_edit_int4', 'installed': True},
+            {'id': 'relayvsr_x2_dit', 'installed': False},
+            {'id': 'relayvsr_x2_vae', 'installed': False},
+        ]}
+        started = []
+        def fake_start(kind, title, fn, *args):
+            started.append({'kind': kind, 'title': title, 'fn': fn, 'args': args})
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / 'models'
+            mdir.mkdir()
+            cfg = {'models_dir': str(mdir), 'model_download_source': 'auto'}
+            with patch.object(studio, 'load_config', return_value=cfg), \
+                 patch.object(studio, 'save_config'), \
+                 patch.object(studio, 'set_persistent_env_models') as set_env, \
+                 patch.object(studio, 'run_tela_doctor', return_value=doc), \
+                 patch.object(studio, 'scan_models_directory', return_value=scan), \
+                 patch.object(studio.TASKS, 'start_task', side_effect=fake_start):
+                res = studio.api_download_bundle(studio.DownloadBundleReq(
+                    path=str(mdir), precision='int8',
+                    playstyles=['swap', 'image', 'video', 'remake', 'upscale_relayvsr'],
+                    download_source='hf_mirror'))
+                expected = [
+                    'video_vae_int8', 'image_vae_2d', 'lora_pika_ref2va_6step', 'dit_fl2va_int4',
+                    'lora_lightx2v_fl2va_8step', 'dit_viggle_remake_swap_int4', 'relayvsr_x2_dit',
+                    'relayvsr_x2_vae',
+                ]
+                self.assertEqual(res['model_ids'], expected)
+                self.assertEqual(res['local_model_ids'], ['dit_image_int8'])
+                self.assertEqual(res['queued_models'], len(expected))
+                self.assertEqual(res['precision'], 'int8')
+                self.assertEqual(res['download_source'], 'hf_mirror')
+                self.assertEqual(started[-1]['args'][0], expected)
+                self.assertEqual(started[-1]['args'][1], mdir)
+                self.assertEqual(started[-1]['args'][3], 'hf_mirror')
+                self.assertIn('INT8', started[-1]['title'])
+                set_env.assert_called_once_with(str(mdir))
+                self.assertEqual(cfg['model_download_source'], 'hf_mirror')
+                self.assertTrue(cfg['onboarding_done'])
+
+                res_single = studio.api_download_models(studio.DownloadReq(
+                    model_ids=['dit_fl2va_int4', 'dit_fl2va_int4', 'dit_viggle_remake_edit_int4'],
+                    download_source='modelscope'))
+                self.assertEqual(res_single, {'ok': True, 'download_source': 'modelscope'})
+                self.assertEqual(started[-1]['args'][0], ['dit_fl2va_int4', 'dit_viggle_remake_edit_int4'])
+                self.assertEqual(started[-1]['args'][3], 'modelscope')
+                self.assertEqual(cfg['model_download_source'], 'modelscope')
+
+                before = len(started)
+                with self.assertRaises(studio.HTTPException):
+                    studio.api_download_bundle(studio.DownloadBundleReq(path=str(mdir), precision='int4', playstyles=['swap']))
+                with self.assertRaises(studio.HTTPException):
+                    studio.api_download_models(studio.DownloadReq(model_ids=['dit_image_w4a8']))
+                self.assertEqual(len(started), before)
+
+    def test_rocm_bundle_auto_precision_falls_back_to_engine_formats(self):
+        doc = dict(self.doc, backend='rocm', capabilities={'inpaint': True, 'dit_quant': ['int8']})
+        scan = {'catalog': []}
+        started = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, 'load_config', return_value={'models_dir': tmp, 'model_download_source': 'auto'}), \
+             patch.object(studio, 'save_config'), \
+             patch.object(studio, 'set_persistent_env_models'), \
+             patch.object(studio, 'run_tela_doctor', return_value=doc), \
+             patch.object(studio, 'scan_models_directory', return_value=scan), \
+             patch.object(studio.TASKS, 'start_task', side_effect=lambda *a: started.append(a)):
+            res = studio.api_download_bundle(studio.DownloadBundleReq(path=tmp, precision='auto', playstyles=['image']))
+            self.assertEqual(res['precision'], 'int8')
+            self.assertEqual(res['model_ids'], [
+                'qwen3vl_int8', 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d',
+            ])
+            self.assertEqual(res['local_model_ids'], ['dit_image_int8'])
+
+    def test_rocm_bundle_keeps_local_image_association_and_rejects_local_only_queue(self):
+        doc = dict(self.doc, backend='rocm', recommended_precision='w4a8',
+                   capabilities={'inpaint': True, 'dit_quant': ['w4a8', 'int8']})
+        installed_core = {'catalog': [
+            {'id': mid, 'installed': True}
+            for mid in ('qwen3vl_int8', 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d')
+        ]}
+        started = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, 'load_config', return_value={'models_dir': tmp, 'model_download_source': 'auto'}), \
+             patch.object(studio, 'save_config'), \
+             patch.object(studio, 'set_persistent_env_models') as set_env, \
+             patch.object(studio, 'run_tela_doctor', return_value=doc), \
+             patch.object(studio, 'scan_models_directory', return_value=installed_core), \
+             patch.object(studio.TASKS, 'start_task', side_effect=lambda *a: started.append(a)):
+            with self.assertRaises(studio.HTTPException) as ctx:
+                studio.api_download_bundle(studio.DownloadBundleReq(path=tmp, precision='w4a8', playstyles=['image']))
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertIn('请关联本地 ROCm H3 Image 底座目录', str(ctx.exception.detail))
+            set_env.assert_not_called()
+            self.assertEqual(started, [])
+
+    def test_http_download_endpoints_accept_rocm_bundle_and_single_requests(self):
+        from fastapi.testclient import TestClient
+        doc = dict(self.doc, backend='rocm', recommended_precision='w4a8',
+                   capabilities={'inpaint': True, 'dit_quant': ['w4a8', 'int8']})
+        scan = {'catalog': [
+            {'id': 'qwen3vl_int8', 'installed': True},
+            {'id': 'video_vae_int8', 'installed': True},
+            {'id': 'audio_vae_fp32', 'installed': True},
+            {'id': 'image_vae_2d', 'installed': True},
+            {'id': 'dit_image_w4a8', 'installed': False},
+            {'id': 'dit_ref2va_int4', 'installed': False},
+            {'id': 'lora_pika_ref2va_6step', 'installed': False},
+        ]}
+        started = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {'models_dir': tmp, 'model_download_source': 'auto'}
+            client = TestClient(studio.app)
+            with patch.object(studio, 'load_config', return_value=cfg), \
+                 patch.object(studio, 'save_config'), \
+                 patch.object(studio, 'set_persistent_env_models'), \
+                 patch.object(studio, 'run_tela_doctor', return_value=doc), \
+                 patch.object(studio, 'scan_models_directory', return_value=scan), \
+                 patch.object(studio.TASKS, 'start_task', side_effect=lambda kind, title, fn, *args: started.append(args)):
+                r = client.post('/api/download-bundle', json={
+                    'path': tmp, 'precision': 'w4a8', 'playstyles': ['swap', 'image'],
+                    'download_source': 'huggingface'})
+                self.assertEqual(r.status_code, 200, r.text)
+                bundle = r.json()
+                self.assertEqual(bundle['model_ids'], ['dit_ref2va_int4', 'lora_pika_ref2va_6step'])
+                self.assertEqual(bundle['local_model_ids'], ['dit_image_w4a8'])
+                self.assertEqual(bundle['download_source'], 'huggingface')
+                self.assertEqual(started[-1][3], 'huggingface')
+
+                r2 = client.post('/api/download-models', json={
+                    'model_ids': ['relayvsr_x2_dit', 'relayvsr_x2_dit'], 'download_source': 'modelscope'})
+                self.assertEqual(r2.status_code, 200, r2.text)
+                self.assertEqual(r2.json()['download_source'], 'modelscope')
+                self.assertEqual(started[-1][0], ['relayvsr_x2_dit'])
+                self.assertEqual(started[-1][3], 'modelscope')
 
     def test_no_cuda_install_or_model_overwrite_on_rocm(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(studio, '_tela_binary_is_rocm', return_value=True), \
@@ -200,6 +371,29 @@ class RocmImageTests(unittest.TestCase):
             ffmpeg.assert_not_called()
             studio._worker_fix_all_env()
             cuda.assert_not_called()
+
+    def test_rocm_worker_dedupes_and_skips_valid_existing_files_without_cuda(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, '_tela_binary_is_rocm', return_value=True), \
+             patch.object(studio, '_ensure_download_sdks') as sdks, \
+             patch.object(studio, '_worker_fix_cublas') as cuda, \
+             patch.object(studio, '_worker_fix_ffmpeg') as ffmpeg, \
+             patch.object(studio, '_is_valid_downloaded_model', return_value=True) as valid, \
+             patch.object(studio, 'TASKS', studio.TaskManager()):
+            root = Path(tmp)
+            tasks = studio.TASKS
+            res = studio._worker_download_models(
+                ['qwen3vl_int8', 'qwen3vl_int8'], root, download_source='hf_mirror')
+            self.assertEqual(res['download_source'], 'hf_mirror')
+            self.assertEqual(res['completed'], ['qwen3vl_32b_minimax_h3_int8_convrot.safetensors'])
+            snap = tasks.download_snapshot()
+            self.assertEqual(len(snap), 1)
+            self.assertEqual(snap[0]['id'], 'qwen3vl_int8')
+            self.assertEqual(snap[0]['state'], 'installed')
+            self.assertEqual(valid.call_count, 1)
+            sdks.assert_called_once_with('hf_mirror')
+            cuda.assert_not_called()
+            ffmpeg.assert_not_called()
 
     def test_unsupported_workflows_do_not_reach_the_queue(self):
         for kind in ('video', 'swap', 'upscale'):
