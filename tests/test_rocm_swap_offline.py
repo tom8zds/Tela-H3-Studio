@@ -335,10 +335,16 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             self.assertEqual(page.status_code, 200)
             for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', "remake-swap",
                            '新角色照片', '正面全身 / 半身', '原动作视频',
-                           '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV'):
+                           '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
+                           '<div class="lbl">输出帧数</div>', '<option value="auto">自动</option>',
+                           '<div class="lbl">注意力精度 (attn)</div>',
+                           '当前 ROCm 引擎换人能力不完整：缺少 remake-swap / viggle_swap / swap_attention',
+                           "toast('原动作视频不含音轨')"):
                 self.assertIn(needle, page.text)
             for forbidden in ('stSwapRocmNote', '有声驱动视频', '完整单张角色设定图',
-                              '界面不宣称身份验证通过', 'ROCm 实验性'):
+                              '界面不宣称身份验证通过', 'ROCm 实验性',
+                              '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
+                              '需要 remake-swap', '请上传包含音轨的有声视频'):
                 self.assertNotIn(forbidden, page.text)
 
             submit = self.session.post(self.base + "/api/generate/swap", json=payload, timeout=10)
