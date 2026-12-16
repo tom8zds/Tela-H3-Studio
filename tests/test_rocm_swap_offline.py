@@ -41,7 +41,9 @@ if argv[:1] == ["doctor"]:
         "gpus": [{"device": 0, "name": "Simulated Radeon gfx1100", "arch": "gfx1100",
                   "vram_total_mb": 16384, "vram_free_mb": 15000}],
         "capabilities": {
-            "swap": True, "swap_engines": ["viggle_swap"], "swap_cli": "remake-swap",
+            "swap": True,
+            "swap_engines": [e for e in os.environ.get("FAKE_TELA_SWAP_ENGINES", "viggle_swap").split(",") if e],
+            "swap_cli": "remake-swap",
             "swap_attention": ["bf16", "bf16-wmma", "int8", "ck-int8-tiled"],
             "inpaint": True, "dit_quant": ["w4a8", "int8"],
         },
@@ -155,12 +157,17 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
         self.tok_dir.mkdir(parents=True)
         (self.tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
         (self.tok_dir / "merges.txt").write_text("", encoding="utf-8")
+        self.pika_lora = self.models_dir / "loras" / "pika_h3_flex_ref2va_v1_bf16.safetensors"
+        self.pika_lora.parent.mkdir(parents=True, exist_ok=True)
+        self.pika_lora.write_bytes(b"pika lora")
         self.cfg_file = self.root / "studio_config.json"
         self.cfg_file.write_text(json.dumps({
             "models_dir": str(self.models_dir), "comfyui_fallback": False, "gpu_device": 0,
             "auto_check_update": False, "llm_auto_analyze": False,
         }), encoding="utf-8")
         self.capture = self.root / "tela_capture.json"
+        self.scan_extra = []
+        self.swap_engines_env = "viggle_swap"
         self.server = None
 
     def tearDown(self):
@@ -171,12 +178,13 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _fake_scan(self, models_path=None, gpu_cc=0, extra_roots=None, tela_version="", **_kw):
+        dits = [
+            {"filename": "viggle-remake-swap-int4.safetensors",
+             "abs_path": str(self.models_dir / "diffusion_models" / "viggle-remake-swap-int4.safetensors"),
+             "role": "remake_swap", "precision": "int4", "compatible": True, "size_gb": 8.0},
+        ] + list(self.scan_extra)
         return copy.deepcopy({
-            "available_dit": [
-                {"filename": "viggle-remake-swap-int4.safetensors",
-                 "abs_path": str(self.models_dir / "diffusion_models" / "viggle-remake-swap-int4.safetensors"),
-                 "role": "remake_swap", "precision": "int4", "compatible": True, "size_gb": 8.0},
-            ],
+            "available_dit": dits,
             "available_text_encoders": [
                 {"filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
                  "abs_path": str(self.models_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
@@ -188,11 +196,16 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
                 {"id": "audio_vae_fp32", "installed": True,
                  "abs_path": str(self.models_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors")},
             ],
-            "available_loras": [], "available_image_vaes": [], "available_upscalers": [],
+            "available_loras": [
+                {"filename": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+                 "abs_path": str(self.pika_lora), "role": "ref2va",
+                 "size_gb": 1.96, "from_fallback": False},
+            ], "available_image_vaes": [], "available_upscalers": [],
             "available_latent_upscalers": [], "available_controlnets": [], "available_dials": [],
             "available_refmods": [], "available_dwd_adapters": [],
             "incompatible_dit": [], "has_h3_image_dit": False,
-            "has_viggle_remake_swap": True, "has_viggle_remake_edit": False,
+            "has_viggle_remake_swap": True,
+            "has_viggle_remake_edit": any(d.get("role") == "remake_edit" for d in dits),
             "ready_for_image": False, "ready_for_video": False, "ready_for_swap": True,
             "ready_for_upscale": False, "core_ready": True,
             "qwen_tokenizer_dir": str(self.tok_dir),
@@ -252,6 +265,7 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, {
             "FAKE_TELA_CAPTURE": str(self.capture),
             "FAKE_TELA_SLOW": "0",
+            "FAKE_TELA_SWAP_ENGINES": self.swap_engines_env,
         }))
         old_route.app.directory = str(self.out_dir)
         old_route.app.all_directories = [str(self.out_dir)]
@@ -536,6 +550,284 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             # no leftover temp/meta files from the canceled run (one meta per completed run)
             leftovers = list((self.out_dir / "swaps").glob("*.meta.json"))
             self.assertEqual(len(leftovers), 2)
+        finally:
+            if old_route is not None:
+                old_route.app.directory = old_route_dir
+                old_route.app.all_directories = old_route_dirs
+            stack.close()
+            if self.server is not None:
+                self.server.should_exit = True
+                if getattr(self, "_thread", None):
+                    self._thread.join(timeout=5)
+                self.server = None
+
+
+    def test_http_ref2va_and_viggle_edit_multi_engine_routes(self):
+        self.swap_engines_env = "ref2va,viggle_swap,viggle_edit"
+        self.scan_extra = [
+            {"filename": "minimax-h3-ref2va-int4.safetensors",
+             "abs_path": str(self.models_dir / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors"),
+             "role": "ref2va", "precision": "int4", "compatible": True, "size_gb": 8.0},
+            {"filename": "viggle-remake-edit-int4.safetensors",
+             "abs_path": str(self.models_dir / "diffusion_models" / "viggle-remake-edit-int4.safetensors"),
+             "role": "remake_edit", "precision": "int4", "compatible": True, "size_gb": 8.0},
+        ]
+        stack = ExitStack()
+        old_route = old_route_dir = old_route_dirs = None
+        try:
+            old_route, old_route_dir, old_route_dirs = self._enter_isolated(stack)
+            status = self._start()
+            caps = status["env"]["doctor"]["capabilities"]
+            self.assertEqual(caps["swap_engines"], ["ref2va", "viggle_swap", "viggle_edit"])
+            self.assertEqual(status["models"]["swap_ready_engines"],
+                             ["ref2va", "viggle_swap", "viggle_edit"])
+            self.assertEqual(status["models"]["swap_declared_engines"],
+                             ["ref2va", "viggle_swap", "viggle_edit"])
+            for engine in ("ref2va", "viggle_swap", "viggle_edit"):
+                self.assertTrue(status["models"]["swap_engine_status"][engine]["ready"], engine)
+                self.assertEqual(status["models"]["swap_engine_status"][engine]["missing"], [], engine)
+            self.assertTrue(status["models"]["ready_for_swap"])
+            # Three-route page keeps original swap copy and no adaptation-only banners.
+            page = self.session.get(self.base + "/", timeout=5)
+            self.assertEqual(page.status_code, 200)
+            for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', 'id="bSwapAttnQuant"',
+                           '新角色照片', '正面全身 / 半身', '原动作视频', '待编辑原视频',
+                           '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
+                           '自动匹配当前换人/编辑底座',
+                           '<div class="lbl">输出帧数</div>', '<option value="auto">自动</option>',
+                           '<div class="lbl">注意力精度 (attn)</div>',
+                           "toast('原动作视频不含音轨')"):
+                self.assertIn(needle, page.text)
+            for forbidden in ('stSwapRocmNote', '有声驱动视频', '待编辑有声原视频',
+                              '完整单张角色设定图', '角色参考图 #1', '最多 6 张',
+                              'ROCM_SWAP_ENGINE_AUTO_LABELS', 'ROCm 实验性',
+                              '界面不宣称身份验证通过', 'ROCm 6步', 'ROCm 引擎默认调度',
+                              '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
+                              '需要 remake-swap', '请上传包含音轨的有声视频'):
+                self.assertNotIn(forbidden, page.text)
+
+            def upload(name, data, mime):
+                resp = self.session.post(
+                    self.base + "/api/upload",
+                    files={"file": (name, data, mime)}, timeout=5,
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                return resp.json()
+
+            role = upload("Dama 完整设定图.png", b"\x89PNG\r\n\x1a\nfakepng", "image/png")
+            extra = upload("Dusk 关键帧参考.png", b"\x89PNG\r\n\x1a\nfakepng2", "image/png")
+            source_meta = {
+                "width": 736, "height": 1312, "nb_frames": 107,
+                "duration": 107 / 24.0, "has_audio": True,
+            }
+            guide = upload("Cara 有声 107帧.mp4",
+                           json.dumps({"fake_media": source_meta}).encode(), "video/mp4")
+
+            base_payload = {
+                "swap_engine": "viggle_swap", "checkpoint": "auto",
+                "lora": "none", "lora_strength": 1.0, "extra_loras": [],
+                "dit_quant": "auto", "attn_quant": "auto", "vae_dec_quant": "int8",
+                "text_encoder": "", "ref_tokens": "full", "use_codecopsd": False,
+                "ref_cache": "off", "pins": "", "keyframe_until": 0.9, "ref_mask": "",
+                "role_image": role["path"], "extra_ref_images": [], "refmods": [],
+                "guide_video": guide["path"], "role_desc": "a woman in a red dress",
+                "target_desc": "", "custom_prompt": "A woman in a red dress walks with a bright smile.",
+                "char_type": "realistic", "prompt_style": "concise",
+                "is_turnaround": False, "keep_bg": True, "blur_mode": "none",
+                "guide_mp": "auto", "duration_mode": "preview_5s", "start_sec": 0,
+                "aspect": "auto", "mp": "0.98", "size": "auto",
+                "sampler": "auto", "steps": 0, "cfg": 1.0, "shift": "", "knots": "",
+                "spark_mode": "off", "spark_reblock_reuse": "off",
+                "step_cache": "off", "window_mode": "auto", "window_frames": 141,
+                "window_overlap": 39, "audio_mode": "auto", "frames": 39,
+                "seed": 12345, "out_name": "",
+                "upscaler": "off", "latent_upscaler": "off", "controlnet": "off",
+                "dials": [], "extra_args": "", "expert_override": False,
+            }
+
+            # Legacy W02 route stays unchanged even when all three engines are declared.
+            swap_pre = self.session.post(
+                self.base + "/api/preview-cmd",
+                json={"task": "swap", "mode": "beginner", "fresh": True, "params": base_payload},
+                timeout=10,
+            ).json()
+            self.assertEqual(swap_pre["conflicts"], [])
+            self.assertTrue(swap_pre["readiness"]["ready"], swap_pre["readiness"])
+            self.assertNotIn("--swap-engine", swap_pre["cmd_display"])
+            self.assertNotIn("--lora", swap_pre["cmd_display"])
+            self.assertIn("remake-swap --stage check", swap_pre["cmd_display"])
+            self.assertNotIn("--pins", swap_pre["cmd_display"])
+            self.assertIn("Euler 6 步", swap_pre["vram_plan"]["summary"])
+            self.assertEqual(swap_pre["effective"]["swap_engine"], "viggle_swap")
+
+            routes = [
+                dict(
+                    engine="ref2va",
+                    payload=dict(base_payload, swap_engine="ref2va",
+                                 extra_ref_images=[extra["path"]],
+                                 role_desc="a woman in a blue coat", custom_prompt="",
+                                 pins="", keyframe_until=0.9),
+                    workflow="Ref2VA Classic Swap", pins="",
+                    summary_needle="Ref2VA 经典换人", log_needle="ROCm Ref2VA 经典换人",
+                    fit_exact=False, schedule="Pika Flex 6 步 LCM", sampler="lcm", steps=6,
+                ),
+                dict(
+                    engine="viggle_edit",
+                    payload=dict(base_payload, swap_engine="viggle_edit",
+                                 extra_ref_images=[extra["path"]],
+                                 role_desc="",
+                                 custom_prompt="Remove the wind turbine while keeping the sky and camera motion.",
+                                 pins="0,none", keyframe_until=0.9),
+                    workflow="Viggle Remake Edit", pins="0,none",
+                    summary_needle="Viggle Remake Edit", log_needle="ROCm Viggle Edit",
+                    fit_exact=True, schedule="引擎默认调度", sampler="", steps=0,
+                ),
+            ]
+            for route in routes:
+                engine = route["engine"]
+                payload = route["payload"]
+                with self.subTest(engine=engine):
+                    pre = self.session.post(
+                        self.base + "/api/preview-cmd",
+                        json={"task": "swap", "mode": "pro", "fresh": True, "params": payload},
+                        timeout=10,
+                    ).json()
+                    self.assertEqual(pre["conflicts"], [], pre)
+                    self.assertTrue(pre["readiness"]["ready"], pre["readiness"])
+                    display = pre["cmd_display"]
+                    self.assertIn("remake-swap --stage check", display)
+                    self.assertIn(f"--swap-engine {engine}", display)
+                    self.assertIn("--size 736x1312", display)
+                    self.assertIn("--frames 39", display)
+                    if route["fit_exact"]:
+                        self.assertIn("--fit exact", display)
+                    else:
+                        self.assertNotIn("--fit", display)
+                    if engine == "ref2va":
+                        self.assertIn("--lora", display)
+                        self.assertIn(Path(self.pika_lora).name, display)
+                    else:
+                        self.assertNotIn("--lora", display)
+                    self.assertIn("--seed 12345", display)
+                    self.assertIn("--quant attn=ck-int8-tiled", display)
+                    self.assertIn("--guide-mp 0.28", display)
+                    self.assertIn(Path(role["path"]).name, display)
+                    self.assertIn(Path(extra["path"]).name, display)
+                    for forbidden in ("--steps", "--cfg", "--sampler", "--knots", "--keyframe-until"):
+                        self.assertNotIn(forbidden, display)
+                    if route["pins"]:
+                        self.assertIn(f"--pins {route['pins']}", display)
+                    else:
+                        self.assertNotIn("--pins", display)
+                    eff = pre["effective"]
+                    self.assertEqual(eff["swap_engine"], engine)
+                    self.assertEqual(eff["swap_cli"], "remake-swap")
+                    self.assertEqual(eff["rocm_workflow"], route["workflow"])
+                    self.assertEqual(eff["pins"], route["pins"])
+                    self.assertEqual(eff["frames"], 39)
+                    self.assertEqual(eff["size"], "736x1312")
+                    self.assertEqual(eff["sampler"], route["sampler"])
+                    self.assertEqual(eff["steps"], route["steps"])
+                    self.assertEqual(len(eff["ref_images"]), 2)
+                    self.assertIn(route["summary_needle"], pre["vram_plan"]["summary"])
+                    self.assertIn(route["schedule"], pre["vram_plan"]["summary"])
+                    self.assertNotIn("Euler 6 步", pre["vram_plan"]["summary"])
+
+                    capture_path = self.root / f"capture_{engine}.json"
+                    with patch.dict(os.environ, {"FAKE_TELA_CAPTURE": str(capture_path)}):
+                        submit = self.session.post(self.base + "/api/generate/swap", json=payload, timeout=10)
+                        self.assertEqual(submit.status_code, 200, submit.text)
+                        self.assertTrue(submit.json()["ok"])
+                        history_item = None
+                        deadline = time.monotonic() + 20
+                        while time.monotonic() < deadline:
+                            hist = self.session.get(self.base + "/api/history?kind=swap", timeout=5).json()
+                            done = [it for it in hist["items"]
+                                    if it.get("status") == "done"
+                                    and (it.get("result") or {}).get("swap_engine") == engine]
+                            if done:
+                                history_item = done[0]
+                                break
+                            time.sleep(0.12)
+                    self.assertIsNotNone(history_item, f"{engine} task did not finish")
+                    result = history_item["result"]
+                    self.assertEqual(result["swap_engine"], engine)
+                    self.assertEqual(result["rocm_workflow"], route["workflow"])
+                    self.assertEqual(result["pins"], route["pins"])
+                    self.assertEqual(result["frames"], 39)
+                    self.assertEqual(result["size"], "736x1312")
+                    self.assertTrue(result["rocm_swap"])
+                    self.assertTrue(result["audio_verified"])
+                    self.assertFalse(result["identity_verified"])
+                    out_video = self.session.get(self.base + result["url"], timeout=5)
+                    self.assertEqual(out_video.status_code, 200)
+                    self.assertIn(b"fake_media", out_video.content)
+                    self.assertEqual(self.session.get(self.base + result["orig_url"], timeout=5).status_code, 200)
+                    meta = json.loads(Path(result["path"]).with_suffix(".meta.json").read_text(encoding="utf-8"))
+                    self.assertEqual(meta["swap_engine"], engine)
+                    self.assertEqual(meta["rocm_workflow"], route["workflow"])
+                    self.assertEqual(meta["pins"], route["pins"])
+                    self.assertEqual(meta["lora"], "pika_h3_flex_ref2va_v1_bf16.safetensors" if engine == "ref2va" else "none")
+                    self.assertEqual(meta["params"]["swap_engine"], engine)
+                    self.assertFalse(meta["identity_verified"])
+
+                    capture = json.loads(capture_path.read_text(encoding="utf-8"))
+                    self.assertEqual(capture["stage"], "render")
+                    argv = capture["argv"]
+                    self.assertEqual(argv[0], "remake-swap")
+                    self.assertEqual(argv[argv.index("--swap-engine") + 1], engine)
+                    self.assertEqual(argv[argv.index("--stage") + 1], "render")
+                    self.assertEqual([argv[i + 1] for i, x in enumerate(argv) if x == "--ref"],
+                                     [role["path"], extra["path"]])
+                    self.assertEqual(argv[argv.index("--size") + 1], "736x1312")
+                    self.assertEqual(argv[argv.index("--frames") + 1], "39")
+                    if route["fit_exact"]:
+                        self.assertEqual(argv[argv.index("--fit") + 1], "exact")
+                    else:
+                        self.assertNotIn("--fit", argv)
+                    if engine == "ref2va":
+                        self.assertEqual(argv[argv.index("--lora") + 1], str(self.pika_lora))
+                    else:
+                        self.assertNotIn("--lora", argv)
+                    self.assertEqual(argv[argv.index("--seed") + 1], "12345")
+                    self.assertEqual(argv[argv.index("--quant") + 1], "attn=ck-int8-tiled")
+                    self.assertEqual(argv[argv.index("--guide-mp") + 1], "0.28")
+                    if route["pins"]:
+                        self.assertEqual(argv[argv.index("--pins") + 1], route["pins"])
+                    else:
+                        self.assertNotIn("--pins", argv)
+                    self.assertNotIn("--keyframe-until", argv)
+                    for flag in ("--steps", "--cfg", "--sampler", "--knots"):
+                        self.assertNotIn(flag, argv)
+                    self.assertEqual(capture["env"]["TELA_SWAP_MEMORY"], "compact+1536")
+                    self.assertEqual(capture["env"]["TELA_VIDEO_CHUNK"], "auto")
+                    self.assertEqual(capture["env"]["TELA_VIDEO_GEMM"], "rank4x4")
+                    logs = self.session.get(self.base + "/api/logs/full", timeout=5).json()["lines"]
+                    log_text = "\n".join(logs)
+                    self.assertIn(route["log_needle"], log_text)
+                    self.assertIn("remake-swap --stage render", log_text)
+
+            # Edit pins are validated before queue entry; no task is created on conflict.
+            bad_edit = dict(routes[1]["payload"], pins="0,999")
+            bad_pre = self.session.post(
+                self.base + "/api/preview-cmd",
+                json={"task": "swap", "mode": "pro", "fresh": True, "params": bad_edit},
+                timeout=10,
+            ).json()
+            self.assertFalse(bad_pre["readiness"]["ready"])
+            self.assertIn("pins_out_of_range", {c["id"] for c in bad_pre["conflicts"]})
+            bad_submit = self.session.post(self.base + "/api/generate/swap", json=bad_edit, timeout=10)
+            self.assertEqual(bad_submit.status_code, 400)
+            self.assertIn("帧", bad_submit.json()["detail"])
+            # Unsupported per-mode parameter is rejected clearly instead of falling back.
+            bad_engine = dict(routes[0]["payload"], swap_engine="unknown_engine")
+            bad_engine_pre = self.session.post(
+                self.base + "/api/preview-cmd",
+                json={"task": "swap", "mode": "pro", "fresh": True, "params": bad_engine},
+                timeout=10,
+            ).json()
+            self.assertFalse(bad_engine_pre["readiness"]["ready"])
+            self.assertIn("rocm_swap_engine", {c["id"] for c in bad_engine_pre["conflicts"]})
         finally:
             if old_route is not None:
                 old_route.app.directory = old_route_dir

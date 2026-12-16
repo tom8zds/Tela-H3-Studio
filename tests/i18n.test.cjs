@@ -1141,6 +1141,7 @@ test('ROCm swap restores duration and start controls without implicit 39 frames'
   // Restored original controls are no longer hidden/forced to 39 by ROCm CSS/markup.
   assert.ok(!html.includes('.rocm-swap #bSwapDurWrap'));
   assert.ok(!html.includes('.rocm-swap #pSwapDurWrap'));
+  assert.ok(!html.includes('.rocm-swap #psExtraWrap'));
   assert.ok(!html.includes('id="bSwapFrames" value="39"'));
   assert.ok(!html.includes('id="psSwapFrames" value="39"'));
   assert.ok(html.includes('<option value="preview_5s">先试 5 秒（推荐）</option>'));
@@ -1211,6 +1212,59 @@ test('ROCm swap restores duration and start controls without implicit 39 frames'
   assert.equal(run('state.swap.frames'),39);
   assert.equal(get('bSwapFrames').value,'39');
   assert.equal(get('psSwapFrames').value,'39');
+
+  // Multi-route ROCm limits: Ref2VA 1..9 refs (8 extra), Edit 1..16 (15 extra),
+  // Viggle Swap stays single-reference; all share duration/start/frame payload.
+  run("appStatus.env.doctor.capabilities.swap_engines=['ref2va','viggle_swap','viggle_edit'];");
+  run("syncSwapField('dur','preview_5s');syncSwapField('start',2);syncSwapField('frames','');");
+  assert.equal(run("setSwapEngine('ref2va',{preserveMp:true,preserveCkpt:true,silent:true});swapExtraRefLimit()"),8);
+  assert.equal(get('psExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),true);
+  assert.equal(get('psPinsRow').classList.contains('hidden'),true);
+  run("state.swap.extraRefs=[];for(let i=0;i<10;i++)applyUploadedFile('swapExtra',{path:'/r'+(i+2)+'.png',url:'/u'+(i+2),name:'r'+(i+2)+'.png',orig_name:'r'+(i+2)+'.png'});");
+  assert.equal(run('state.swap.extraRefs.length'),8);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.swap_engine,'ref2va',ui);
+    assert.equal(p.extra_ref_images.length,8,ui);
+    assert.equal(p.pins,'',ui);
+    assert.equal(p.frames,null,ui);
+    assert.equal(p.duration_mode,'preview_5s',ui);
+    assert.equal(p.start_sec,2,ui);
+  }
+  run("setSwapEngine('viggle_edit',{preserveMp:true,preserveCkpt:true,silent:true});syncSwapField('pins','0,1');");
+  assert.equal(run('swapExtraRefLimit()'),15);
+  assert.equal(get('psExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),false);
+  assert.equal(get('psPinsRow').classList.contains('hidden'),false);
+  run("state.swap.extraRefs=[];for(let i=0;i<17;i++)applyUploadedFile('swapExtra',{path:'/e'+(i+2)+'.png',url:'/ue'+(i+2),name:'e'+(i+2)+'.png',orig_name:'e'+(i+2)+'.png'});state.swap.customPrompt='Edit the clip.';");
+  assert.equal(run('state.swap.extraRefs.length'),15);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.swap_engine,'viggle_edit',ui);
+    assert.equal(p.extra_ref_images.length,15,ui);
+    assert.equal(p.pins,'0,1',ui);
+    assert.equal(p.frames,null,ui);
+    assert.equal(p.duration_mode,'preview_5s',ui);
+    assert.equal(p.start_sec,2,ui);
+  }
+  run("setSwapEngine('viggle_swap',{preserveMp:true,preserveCkpt:true,silent:true});");
+  assert.equal(run('swapExtraRefLimit()'),0);
+  assert.equal(get('psExtraWrap').classList.contains('hidden'),true);
+  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),true);
+  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),true);
+  assert.equal(get('psPinsRow').classList.contains('hidden'),true);
+  run("state.swap.extraRefs=[];applyUploadedFile('swapExtra',{path:'/s.png',url:'/us.png',name:'s.png',orig_name:'s.png'});");
+  assert.equal(run('state.swap.extraRefs.length'),0);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.swap_engine,'viggle_swap',ui);
+    assert.equal(p.extra_ref_images.length,0,ui);
+    assert.equal(p.pins,'',ui);
+    assert.equal(p.frames,null,ui);
+  }
 });
 
 test('ROCm video acceleration shares both forms and keeps Turbo separate from TeaCache',async()=>{

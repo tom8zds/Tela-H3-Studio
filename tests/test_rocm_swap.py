@@ -19,13 +19,18 @@ class RocmSwapTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.role = self.root / "角色素材 目录" / "Dama 完整设定图.png"
+        self.extra = self.root / "角色素材 目录" / "Dusk 关键帧参考.png"
         self.guide = self.root / "驱动素材 目录" / "Cara 有声 107帧.mp4"
         self.role.parent.mkdir(parents=True)
         self.guide.parent.mkdir(parents=True)
         self.role.write_bytes(b"png")
+        self.extra.write_bytes(b"png")
         self.guide.write_bytes(b"mp4")
         self.models_dir = self.root / "模型 根目录"
         self.models_dir.mkdir(parents=True)
+        self.pika_lora = self.models_dir / "loras" / "pika_h3_flex_ref2va_v1_bf16.safetensors"
+        self.pika_lora.parent.mkdir(parents=True)
+        self.pika_lora.write_bytes(b"pika lora")
         self.tok_dir = self.root / "独立 tokenizer" / "qwen25_tokenizer"
         self.tok_dir.mkdir(parents=True)
         (self.tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
@@ -60,6 +65,9 @@ class RocmSwapTests(unittest.TestCase):
                 {"filename": "viggle-remake-swap-int4.safetensors",
                  "abs_path": str(self.models_dir / "diffusion_models" / "viggle-remake-swap-int4.safetensors"),
                  "role": "remake_swap", "precision": "int4", "compatible": True},
+                {"filename": "minimax-h3-ref2va-int4.safetensors",
+                 "abs_path": str(self.models_dir / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors"),
+                 "role": "ref2va", "precision": "int4", "compatible": True},
             ],
             "available_text_encoders": [
                 {"filename": "qwen3vl_32b_minimax_h3_w4a8.safetensors", "precision": "w4a8"},
@@ -75,7 +83,11 @@ class RocmSwapTests(unittest.TestCase):
             ],
             "qwen_tokenizer_dir": str(self.tok_dir),
             "available_refmods": [],
-            "available_loras": [],
+            "available_loras": [
+                {"filename": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+                 "abs_path": str(self.pika_lora), "role": "ref2va",
+                 "size_gb": 1.96, "from_fallback": False},
+            ],
         }
         self.base_req = dict(
             swap_engine="viggle_swap", checkpoint="auto", role_image=str(self.role),
@@ -84,6 +96,12 @@ class RocmSwapTests(unittest.TestCase):
             role_desc="a woman in a red dress", custom_prompt="", audio_mode="auto",
             lora="none",
         )
+
+    def _doc_all(self, engines=("ref2va", "viggle_swap", "viggle_edit")):
+        doc = copy.deepcopy(self.doc)
+        doc["capabilities"] = copy.deepcopy(self.caps)
+        doc["capabilities"]["swap_engines"] = list(engines)
+        return doc
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -361,7 +379,8 @@ class RocmSwapTests(unittest.TestCase):
         empty_root.mkdir()
         self.assertEqual(scan_models_directory(empty_root, gpu_cc=0)["qwen_tokenizer_dir"], "")
 
-    def _worker_env(self, out_root, env_checks=None, fail_mode=""):
+    def _worker_env(self, out_root, env_checks=None, fail_mode="", req_overrides=None,
+                    doc=None, scan=None):
         """Run _worker_gen_swap with fake FFmpeg/Tela for ROCm; return (result, calls, state)."""
         outputs = out_root / "outputs"
         cache = out_root / "cache"
@@ -417,7 +436,7 @@ class RocmSwapTests(unittest.TestCase):
              patch.object(studio, "_safe_tela_io_dir", return_value=cache), \
              patch.object(studio, "TELA_EXE", self.root / "bin 目录" / "tela.exe"), \
              patch.object(studio, "_refresh_doc_if_queued_stale", side_effect=lambda cfg, doc: doc), \
-             patch.object(studio, "scan_models_directory", return_value=self.scan), \
+             patch.object(studio, "scan_models_directory", return_value=scan or self.scan), \
              patch.object(studio, "find_tool", side_effect=self._find_tool), \
              patch.object(studio, "probe_media_file", side_effect=probe), \
              patch.object(studio, "TASKS", manager), \
@@ -425,11 +444,14 @@ class RocmSwapTests(unittest.TestCase):
              patch.object(manager, "log", side_effect=lambda m, **k: calls["logs"].append(m)), \
              patch.object(studio, "_record_last_run", side_effect=lambda *a, **k: calls["record"].append((a, k))):
             try:
-                req = studio.SwapGenReq(**dict(
+                req_data = dict(
                     self.base_req, custom_prompt="A woman in a red dress walks with a bright smile.",
                     seed=12345,
-                ))
-                result = studio._worker_gen_swap(req, self.cfg, self.doc)
+                )
+                if req_overrides:
+                    req_data.update(req_overrides)
+                req = studio.SwapGenReq(**req_data)
+                result = studio._worker_gen_swap(req, self.cfg, doc or self.doc)
                 calls["error"] = None
             except Exception as exc:  # noqa: BLE001 - returned to assertions
                 result = None
@@ -634,7 +656,7 @@ class RocmSwapTests(unittest.TestCase):
         self.assertEqual(meta["has_audio"], has_audio, (path, meta))
         return meta
 
-    def _run_real_worker(self, source_path, **req_overrides):
+    def _run_real_worker(self, source_path, doc=None, **req_overrides):
         ffmpeg, ffprobe = self._media_tool("ffmpeg"), self._media_tool("ffprobe")
         if not ffmpeg or not ffprobe:
             self.skipTest("real ffmpeg/ffprobe not available")
@@ -700,7 +722,7 @@ class RocmSwapTests(unittest.TestCase):
              patch.object(manager, "run_cmd", side_effect=fake_run_cmd), \
              patch.object(manager, "log", side_effect=lambda m, **k: capture["logs"].append(m)), \
              patch.object(studio, "_record_last_run", side_effect=lambda *a, **k: None):
-            result = studio._worker_gen_swap(req, self.cfg, self.doc)
+            result = studio._worker_gen_swap(req, self.cfg, doc or self.doc)
         return result, capture, outputs
 
     def test_real_ffmpeg_preprocessing_frame_grid_audio_and_cwd(self):
@@ -801,6 +823,78 @@ class RocmSwapTests(unittest.TestCase):
         check_case("long full", src_long, 288, 294, duration_mode="full")
         self.assertEqual(self._real_probe(src_long)["frames"], 288)
 
+    def test_real_ffmpeg_preprocessing_ref2va_and_viggle_edit_routes(self):
+        if not self._media_tool("ffmpeg") or not self._media_tool("ffprobe"):
+            self.skipTest("real ffmpeg/ffprobe not available")
+        root = Path(tempfile.mkdtemp(prefix="rocm-swap-route-media-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        src124 = root / "src_124f_44k.mp4"
+        self._make_source(src124, frames=124, audio_rate=44100)
+        doc_all = self._doc_all()
+
+        res_ref, cap_ref, _ = self._run_real_worker(
+            src124, doc=doc_all, swap_engine="ref2va",
+            role_desc="a woman in a blue coat", custom_prompt="",
+        )
+        argv_ref = cap_ref["argv"]
+        self.assertEqual(argv_ref[argv_ref.index("--swap-engine") + 1], "ref2va")
+        self.assertEqual(argv_ref[argv_ref.index("--lora") + 1], str(self.pika_lora))
+        self.assertNotIn("--fit", argv_ref)
+        self.assertNotIn("--pins", argv_ref)
+        self.assertNotIn("--keyframe-until", argv_ref)
+        self.assertEqual(argv_ref[argv_ref.index("--frames") + 1], "124")
+        self.assertEqual(cap_ref["cwd"], studio.ROOT_DIR)
+        self.assertEqual(cap_ref["guide_frames"], 124)
+        self.assertEqual(res_ref["frames"], 124)
+        self.assertEqual(res_ref["grid_frames"], 124)
+        self.assertEqual(res_ref["swap_engine"], "ref2va")
+        self.assertEqual(res_ref["lora"], "pika_h3_flex_ref2va_v1_bf16.safetensors")
+        out_ref = Path(res_ref["path"])
+        orig_ref = out_ref.with_name(out_ref.stem + "_orig_ref.mp4")
+        om_ref = self._real_probe(orig_ref)
+        self.assertEqual(om_ref["frames"], 124)
+        self.assertTrue(om_ref["has_audio"])
+        self.assertLessEqual(abs(om_ref["audio_duration"] - 124 / 24.0), 0.01)
+        meta_ref = json.loads(out_ref.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta_ref["swap_engine"], "ref2va")
+        self.assertEqual(meta_ref["lora"], "pika_h3_flex_ref2va_v1_bf16.safetensors")
+        self.assertEqual(meta_ref["frames"], 124)
+
+        res_edit, cap_edit, _ = self._run_real_worker(
+            src124, doc=doc_all, swap_engine="viggle_edit",
+            role_desc="", custom_prompt="Remove the wind turbine while keeping the sky.",
+            pins="123",
+        )
+        argv_edit = cap_edit["argv"]
+        self.assertEqual(argv_edit[argv_edit.index("--swap-engine") + 1], "viggle_edit")
+        self.assertEqual(argv_edit[argv_edit.index("--fit") + 1], "exact")
+        self.assertEqual(argv_edit[argv_edit.index("--pins") + 1], "123")
+        self.assertNotIn("--lora", argv_edit)
+        self.assertEqual(argv_edit[argv_edit.index("--frames") + 1], "124")
+        self.assertEqual(cap_edit["cwd"], studio.ROOT_DIR)
+        self.assertEqual(cap_edit["guide_frames"], 124)
+        self.assertEqual(res_edit["frames"], 124)
+        self.assertEqual(res_edit["pins"], "123")
+        self.assertEqual(res_edit["swap_engine"], "viggle_edit")
+        out_edit = Path(res_edit["path"])
+        orig_edit = out_edit.with_name(out_edit.stem + "_orig_ref.mp4")
+        om_edit = self._real_probe(orig_edit)
+        self.assertEqual(om_edit["frames"], 124)
+        self.assertTrue(om_edit["has_audio"])
+        self.assertLessEqual(abs(om_edit["audio_duration"] - 124 / 24.0), 0.01)
+        meta_edit = json.loads(out_edit.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta_edit["swap_engine"], "viggle_edit")
+        self.assertEqual(meta_edit["pins"], "123")
+        self.assertEqual(meta_edit["frames"], 124)
+
+        # Pins outside the actual effective 124-frame clip are rejected before render.
+        with self.assertRaises(RuntimeError) as cm:
+            self._run_real_worker(
+                src124, doc=doc_all, swap_engine="viggle_edit",
+                role_desc="", custom_prompt="Remove the wind turbine.", pins="124",
+            )
+        self.assertIn("超出当前输出帧数", str(cm.exception))
+
     def test_progress_milestones_include_swap_and_block(self):
         self.assertEqual(studio._HUD_MILESTONE_RE.search("Swap 1/6 预加载").group(1), "Swap 1/6")
         self.assertEqual(studio._HUD_MILESTONE_RE.search("block 10/50").group(1), "block 10/50")
@@ -850,6 +944,295 @@ class RocmSwapTests(unittest.TestCase):
             self.assertEqual(canceled["status"], "canceled")
             self.assertEqual(canceled["error"], "任务已手动取消")
 
+    def test_ref2va_and_viggle_edit_commands_and_readiness(self):
+        doc_all = self._doc_all()
+
+        # Ref2VA classic swap: explicit --swap-engine, Pika Flex 6-step LCM LoRA,
+        # multiple ordered --ref, no --fit/--pins/--keyframe-until.
+        ref = self._compile(doc=doc_all, swap_engine="ref2va",
+                            extra_ref_images=[str(self.extra)], role_desc="a woman in a blue coat")
+        self.assertTrue(ref["ok"], ref["conflicts"])
+        cmd = ref["cmd"]
+        self.assertEqual(cmd[1], "remake-swap")
+        self.assertEqual(cmd[cmd.index("--swap-engine") + 1], "ref2va")
+        self.assertEqual(cmd[cmd.index("--lora") + 1], str(self.pika_lora))
+        self.assertTrue(Path(cmd[cmd.index("--lora") + 1]).is_file())
+        refs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "--ref"]
+        self.assertEqual(refs, [str(self.role), str(self.extra)])
+        for flag in ("--fit", "--pins", "--keyframe-until"):
+            self.assertNotIn(flag, cmd)
+        for flag in ("--steps", "--cfg", "--sampler", "--knots", "--shift"):
+            self.assertNotIn(flag, cmd)
+        eff = ref["effective"]
+        self.assertEqual(eff["swap_engine"], "ref2va")
+        self.assertEqual(eff["swap_cli"], "remake-swap")
+        self.assertEqual(eff["rocm_workflow"], "Ref2VA Classic Swap")
+        self.assertEqual(eff["lora"], "pika_h3_flex_ref2va_v1_bf16.safetensors")
+        self.assertEqual(eff["lora_family"], "pika")
+        self.assertEqual(eff["lora_path"], str(self.pika_lora))
+        self.assertEqual(eff["sampler"], "lcm")
+        self.assertEqual(eff["steps"], 6)
+        self.assertEqual(eff["cfg"], 1.0)
+        self.assertEqual(eff["ref_images"], [str(self.role), str(self.extra)])
+        self.assertIn("Ref2VA 经典换人", ref["vram_plan"]["summary"])
+        self.assertIn("Pika Flex 6 步 LCM", ref["vram_plan"]["summary"])
+        self.assertNotIn("Euler 6 步", ref["vram_plan"]["summary"])
+        self.assertNotIn("25 步", ref["vram_plan"]["summary"])
+
+        # Viggle Edit: explicit --swap-engine, --fit exact, keyframe --pins one entry per reference image.
+        edit = self._compile(doc=doc_all, swap_engine="viggle_edit",
+                             extra_ref_images=[str(self.extra)],
+                             custom_prompt="Remove the wind turbine, keep the sky and camera motion.",
+                             pins="0,none")
+        self.assertTrue(edit["ok"], edit["conflicts"])
+        ecmd = edit["cmd"]
+        self.assertEqual(ecmd[ecmd.index("--swap-engine") + 1], "viggle_edit")
+        self.assertEqual(ecmd[ecmd.index("--pins") + 1], "0,none")
+        self.assertEqual(ecmd[ecmd.index("--fit") + 1], "exact")
+        self.assertNotIn("--lora", ecmd)
+        self.assertEqual([ecmd[i + 1] for i, x in enumerate(ecmd) if x == "--ref"],
+                         [str(self.role), str(self.extra)])
+        self.assertNotIn("--keyframe-until", ecmd)
+        eeff = edit["effective"]
+        self.assertEqual(eeff["swap_engine"], "viggle_edit")
+        self.assertEqual(eeff["rocm_workflow"], "Viggle Remake Edit")
+        self.assertEqual(eeff["pins"], "0,none")
+        self.assertEqual(eeff["sampler"], "")
+        self.assertIn("Viggle Remake Edit", edit["vram_plan"]["summary"])
+        self.assertIn("引擎默认调度", edit["vram_plan"]["summary"])
+        self.assertIn("pins 0,none", edit["vram_plan"]["summary"])
+        self.assertNotIn("Euler 6 步", edit["vram_plan"]["summary"])
+
+        # Preview and render commands stay identical except --stage on both new routes.
+        for route_kw in (
+            dict(swap_engine="ref2va", extra_ref_images=[str(self.extra)]),
+            dict(swap_engine="viggle_edit", extra_ref_images=[str(self.extra)],
+                 custom_prompt="Remove the wind turbine.", pins="0,none"),
+        ):
+            preview = self._compile(doc=doc_all, is_preview=True, **route_kw)
+            render = self._compile(doc=doc_all, is_preview=False, **route_kw)
+            self.assertTrue(preview["ok"] and render["ok"], (preview["conflicts"], render["conflicts"]))
+            stage_i = preview["cmd"].index("--stage")
+            self.assertEqual(preview["cmd"][stage_i + 1], "check")
+            self.assertEqual(render["cmd"][stage_i + 1], "render")
+            self.assertEqual(preview["cmd"][:stage_i + 1] + preview["cmd"][stage_i + 2:],
+                             render["cmd"][:stage_i + 1] + render["cmd"][stage_i + 2:])
+            self.assertEqual(preview["effective"], render["effective"])
+
+        # Edit pin errors and conservative override rejection.
+        def edit_ids(**kw):
+            return self._ids(self._compile(doc=doc_all, swap_engine="viggle_edit",
+                                           custom_prompt="Edit the scene.",
+                                           extra_ref_images=[str(self.extra)], **kw))
+        self.assertIn("pins_out_of_range", edit_ids(pins="0,39"))
+        self.assertIn("pins_count_mismatch", edit_ids(pins="0"))
+        self.assertIn("pins_all_none", edit_ids(pins="none,none"))
+        self.assertIn("invalid_pins", edit_ids(pins="0,oops"))
+        self.assertIn("rocm_swap_keyframe_until", edit_ids(pins="0,1", keyframe_until=0.5))
+        self.assertIn("rocm_swap_keyframe_until", self._ids(self._compile(
+            doc=doc_all, swap_engine="ref2va", keyframe_until=0.5)))
+        self.assertIn("rocm_swap_keyframe_until", self._ids(self._compile(
+            doc=doc_all, swap_engine="viggle_swap", keyframe_until=0.5)))
+        self.assertIn("rocm_swap_prompt", self._ids(self._compile(
+            doc=doc_all, swap_engine="viggle_edit", custom_prompt="", role_desc="")))
+        self.assertIn("rocm_swap_prompt", self._ids(self._compile(
+            doc=doc_all, swap_engine="viggle_edit", custom_prompt="",
+            role_desc="stale character description must not become edit instructions")))
+        # Reference count bounds: Ref2VA accepts 1..9 total --ref, Viggle Edit 1..16.
+        self.assertTrue(self._compile(
+            doc=doc_all, swap_engine="ref2va", role_desc="a woman",
+            extra_ref_images=[str(self.extra)] * 8)["ok"])
+        self.assertIn("rocm_swap_ref", self._ids(self._compile(
+            doc=doc_all, swap_engine="ref2va", role_desc="a woman",
+            extra_ref_images=[str(self.extra)] * 9)))
+        edit_base = dict(doc=doc_all, swap_engine="viggle_edit", custom_prompt="Edit the scene.")
+        self.assertTrue(self._compile(extra_ref_images=[str(self.extra)] * 15, **edit_base)["ok"])
+        self.assertIn("rocm_swap_ref", self._ids(self._compile(
+            extra_ref_images=[str(self.extra)] * 16, **edit_base)))
+        # Unknown/undeclared engine never silently falls back to Swap.
+        self.assertIn("rocm_swap_engine", self._ids(self._compile(
+            doc=doc_all, swap_engine="other")))
+        only_swap = self._doc_all(("viggle_swap",))
+        self.assertIn("rocm_swap_engine", self._ids(self._compile(
+            doc=only_swap, swap_engine="ref2va")))
+        self.assertIn("rocm_swap_engine", self._ids(self._compile(
+            doc=only_swap, swap_engine="viggle_edit")))
+
+        # Per-engine readiness tracks each mode's own INT4 checkpoint and doctor declaration.
+        scan_all = copy.deepcopy(self.scan)
+        studio._rocm_image_status(scan_all, doc_all["capabilities"], gpu_arch="gfx1100")
+        self.assertEqual(scan_all["swap_declared_engines"], ["ref2va", "viggle_swap", "viggle_edit"])
+        self.assertEqual(scan_all["swap_ready_engines"], ["ref2va", "viggle_swap", "viggle_edit"])
+        self.assertTrue(scan_all["ready_for_swap"])
+        self.assertTrue(all(scan_all["swap_engine_status"][e]["ready"] for e in studio.ROCM_SWAP_ENGINE_ORDER))
+        no_edit = copy.deepcopy(self.scan)
+        no_edit["available_dit"] = [d for d in no_edit["available_dit"] if d["role"] != "remake_edit"]
+        studio._rocm_image_status(no_edit, doc_all["capabilities"], gpu_arch="gfx1100")
+        self.assertEqual(no_edit["swap_ready_engines"], ["ref2va", "viggle_swap"])
+        self.assertFalse(no_edit["swap_engine_status"]["viggle_edit"]["ready"])
+        self.assertIn("checkpoint:viggle-remake-edit-int4.safetensors",
+                      no_edit["swap_engine_status"]["viggle_edit"]["missing"])
+        compiled_missing = self._compile(doc=doc_all, scan=no_edit, swap_engine="viggle_edit",
+                                         custom_prompt="Edit the scene.")
+        self.assertIn("rocm_swap_checkpoint", self._ids(compiled_missing))
+        # Ref2VA requires its own Pika Flex 6-step LCM adapter; missing weight is
+        # not ready and never falls back to a 25-step schedule.
+        no_pika = copy.deepcopy(self.scan)
+        no_pika["available_loras"] = []
+        studio._rocm_image_status(no_pika, doc_all["capabilities"], gpu_arch="gfx1100")
+        self.assertEqual(no_pika["swap_ready_engines"], ["viggle_swap", "viggle_edit"])
+        self.assertFalse(no_pika["swap_engine_status"]["ref2va"]["ready"])
+        self.assertIn("lora:pika_h3_flex_ref2va_v1_bf16.safetensors",
+                      no_pika["swap_engine_status"]["ref2va"]["missing"])
+        only_ref_doc = self._doc_all(("ref2va",))
+        only_ref_scan = copy.deepcopy(no_pika)
+        studio._rocm_image_status(only_ref_scan, only_ref_doc["capabilities"], gpu_arch="gfx1100")
+        self.assertEqual(only_ref_scan["swap_ready_engines"], [])
+        self.assertFalse(only_ref_scan["ready_for_swap"])
+        compiled_no_pika = self._compile(
+            doc=doc_all, scan=no_pika, swap_engine="ref2va", role_desc="a woman")
+        self.assertIn("rocm_swap_lora", self._ids(compiled_no_pika))
+        self.assertFalse(studio._plan_readiness(compiled_no_pika, "swap")["ready"])
+        self.assertNotIn("--lora", compiled_no_pika["cmd"])
+        self.assertNotIn("--steps", compiled_no_pika["cmd"])
+        catalog_pika = copy.deepcopy(no_pika)
+        catalog_pika["catalog"].append({
+            "id": "lora_pika_ref2va_6step", "installed": True,
+            "filename": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+            "matched_file": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+            "abs_path": str(self.pika_lora),
+        })
+        studio._rocm_image_status(catalog_pika, doc_all["capabilities"], gpu_arch="gfx1100")
+        self.assertIn("ref2va", catalog_pika["swap_ready_engines"])
+        compiled_catalog_pika = self._compile(
+            doc=doc_all, scan=catalog_pika, swap_engine="ref2va", role_desc="a woman")
+        self.assertTrue(compiled_catalog_pika["ok"], compiled_catalog_pika["conflicts"])
+        self.assertEqual(compiled_catalog_pika["cmd"][compiled_catalog_pika["cmd"].index("--lora") + 1],
+                         str(self.pika_lora))
+        # Legacy Swap-only doctor declaration still opens only viggle_swap.
+        scan_legacy = copy.deepcopy(self.scan)
+        studio._rocm_image_status(scan_legacy, self.caps, gpu_arch="gfx1100")
+        self.assertEqual(scan_legacy["swap_declared_engines"], ["viggle_swap"])
+        self.assertEqual(scan_legacy["swap_ready_engines"], ["viggle_swap"])
+        self.assertFalse(scan_legacy["swap_engine_status"]["ref2va"]["declared"])
+        self.assertFalse(scan_legacy["swap_engine_status"]["viggle_edit"]["declared"])
+
+    def test_viggle_edit_pins_follow_effective_clip_and_routes_share_timing(self):
+        doc_all = self._doc_all()
+
+        def plan_for(engine, meta, **kw):
+            data = dict(self.base_req)
+            data.update({
+                "swap_engine": engine, "frames": None, "pins": "",
+                "role_desc": "a woman in a blue coat",
+                "custom_prompt": "Edit the scene." if engine == "viggle_edit" else "",
+            })
+            data.update(kw)
+            req = studio.SwapGenReq(**data)
+            with patch.object(studio, "scan_models_directory", return_value=self.scan), \
+                 patch.object(studio, "find_tool", side_effect=self._find_tool), \
+                 patch.object(studio, "probe_media_file", return_value=meta):
+                return studio.compile_swap_plan(req, self.cfg, doc_all, is_preview=True)
+
+        meta12 = dict(self.source_meta, duration=12.0, nb_frames=288, fps=24.0)
+        meta30 = dict(self.source_meta, duration=5.0, nb_frames=150, fps=30.0)
+        # All three routes use the same duration/start/frame resolution.
+        for engine in ("viggle_swap", "ref2va", "viggle_edit"):
+            with self.subTest(engine=engine):
+                preview = plan_for(engine, meta12)
+                self.assertTrue(preview["ok"], preview["conflicts"])
+                self.assertEqual(preview["effective"]["frames"], 124)
+                self.assertEqual(preview["effective"]["grid_frames"], 124)
+                self.assertEqual(preview["effective"]["duration_mode"], "preview_5s")
+                full = plan_for(engine, meta12, duration_mode="full")
+                self.assertTrue(full["ok"], full["conflicts"])
+                self.assertEqual(full["effective"]["frames"], 288)
+                self.assertEqual(full["effective"]["grid_frames"], 294)
+                self.assertEqual(full["effective"]["duration_mode"], "full")
+                explicit = plan_for(engine, meta12, frames=120)
+                self.assertTrue(explicit["ok"], explicit["conflicts"])
+                self.assertEqual(explicit["effective"]["frames"], 120)
+                self.assertEqual(explicit["effective"]["grid_frames"], 124)
+                self.assertEqual(explicit["cmd"][explicit["cmd"].index("--frames") + 1], "120")
+                non24 = plan_for(engine, meta30)
+                self.assertTrue(non24["ok"], non24["conflicts"])
+                self.assertEqual(non24["effective"]["frames"], 120)
+                self.assertEqual(non24["effective"]["frames"], 120)
+
+        # Viggle Edit pins are validated against the effective clip N, not raw source frames.
+        ok_preview = plan_for("viggle_edit", meta12, pins="123")
+        self.assertTrue(ok_preview["ok"], ok_preview["conflicts"])
+        self.assertEqual(ok_preview["effective"]["pins"], "123")
+        self.assertIn("pins_out_of_range", self._ids(plan_for("viggle_edit", meta12, pins="124")))
+        ok_start = plan_for("viggle_edit", meta12, start_sec=2.0, pins="123")
+        self.assertTrue(ok_start["ok"], ok_start["conflicts"])
+        self.assertIn("pins_out_of_range", self._ids(
+            plan_for("viggle_edit", meta12, start_sec=2.0, pins="124")))
+        ok_full = plan_for("viggle_edit", meta12, duration_mode="full", pins="287")
+        self.assertTrue(ok_full["ok"], ok_full["conflicts"])
+        self.assertEqual(ok_full["effective"]["frames"], 288)
+        self.assertIn("pins_out_of_range", self._ids(
+            plan_for("viggle_edit", meta12, duration_mode="full", pins="288")))
+        ok_30 = plan_for("viggle_edit", meta30, pins="119")
+        self.assertTrue(ok_30["ok"], ok_30["conflicts"])
+        self.assertEqual(ok_30["effective"]["frames"], 120)
+        self.assertIn("pins_out_of_range", self._ids(
+            plan_for("viggle_edit", meta30, pins="120")))
+
+    def test_worker_ref2va_and_viggle_edit_metadata_and_commands(self):
+        doc_all = self._doc_all()
+        with tempfile.TemporaryDirectory() as tmp:
+            result, calls = self._worker_env(
+                Path(tmp), req_overrides={
+                    "swap_engine": "ref2va", "extra_ref_images": [str(self.extra)],
+                    "role_desc": "a woman in a blue coat",
+                    "custom_prompt": "A woman in a blue coat walks with a bright smile.",
+                }, doc=doc_all,
+            )
+            self.assertIsNone(calls["error"], calls["error"])
+            cmd = calls["tela"][0]
+            self.assertEqual(cmd[cmd.index("--swap-engine") + 1], "ref2va")
+            self.assertEqual(cmd[cmd.index("--lora") + 1], str(self.pika_lora))
+            self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--ref"],
+                             [str(self.role), str(self.extra)])
+            self.assertNotIn("--fit", cmd)
+            self.assertNotIn("--pins", cmd)
+            self.assertNotIn("--keyframe-until", cmd)
+            self.assertEqual(result["swap_engine"], "ref2va")
+            self.assertEqual(result["rocm_workflow"], "Ref2VA Classic Swap")
+            self.assertEqual(result["lora"], "pika_h3_flex_ref2va_v1_bf16.safetensors")
+            meta = json.loads(Path(result["path"]).with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["swap_engine"], "ref2va")
+            self.assertEqual(meta["rocm_workflow"], "Ref2VA Classic Swap")
+            self.assertEqual(meta["lora"], "pika_h3_flex_ref2va_v1_bf16.safetensors")
+            self.assertEqual(meta["params"]["swap_engine"], "ref2va")
+            self.assertTrue(meta["audio_verified"])
+            self.assertFalse(meta["identity_verified"])
+        with tempfile.TemporaryDirectory() as tmp:
+            result, calls = self._worker_env(
+                Path(tmp), req_overrides={
+                    "swap_engine": "viggle_edit", "extra_ref_images": [str(self.extra)],
+                    "custom_prompt": "Remove the wind turbine while keeping the sky.",
+                    "pins": "0,none",
+                }, doc=doc_all,
+            )
+            self.assertIsNone(calls["error"], calls["error"])
+            cmd = calls["tela"][0]
+            self.assertEqual(cmd[cmd.index("--swap-engine") + 1], "viggle_edit")
+            self.assertEqual(cmd[cmd.index("--pins") + 1], "0,none")
+            self.assertEqual(cmd[cmd.index("--fit") + 1], "exact")
+            self.assertNotIn("--lora", cmd)
+            self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--ref"],
+                             [str(self.role), str(self.extra)])
+            self.assertEqual(result["swap_engine"], "viggle_edit")
+            self.assertEqual(result["rocm_workflow"], "Viggle Remake Edit")
+            self.assertEqual(result["pins"], "0,none")
+            meta = json.loads(Path(result["path"]).with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["swap_engine"], "viggle_edit")
+            self.assertEqual(meta["rocm_workflow"], "Viggle Remake Edit")
+            self.assertEqual(meta["pins"], "0,none")
+            self.assertEqual(meta["params"]["swap_engine"], "viggle_edit")
+
     def test_frontend_has_rocm_swap_controls_playback_and_original_copy(self):
         html = (Path(__file__).resolve().parents[1] / "studio" / "static" / "index.html").read_text(encoding="utf-8")
         for needle in [
@@ -858,9 +1241,18 @@ class RocmSwapTests(unittest.TestCase):
             "rocmSwapActive()", "frames: rocmSwapMode",
             "document.getElementById('vidSwapOut').src = it.url",
             '<video id="vidSwapOut" controls loop playsinline></video>',
-            # Original swap copy/placeholders stay intact for ROCm as well as CUDA.
+            "ROCM_SWAP_ENGINE_CKPTS", "rocmSwapDeclaredEngines",
+            "rocmSwapReadyEngines", "rocmSwapEngineReason", "setRocmSwapModeClass",
+            "function swapExtraRefLimit", "if (s.startsWith('lora:'))",
+            'id="psKeyframeUntilWrap"', 'id="psCliExtraWrap"', "rocmAllowExtra",
+            "rocmEngine === 'viggle_edit' ? (state.swap.pins || '') : ''",
+            # Original swap copy/placeholders stay intact for ROCm as well as CUDA and all routes.
             '新角色照片', '正面全身 / 半身', '原动作视频', '待编辑原视频',
             '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
+            '追加关键帧 / 参考图（多帧锚定时用）',
+            '追加服装 / 道具 / 关键帧参考图（可选 &lt;Picture 2..7&gt;）',
+            '自动匹配当前换人/编辑底座', '开始人物替换', '当前片段约 ',
+            '输入视频编辑指令（如：移除山坡上的风力发电机，保持光照与镜头运动不变）...',
             # Original pro attention label is preserved; ROCm-only labels stay concise.
             '<div class="lbl">注意力精度 (attn)</div>',
             '<div class="lbl">输出帧数</div>', '<div class="lbl">注意力精度</div>',
@@ -878,17 +1270,21 @@ class RocmSwapTests(unittest.TestCase):
             self.assertIn(needle, html)
         for implicit in (
             '.rocm-swap #bSwapDurWrap', '.rocm-swap #pSwapDurWrap',
+            '.rocm-swap #psExtraWrap',
             'id="bSwapFrames" value="39"', 'id="psSwapFrames" value="39"',
             "numOr(state.swap.frames, 39)", "syncSwapField('frames', 39)",
             "state.swap.frames = 39",
         ):
             self.assertNotIn(implicit, html)
-        # Adaptation-only labels, resident experimental/acceptance banners are removed.
+        # Adaptation-only labels, resident experimental/acceptance banners and renamed copy are removed.
         for forbidden in [
-            '有声驱动视频', '完整单张角色设定图', '整张完整设定图，不裁切',
-            '必须包含原声音轨 · MP4 / MOV', '待编辑有声原视频',
-            'ROCm 实验性', '界面不宣称身份验证通过', '已核对有声成片输出',
-            'stSwapRocmNote', 'identity_verified === false',
+            '有声驱动视频', '待编辑有声原视频', '完整单张角色设定图', '整张完整设定图，不裁切',
+            '必须包含原声音轨 · MP4 / MOV', '角色参考图 #1', '完整角色参考图 · 可追加参考图',
+            '关键帧参考图 · 可追加参考图', '追加关键帧参考图（可选', '追加角色参考图（可选',
+            '最多 6 张', 'ROCm 实验性', '界面不宣称身份验证通过', '已核对有声成片输出',
+            'stSwapRocmNote', 'identity_verified === false', 'ROCM_SWAP_ENGINE_AUTO_LABELS',
+            '开始 Ref2VA 经典换人', '当前输出 ${', 'ROCm 6步', 'ROCm 引擎默认调度',
+            '参考图: ${', '已开放 ',
             '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
             '需要 remake-swap', '需要支持 Viggle Remake Swap', '请上传包含音轨的有声视频',
         ]:
