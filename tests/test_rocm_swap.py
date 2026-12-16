@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from studio import app as studio
 from studio.model_registry import scan_models_directory
+from tests._source_helpers import read_frontend_corpus
 
 
 class RocmSwapTests(unittest.TestCase):
@@ -812,6 +813,22 @@ class RocmSwapTests(unittest.TestCase):
         self.assertLess(self._real_probe(src_short_audio)["audio_duration"], 2.5)
         check_case("short audio padded", src_short_audio, 124, 124)
 
+        # 44.1k source whose decoded audio ends just before the last video frame
+        # (AAC tail packet gap) is still padded to the exact delivered duration.
+        src_tail_audio = root / "src_44k_tail_gap.mp4"
+        self._make_source(src_tail_audio, frames=124, audio_rate=44100,
+                          audio_duration=124 / 24.0 - 0.06)
+        check_case("44.1k tail audio padded", src_tail_audio, 124, 124)
+
+        # Silent synthetic source: real ffprobe reports no audio and the formal
+        # Studio worker rejects it before any engine render.
+        src_silent = root / "src_silent_107f.mp4"
+        silent_meta = self._make_source(src_silent, frames=107, has_audio=False)
+        self.assertFalse(silent_meta["has_audio"])
+        with self.assertRaises(RuntimeError) as cm:
+            self._run_real_worker(src_silent)
+        self.assertIn("包含音轨", str(cm.exception))
+
         # Long source: preview caps at 124, full takes the whole source, start clamps near tail.
         src_long = root / "src_long_12s.mp4"
         self._make_source(src_long, frames=288)
@@ -1255,31 +1272,34 @@ class RocmSwapTests(unittest.TestCase):
             self.assertEqual(meta["params"]["swap_engine"], "viggle_edit")
 
     def test_frontend_has_rocm_swap_controls_playback_and_original_copy(self):
-        html = (Path(__file__).resolve().parents[1] / "studio" / "static" / "index.html").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        frontend = read_frontend_corpus(root)
         for needle in [
             'id="bSwapRocmHint"', 'id="pSwapRocmHint"', 'id="bSwapFrames"', 'id="psSwapFrames"',
             'id="bSwapAttnQuant"', "function setRocmSwapControls",
-            "rocmSwapActive()", "frames: rocmSwapMode",
-            "document.getElementById('vidSwapOut').src = it.url",
+            "rocmSwapActive()", "rocmSwapMode ? { frames: explicitSwapFrames } : {}",
+            "outEl.src = it.url",
             '<video id="vidSwapOut" controls loop playsinline></video>',
             "ROCM_SWAP_ENGINE_CKPTS", "rocmSwapDeclaredEngines",
             "rocmSwapReadyEngines", "rocmSwapEngineReason", "setRocmSwapModeClass",
             "function swapExtraRefLimit", "if (s.startsWith('lora:'))",
-            'id="psKeyframeUntilWrap"', 'id="psCliExtraWrap"', "rocmAllowExtra",
+            'psKeyframeUntilWrap', 'psCliExtraWrap', "rocmAllowExtra",
             "rocmEngine === 'viggle_edit' ? (state.swap.pins || '') : ''",
             # Original swap copy/placeholders stay intact for ROCm as well as CUDA and all routes.
             '新角色照片', '正面全身 / 半身', '原动作视频', '待编辑原视频',
             '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
-            '追加关键帧 / 参考图（多帧锚定时用）',
-            '追加服装 / 道具 / 关键帧参考图（可选 &lt;Picture 2..7&gt;）',
+            '追加参考图 / 关键帧（可选 &lt;Picture 2..7&gt;，支持拖拽多图）',
+            '追加服装 / 道具 / 关键帧参考图（可选 &lt;Picture 2..7&gt;，支持拖拽多图）',
             '自动匹配当前换人/编辑底座', '开始人物替换', '当前片段约 ',
             '输入视频编辑指令（如：移除山坡上的风力发电机，保持光照与镜头运动不变）...',
             # Original pro attention label is preserved; ROCm-only labels stay concise.
             '<div class="lbl">注意力精度 (attn)</div>',
             '<div class="lbl">输出帧数</div>', '<div class="lbl">注意力精度</div>',
             '<option value="auto">自动</option>', "const opts = [['auto', '自动'],",
-            "toast('原动作视频不含音轨')",
+            "return '原动作视频不含音轨'",
             '当前引擎不支持换人，请更新引擎。',
+            # Ref2VA swap only opens the INT4 checkpoint accepted by the real engine.
+            "ref2va: ['minimax-h3-ref2va-int4.safetensors']",
             # A: original duration/start controls are restored for ROCm; frames default to auto.
             '<option value="preview_5s">先试 5 秒（推荐）</option>',
             '<option value="full">完整原视频（不限时长）</option>',
@@ -1288,7 +1308,7 @@ class RocmSwapTests(unittest.TestCase):
             'id="psSwapFrames" value="" placeholder="自动"',
             'syncSwapField(\'dur\', state.swap.durMode)',
         ]:
-            self.assertIn(needle, html)
+            self.assertIn(needle, frontend)
         for implicit in (
             '.rocm-swap #bSwapDurWrap', '.rocm-swap #pSwapDurWrap',
             '.rocm-swap #psExtraWrap',
@@ -1296,7 +1316,7 @@ class RocmSwapTests(unittest.TestCase):
             "numOr(state.swap.frames, 39)", "syncSwapField('frames', 39)",
             "state.swap.frames = 39",
         ):
-            self.assertNotIn(implicit, html)
+            self.assertNotIn(implicit, frontend)
         # Adaptation-only labels, resident experimental/acceptance banners and renamed copy are removed.
         for forbidden in [
             '有声驱动视频', '待编辑有声原视频', '完整单张角色设定图', '整张完整设定图，不裁切',
@@ -1309,21 +1329,24 @@ class RocmSwapTests(unittest.TestCase):
             '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
             '需要 remake-swap', '需要支持 Viggle Remake Swap', '请上传包含音轨的有声视频',
         ]:
-            self.assertNotIn(forbidden, html)
-        self.assertEqual(html.count('<div class="lbl">注意力精度 (attn)</div>'), 1)
-        self.assertEqual(html.count('<div class="lbl">输出帧数</div>'), 2)
-        self.assertNotIn('<video id="vidSwapOut" controls muted', html)
-        locale = json.loads((Path(__file__).resolve().parents[1] / 'studio' / 'static' / 'locales' / 'en.json').read_text(encoding='utf-8'))
+            self.assertNotIn(forbidden, frontend)
+        self.assertEqual(frontend.count('<div class="lbl">注意力精度 (attn)</div>'), 1)
+        self.assertEqual(frontend.count('<div class="lbl">输出帧数</div>'), 2)
+        self.assertNotIn('<video id="vidSwapOut" controls muted', frontend)
+        self.assertNotIn('minimax-h3-ref2va-v1.3-int4.safetensors', frontend)
+        locale = json.loads((root / 'studio' / 'static' / 'locales' / 'en.json').read_text(encoding='utf-8'))
         self.assertEqual(locale['输出帧数'], 'Output frames')
         self.assertEqual(locale['注意力精度'], 'Attention precision')
         self.assertEqual(locale['自动'], 'Auto')
         self.assertEqual(locale['原动作视频不含音轨'], 'Source motion video has no audio track')
         self.assertEqual(locale['无音轨'], 'no audio track')
         self.assertEqual(locale['当前引擎不支持换人，请更新引擎。'], "This engine doesn’t support character swapping. Please update the engine.")
-        self.assertNotIn('当前 ROCm 引擎换人能力不完整', html)
-        self.assertNotIn('当前 ROCm 引擎不支持视频换人', html)
-        self.assertNotIn('需要', locale)
-        self.assertNotIn('请上传包含音轨的有声视频', locale)
+        self.assertNotIn('当前 ROCm 引擎换人能力不完整', frontend)
+        self.assertNotIn('当前 ROCm 引擎不支持视频换人', frontend)
+        # Upstream backend i18n coverage requires generic phrase keys (e.g. 需要); only the
+        # retired adaptation-only swap copy remains barred from the English dictionary.
+        for retired in ('需要 remake-swap', '需要支持 Viggle Remake Swap', '请上传包含音轨的有声视频'):
+            self.assertNotIn(retired, locale)
 
     def test_generic_child_process_env_does_not_inherit_swap_overrides(self):
         cfg = copy.deepcopy(self.cfg)

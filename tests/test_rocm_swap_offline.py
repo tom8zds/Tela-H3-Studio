@@ -271,6 +271,21 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
         old_route.app.all_directories = [str(self.out_dir)]
         return old_route, old_route_dir, old_route_dirs
 
+    def _served_frontend(self):
+        """Fetch the served page plus every ESM/CSS asset so copy checks cover the modular UI."""
+        page = self.session.get(self.base + "/", timeout=5)
+        self.assertEqual(page.status_code, 200)
+        parts = [page.text]
+        static = Path(__file__).resolve().parents[1] / "studio" / "static"
+        order = json.loads((static / "js" / "module_order.json").read_text(encoding="utf-8"))
+        rels = [str(rel).lstrip("/") for rel in order]
+        rels += ["css/" + fp.name for fp in sorted((static / "css").glob("*.css"))]
+        for rel in rels:
+            asset = self.session.get(self.base + "/static/" + rel, timeout=5)
+            self.assertEqual(asset.status_code, 200, rel)
+            parts.append(asset.text)
+        return "\n".join(parts)
+
     def test_http_queue_progress_playback_and_error_paths(self):
         stack = ExitStack()
         old_route = old_route_dir = old_route_dirs = None
@@ -350,8 +365,7 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             self.assertEqual(pre["effective"]["frames"], 39)
 
             # Page/static check: the same server serves the updated ROCm swap UI.
-            page = self.session.get(self.base + "/", timeout=5)
-            self.assertEqual(page.status_code, 200)
+            frontend = self._served_frontend()
             for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', "remake-swap",
                            'id="bSwapDur"', 'id="pSwapDur"',
                            'id="bSwapStart"', 'id="pSwapStart"',
@@ -362,15 +376,15 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
                            '<div class="lbl">输出帧数</div>', '<option value="auto">自动</option>',
                            '<div class="lbl">注意力精度 (attn)</div>',
                            '当前引擎不支持换人，请更新引擎。',
-                           "toast('原动作视频不含音轨')"):
-                self.assertIn(needle, page.text)
+                           "return '原动作视频不含音轨'"):
+                self.assertIn(needle, frontend)
             for forbidden in ('stSwapRocmNote', '有声驱动视频', '完整单张角色设定图',
                               '界面不宣称身份验证通过', 'ROCm 实验性',
                               '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
                               '需要 remake-swap', '请上传包含音轨的有声视频',
                               '.rocm-swap #bSwapDurWrap', '.rocm-swap #pSwapDurWrap',
                               'id="bSwapFrames" value="39"', 'id="psSwapFrames" value="39"'):
-                self.assertNotIn(forbidden, page.text)
+                self.assertNotIn(forbidden, frontend)
 
             submit = self.session.post(self.base + "/api/generate/swap", json=payload, timeout=10)
             self.assertEqual(submit.status_code, 200, submit.text)
@@ -588,23 +602,22 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
                 self.assertEqual(status["models"]["swap_engine_status"][engine]["missing"], [], engine)
             self.assertTrue(status["models"]["ready_for_swap"])
             # Three-route page keeps original swap copy and no adaptation-only banners.
-            page = self.session.get(self.base + "/", timeout=5)
-            self.assertEqual(page.status_code, 200)
+            frontend = self._served_frontend()
             for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', 'id="bSwapAttnQuant"',
                            '新角色照片', '正面全身 / 半身', '原动作视频', '待编辑原视频',
                            '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
                            '自动匹配当前换人/编辑底座',
                            '<div class="lbl">输出帧数</div>', '<option value="auto">自动</option>',
                            '<div class="lbl">注意力精度 (attn)</div>',
-                           "toast('原动作视频不含音轨')"):
-                self.assertIn(needle, page.text)
+                           "return '原动作视频不含音轨'"):
+                self.assertIn(needle, frontend)
             for forbidden in ('stSwapRocmNote', '有声驱动视频', '待编辑有声原视频',
                               '完整单张角色设定图', '角色参考图 #1', '最多 6 张',
                               'ROCM_SWAP_ENGINE_AUTO_LABELS', 'ROCm 实验性',
                               '界面不宣称身份验证通过', 'ROCm 6步', 'ROCm 引擎默认调度',
                               '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
                               '需要 remake-swap', '请上传包含音轨的有声视频'):
-                self.assertNotIn(forbidden, page.text)
+                self.assertNotIn(forbidden, frontend)
 
             def upload(name, data, mime):
                 resp = self.session.post(
