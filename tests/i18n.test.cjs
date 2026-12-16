@@ -1452,7 +1452,10 @@ test('ROCm swap labels, complete hints and audio toast use localized copy',async
   assert.equal(f.i18n.text('当前引擎不支持换人，请更新引擎。'),
     "This engine doesn’t support character swapping. Please update the engine.");
   const en=JSON.parse(read('studio/static/locales/en.json'));
-  assert.equal(Object.hasOwn(en,'需要'),false);
+  // Generic phrase keys are required by the upstream backend i18n completeness gate;
+  // only the retired adaptation-only swap copy stays out of the English dictionary.
+  assert.equal(Object.hasOwn(en,'需要 remake-swap'),false);
+  assert.equal(Object.hasOwn(en,'需要支持 Viggle Remake Swap'),false);
   assert.equal(Object.hasOwn(en,'请上传包含音轨的有声视频'),false);
 });
 

@@ -371,7 +371,7 @@ export function rocmSwapAllowedAttention() {
 export const ROCM_SWAP_ENGINE_ORDER = ['ref2va', 'viggle_swap', 'viggle_edit'];
 export const ROCM_SWAP_ENGINE_LABELS = { ref2va: 'Ref2VA 经典换人', viggle_swap: 'Viggle 换人 (6步)', viggle_edit: 'Viggle 视频编辑' };
 export const ROCM_SWAP_ENGINE_CKPTS = {
-  ref2va: ['minimax-h3-ref2va-int4.safetensors', 'minimax-h3-ref2va-v1.3-int4.safetensors'],
+  ref2va: ['minimax-h3-ref2va-int4.safetensors'],
   viggle_swap: ['viggle-remake-swap-int4.safetensors'],
   viggle_edit: ['viggle-remake-edit-int4.safetensors'],
 };
@@ -789,6 +789,78 @@ export function swapExtraRefLimit() {
   if (eng === 'viggle_edit') return 15;
   return 0;
 }
+
+function _rocmNum(raw, fallback) {
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export function updateSwapPinsHint() {
+  let estF;
+  if (rocmImageEngine()) {
+    const dur = Number(state.swap.vidMeta?.duration || 0);
+    const mode = state.swap.durMode || 'preview_5s';
+    const explicit = state.swap.frames != null && String(state.swap.frames).trim() !== '';
+    if (explicit) {
+      estF = Math.max(0, Math.round(_rocmNum(state.swap.frames, 0)));
+    } else if (mode === 'full') {
+      estF = dur > 0 ? Math.max(0, Math.round(dur * 24)) : 360;
+    } else {
+      let start = Math.max(0, Number(state.swap.startSec || 0));
+      if (dur > 0) {
+        if (dur <= 5.5) start = 0;
+        else if (start + 5.17 > dur) start = Math.max(0, Math.round((dur - 5.20) * 100) / 100);
+        estF = Math.min(124, Math.max(0, Math.round((dur - start) * 24)));
+      } else {
+        estF = 124;
+      }
+    }
+  } else {
+    const clipDur = state.swap.durMode === 'preview_5s' ? 5.0 : (state.swap.vidMeta?.duration || 15.0);
+    estF = Math.max(1, Math.round(clipDur * 24));
+  }
+  estF = Math.max(0, estF);
+  const refCnt = Math.max(1, (state.swap.rolePath ? 1 : 0) + state.swap.extraRefs.length);
+  const msg = `当前片段约 ${estF} 帧 (0..${Math.max(0, estF - 1)}) · 参考图 ${refCnt} 张（可填帧号或 none,0，留空=不锚定）`;
+  ['bSwapPinsHint', 'psPinsHint'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = msg;
+  });
+}
+
+export function setSwapCharType(ct) {
+  state.swap.charType = ct;
+  document.querySelectorAll('#bSwapCharSeg .seg-item').forEach(b => b.classList.toggle('active', b.dataset.val === ct));
+  document.getElementById('pSwapCharType').value = ct;
+  updateSwapCustomPreview();
+  globalThis.invokeAction?.('updateCli');
+}
+
+export function updateSwapCustomPreview() {
+  // Only show hint placeholder when user has not hand-edited customPrompt
+  if (state.swap.customPrompt) return;
+  const el = document.getElementById('pSwapCustomPrompt');
+  if (!el) return;
+  if (state.swap.engine === 'viggle_edit') {
+    el.placeholder = '输入视频编辑指令（如：移除山坡上的风力发电机，保持光照与镜头运动不变）...';
+  } else {
+    el.placeholder = `自动拼装（${document.getElementById('pSwapStyle')?.value === 'h3_6section' ? 'H3六段式' : 'Tela简洁单句'}）：${state.swap.roleDesc || '等待角色描述'}`;
+  }
+}
+
+export function resetSwapCustomPrompt() {
+  state.swap.customPrompt = '';
+  const setPair = (bId, pId, val) => {
+    const b = document.getElementById(bId);
+    const pEl = document.getElementById(pId);
+    if (b && b.value !== val) b.value = val;
+    if (pEl && pEl.value !== val) pEl.value = val;
+  };
+  setPair('bSwapEditPrompt', 'pSwapCustomPrompt', '');
+  updateSwapCustomPreview();
+  globalThis.toast?.('已恢复自动指令拼接');
+}
+
 
 export function ensureRocmDom() {
   if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
@@ -1529,6 +1601,10 @@ Object.assign(globalThis, {
   imageReferenceLimit,
   rocmImageModels,
   swapExtraRefLimit,
+  updateSwapPinsHint,
+  setSwapCharType,
+  updateSwapCustomPreview,
+  resetSwapCustomPrompt,
   ensureRocmDom,
   renderRocmSession,
   freeRocmSession,
