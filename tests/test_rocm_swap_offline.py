@@ -102,7 +102,12 @@ if "-encoders" in args:
     raise SystemExit(0)
 out = Path(args[-1])
 vf = args[args.index("-vf") + 1] if "-vf" in args else ""
-frames = int(args[args.index("-frames:v") + 1]) if "-frames:v" in args else 39
+if "-frames:v" in args:
+    frames = int(args[args.index("-frames:v") + 1])
+elif "-t" in args:
+    frames = max(1, int(round(float(args[args.index("-t") + 1]) * 24)))
+else:
+    frames = 24
 m = re.search(r"scale=(\d+):(\d+)", vf)
 w, h = map(int, m.groups()) if m else (736, 1312)
 meta = {"width": w, "height": h, "nb_frames": frames,
@@ -334,6 +339,10 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             page = self.session.get(self.base + "/", timeout=5)
             self.assertEqual(page.status_code, 200)
             for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', "remake-swap",
+                           'id="bSwapDur"', 'id="pSwapDur"',
+                           'id="bSwapStart"', 'id="pSwapStart"',
+                           'id="bSwapFrames" value="" placeholder="自动"',
+                           'id="psSwapFrames" value="" placeholder="自动"',
                            '新角色照片', '正面全身 / 半身', '原动作视频',
                            '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
                            '<div class="lbl">输出帧数</div>', '<option value="auto">自动</option>',
@@ -344,7 +353,9 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             for forbidden in ('stSwapRocmNote', '有声驱动视频', '完整单张角色设定图',
                               '界面不宣称身份验证通过', 'ROCm 实验性',
                               '输出帧数 (5+17k)', '自动 (ck-int8-tiled)',
-                              '需要 remake-swap', '请上传包含音轨的有声视频'):
+                              '需要 remake-swap', '请上传包含音轨的有声视频',
+                              '.rocm-swap #bSwapDurWrap', '.rocm-swap #pSwapDurWrap',
+                              'id="bSwapFrames" value="39"', 'id="psSwapFrames" value="39"'):
                 self.assertNotIn(forbidden, page.text)
 
             submit = self.session.post(self.base + "/api/generate/swap", json=payload, timeout=10)
@@ -412,6 +423,70 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             self.assertFalse(meta["identity_verified"])
             self.assertEqual(meta["params"]["frames"], 39)
 
+            # Default HTTP payload (no explicit frames) derives 107 from the 107-frame source.
+            auto_payload = dict(payload, frames=None)
+            pre_auto = self.session.post(
+                self.base + "/api/preview-cmd",
+                json={"task": "swap", "mode": "beginner", "fresh": True, "params": auto_payload},
+                timeout=10,
+            ).json()
+            self.assertEqual(pre_auto["conflicts"], [])
+            self.assertEqual(pre_auto["effective"]["frames"], 107)
+            self.assertEqual(pre_auto["effective"]["grid_frames"], 107)
+            self.assertEqual(pre_auto["effective"]["duration_mode"], "preview_5s")
+            self.assertIn("--frames 107", pre_auto["cmd_display"])
+            auto_submit = self.session.post(self.base + "/api/generate/swap", json=auto_payload, timeout=10)
+            self.assertEqual(auto_submit.status_code, 200, auto_submit.text)
+            auto_item = None
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                hist = self.session.get(self.base + "/api/history?kind=swap", timeout=5).json()
+                fresh = [it for it in hist["items"]
+                         if it.get("id") != history_item["id"] and it.get("status") in ("done", "failed", "canceled")]
+                if fresh:
+                    auto_item = fresh[0]
+                    break
+                time.sleep(0.12)
+            self.assertIsNotNone(auto_item, "auto-frames queue task did not finish")
+            self.assertEqual(auto_item["status"], "done", auto_item)
+            self.assertIn("107 帧", auto_item["title"])
+            self.assertNotIn("39 帧", auto_item["title"])
+            auto_result = auto_item["result"]
+            self.assertEqual(auto_result["frames"], 107)
+            self.assertEqual(auto_result["grid_frames"], 107)
+            self.assertEqual(auto_result["duration"], round(107 / 24.0, 2))
+            auto_meta = json.loads(Path(auto_result["path"]).with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(auto_meta["frames"], 107)
+            self.assertEqual(auto_meta["grid_frames"], 107)
+            self.assertFalse(auto_meta["frames_explicit"])
+            self.assertIsNone(auto_meta["params"]["frames"])
+            auto_capture = json.loads(self.capture.read_text(encoding="utf-8"))
+            self.assertEqual(auto_capture["argv"][auto_capture["argv"].index("--frames") + 1], "107")
+            self.assertEqual(auto_meta["params"]["duration_mode"], "preview_5s")
+            self.assertEqual(auto_meta["params"]["start_sec"], 0.0)
+
+            # 124-frame source from the original field report defaults to 124, not 39.
+            guide124_resp = self.session.post(
+                self.base + "/api/upload",
+                files={"file": ("Cara 124帧.mp4",
+                                json.dumps({"fake_media": {
+                                    "width": 736, "height": 1312, "nb_frames": 124,
+                                    "duration": 124 / 24.0, "has_audio": True,
+                                }}).encode(), "video/mp4")},
+                timeout=5,
+            )
+            self.assertEqual(guide124_resp.status_code, 200, guide124_resp.text)
+            payload124 = dict(auto_payload, guide_video=guide124_resp.json()["path"])
+            pre124 = self.session.post(
+                self.base + "/api/preview-cmd",
+                json={"task": "swap", "mode": "beginner", "fresh": True, "params": payload124},
+                timeout=10,
+            ).json()
+            self.assertEqual(pre124["conflicts"], [])
+            self.assertEqual(pre124["effective"]["frames"], 124)
+            self.assertEqual(pre124["effective"]["grid_frames"], 124)
+            self.assertIn("--frames 124", pre124["cmd_display"])
+
             # Silent guide: preflight and queue entry reject with understandable errors.
             silent_resp = self.session.post(
                 self.base + "/api/upload",
@@ -458,9 +533,9 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
                     time.sleep(0.12)
                 self.assertIsNotNone(canceled_item, "canceled task not recorded")
                 self.assertEqual(canceled_item["status"], "canceled")
-            # no leftover temp/meta files from the canceled run
+            # no leftover temp/meta files from the canceled run (one meta per completed run)
             leftovers = list((self.out_dir / "swaps").glob("*.meta.json"))
-            self.assertEqual(len(leftovers), 1)
+            self.assertEqual(len(leftovers), 2)
         finally:
             if old_route is not None:
                 old_route.app.directory = old_route_dir

@@ -102,14 +102,14 @@ ROCm 仅开放单张完整角色设定图 + 有声驱动视频：不支持 Ref2V
 tela.exe remake-swap --stage check --models <模型目录> --checkpoint viggle-remake-swap-int4.safetensors --text-encoder <Qwen INT8 ConvRot> --video-vae <视频 VAE> --audio-vae <音频 VAE> --tokenizer <qwen25_tokenizer> --guide <本地有声视频> --ref <完整角色设定图> --size 736x1312 --frames 39 --fit exact --seed 12345 --quant attn=ck-int8-tiled --guide-mp 0.28 --ffmpeg <ffmpeg> --ffprobe <ffprobe> --prompt @<utf8 prompt> -o <新mp4>
 ```
 
-- 默认 9:16、0.98 MP → 输出 `736x1312`；`--guide-mp 0.28` 是引导内部精细度，不是输出尺寸。帧数为 `5 + 17k`，默认 39 帧；24 fps 下时长 `1.625s`。允许从更长有声视频（如 107 帧）取前 39 帧。
+- 默认 9:16、0.98 MP → 输出 `736x1312`；`--guide-mp 0.28` 是引导内部精细度，不是输出尺寸。页面恢复原「换人时长」与「试片起始秒」：默认「先试 5 秒（推荐）」按原版规则在 24 fps 下最多取 124 帧（源 ≤5.5s 从 0 起，长片起点靠尾时前移），「完整原视频（不限时长）」从 0 取实际全长；非 24 fps 源按 24 fps 重采样后的实际帧数交付。显式手动指定输出帧数（含旧 API 明传 `frames: 39`）保持有效，可交付任意 `N`（含非 `5+17k` 网格值）：预处理会为 `N` 帧原片对照与同步原声，引擎收到 `--frames N`，引导输入临时尾帧补齐到网格 `G=5+17k` 供 `guide_filter` 使用，成片精确输出 `N` 帧；超过引擎 1008 帧上限或源素材时长时预检直接拒绝。
 - 页面保留原换人提示词构造与自定义入口（专业模式）。引擎固定 Euler 六步、CFG 1、保留原声；命令行不传 `--steps`、CUDA 参数或 timing 选项。
-- 子进程仅在本次换人任务中附加 `TELA_SWAP_MEMORY=compact+1536`、`TELA_VIDEO_CHUNK=auto`、`TELA_VIDEO_GEMM=rank4x4`，不写入 Studio 进程环境或其它任务。
+- 子进程仅在本次换人任务中附加 `TELA_SWAP_MEMORY=compact+1536`、`TELA_VIDEO_CHUNK=auto`、`TELA_VIDEO_GEMM=rank4x4`，不写入 Studio 进程环境或其它任务；渲染子进程工作目录为仓库根目录。
 - 队列日志与进度会显示 `Swap 1/6`、`block 10/50` 等里程碑。完成前会核对真实输出文件、尺寸、帧数、原声音轨和队列状态；取消或失败时清理临时引导/成片文件。
 - 验收例：39 帧、24 fps、有声 Cara 驱动视频、完整单张 Dama 设定图、`736x1312`、seed `12345`。历史实测总耗时约 199.763 秒，但人物身份一致性尚未通过验收；因此成片元数据标注 `identity_verified=false`，页面沿用原换人素材文案，不宣称身份换人成功，需人工目检。
-- 页面切换为 ROCm 时自动选中 Viggle 换人并锁定 0.98 MP / 39 帧 / `ck-int8-tiled`，隐藏 CUDA 参数控件。旧历史参数回填时强制 ROCm 支持的字段。
+- 页面切换为 ROCm 时自动选中 Viggle 换人并锁定 0.98 MP / `ck-int8-tiled`，隐藏 CUDA 参数控件；原「换人时长」与「试片起始秒」在基本/专业模式同步显示，输出帧数默认留空按源视频自动推导，不把旧 39 帧默认值当作显式选择。旧历史参数回填时保留时长/起始秒并恢复显式帧数或自动模式。
 
-离线回归不加载真实模型或 GPU：`tests/test_rocm_swap.py` 覆盖编译器、模型/能力/设备/缺件/错误配置、预检与执行参数一致、空格路径、子进程环境隔离、进度、失败/取消与队列状态、前端静态契约及 CUDA 不分派回归；`tests/test_rocm_swap_offline.py` 用本机依赖和标准库模拟的 `tela`/`ffmpeg`/`ffprobe` 启动隔离 Studio，走通上传、`/api/status`、`/api/preview-cmd`、`/api/generate/swap`、队列进度、成片与原片段 HTTP 播放、无声拒绝及取消路径。真实 AMD 引擎、真实模型、人物身份效果和页面人工操作仍由真实 Studio 验收。
+离线回归不加载真实模型或 GPU：`tests/test_rocm_swap.py` 覆盖编译器、模型/能力/设备/缺件/错误配置、预检与执行参数一致、空格路径、子进程环境隔离、进度、失败/取消与队列状态、前端静态契约、真实 CPU 合成有声素材 + 真实 FFmpeg/ffprobe 预处理（124/107/120/39/非 24fps/长片/短音轨/44.1k AAC 尾包/G 与 N/音频时长/cwd）及 CUDA 不分派回归；`tests/test_rocm_swap_offline.py` 用本机依赖和标准库模拟的 `tela`/`ffmpeg`/`ffprobe` 启动隔离 Studio，走通上传、`/api/status`、`/api/preview-cmd`、`/api/generate/swap`、默认自动帧数与显式 39 帧队列、队列进度、成片与原片段 HTTP 播放、无声拒绝及取消路径；`tests/i18n.test.cjs` 覆盖基本/专业时长与起始秒同步、默认非 39 帧、手动帧数、上传边界与历史回填。真实 AMD 引擎、真实模型、人物身份效果和页面人工操作仍由真实 Studio 验收。
 
 ## 常驻出图
 

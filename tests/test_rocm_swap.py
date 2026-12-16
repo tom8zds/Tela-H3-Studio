@@ -3,6 +3,8 @@ import copy
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,12 +184,29 @@ class RocmSwapTests(unittest.TestCase):
         self.assertEqual(preview["effective"], render["effective"])
 
     def test_frames_size_attention_and_guide_mp(self):
-        self.assertEqual(self._compile(frames=0)["effective"]["frames"], 39)
+        # No frames (or 0) derives the delivered count from duration_mode/source.
+        self.assertEqual(self._compile(frames=None)["effective"]["frames"], 107)
+        self.assertEqual(self._compile(frames=0)["effective"]["frames"], 107)
+        # Explicit frame counts stay valid, including legacy 39 and non-grid N.
+        self.assertEqual(self._compile(frames=39)["effective"]["frames"], 39)
         self.assertEqual(self._compile(frames=22)["effective"]["frames"], 22)
         self.assertEqual(self._compile(frames=5)["effective"]["frames"], 5)
-        bad_frames = self._compile(frames=40)
-        self.assertIn("rocm_swap_frames", self._ids(bad_frames))
-        self.assertFalse(studio._plan_readiness(bad_frames, "swap")["ready"])
+        non_grid = self._compile(frames=40)
+        self.assertTrue(non_grid["ok"], non_grid["conflicts"])
+        self.assertEqual(non_grid["effective"]["frames"], 40)
+        self.assertEqual(non_grid["effective"]["grid_frames"], 56)
+        self.assertEqual(non_grid["cmd"][non_grid["cmd"].index("--frames") + 1], "40")
+        self.assertEqual(self._compile(frames=120)["effective"]["grid_frames"], 124)
+        # Over engine capacity or source length is rejected explicitly, never truncated.
+        over = self._compile(frames=1009)
+        self.assertIn("rocm_swap_frames", self._ids(over))
+        self.assertFalse(studio._plan_readiness(over, "swap")["ready"])
+        self.assertIn("rocm_swap_frames", self._ids(self._compile(frames=1024)))
+        source_short = self._compile(frames=120)
+        self.assertIn("rocm_swap_guide_duration", self._ids(source_short))
+        self.assertFalse(studio._plan_readiness(source_short, "swap")["ready"])
+        self.assertEqual(self._compile(frames=None, duration_mode="full")["effective"]["frames"], 107)
+        self.assertEqual(self._compile(frames=None, duration_mode="full")["effective"]["grid_frames"], 107)
 
         self.assertEqual(self._compile(aspect="9:16", mp="0.98")["effective"]["size"], "736x1312")
         self.assertEqual(self._compile(aspect="16:9", mp="0.98")["effective"]["size"], "1312x736")
@@ -294,7 +313,11 @@ class RocmSwapTests(unittest.TestCase):
                     )
                 self.assertIn(expected, self._ids(plan), plan["conflicts"])
         with patch.object(studio, "probe_media_file", side_effect=self._probe):
-            self.assertIn("rocm_swap_guide_duration", self._ids(self._compile(start_sec=4.0)))
+            # Short source (<=5.5s) starts from 0 and ignores a stale start_sec.
+            ignored = self._compile(start_sec=4.0)
+            self.assertTrue(ignored["ok"], ignored["conflicts"])
+            self.assertEqual(ignored["effective"]["start_sec"], 0)
+            self.assertTrue(any("忽略起始秒" in line for line in ignored.get("timing_logs", [])))
             self.assertIn("rocm_swap_start", self._ids(self._compile(start_sec=-1)))
         # Missing tools and explicit checkpoint path.
         with patch.object(studio, "scan_models_directory", return_value=self.scan), \
@@ -353,12 +376,14 @@ class RocmSwapTests(unittest.TestCase):
             if Path(cmd[0]).name.lower() in ("ffmpeg", "ffmpeg.exe"):
                 calls["ffmpeg"].append(list(cmd))
                 calls["guide_path"] = Path(cmd[-1])
+                calls.setdefault("ffmpeg_cwds", []).append(cwd)
                 if fail_mode == "ffmpeg_fail":
                     return 1
                 Path(cmd[-1]).write_bytes(b"preprocessed")
                 return 0
             self.assertEqual(cmd[1], "remake-swap")
             calls["tela"].append(list(cmd))
+            calls.setdefault("tela_cwds", []).append(cwd)
             if env_checks:
                 env_checks(cmd, env or {}, capture_tela_hud)
             prompt_arg = cmd[cmd.index("--prompt") + 1]
@@ -441,10 +466,13 @@ class RocmSwapTests(unittest.TestCase):
             self.assertEqual(ff[ff.index("-i") + 1], str(self.guide))
             self.assertEqual(ff[ff.index("-r") + 1], "24")
             self.assertIn("scale=736:1312:force_original_aspect_ratio=increase,crop=736:1312,setsar=1", ff)
-            self.assertEqual(ff[ff.index("-frames:v") + 1], "39")
-            self.assertEqual(ff[ff.index("-t") + 1], "1.625000")
+            self.assertNotIn("-frames:v", ff)
+            self.assertEqual(ff[ff.index("-t") + 1], "1.624583")
+            self.assertEqual(ff[ff.index("-af") + 1], "apad")
+            self.assertEqual(ff[ff.index("-ar") + 1], "32000")
             self.assertIn("libx264", ff)
             self.assertIn("aac", ff)
+            self.assertEqual(calls["tela_cwds"], [studio.ROOT_DIR])
             self.assertIn("A woman in a red dress walks with a bright smile.", calls["prompt_text"])
             self.assertFalse(calls["prompt_path"].exists(), "prompt temp file should be cleaned after render")
             # Process-wide environment stays clean; only the swap child receives the three overrides.
@@ -468,10 +496,14 @@ class RocmSwapTests(unittest.TestCase):
             meta = json.loads(out_path.with_suffix(".meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["kind"], "swap")
             self.assertEqual(meta["frames"], 39)
+            self.assertEqual(meta["grid_frames"], 39)
             self.assertEqual(meta["size"], "736x1312")
             self.assertTrue(meta["rocm_swap"])
             self.assertTrue(meta["audio_verified"])
             self.assertFalse(meta["identity_verified"])
+            self.assertEqual(meta["duration_mode"], "preview_5s")
+            self.assertEqual(meta["start_sec"], 0.0)
+            self.assertTrue(meta["frames_explicit"])
             self.assertEqual(meta["params"]["frames"], 39)
             self.assertIn("A woman in a red dress", meta["prompt"])
             self.assertEqual(len(calls["record"]), 1)
@@ -495,6 +527,279 @@ class RocmSwapTests(unittest.TestCase):
                 self.assertEqual(list(swaps.glob("*.meta.json")), [])
                 self.assertEqual(list((Path(tmp) / "cache").glob("swap*.txt")), [])
                 self.assertEqual(calls["record"], [])
+
+    def test_duration_limits_non_24fps_and_silent_preflight(self):
+        def plan_with_meta(meta, **kw):
+            with patch.object(studio, "scan_models_directory", return_value=self.scan), \
+                 patch.object(studio, "find_tool", side_effect=self._find_tool), \
+                 patch.object(studio, "probe_media_file", return_value=meta):
+                return studio.compile_swap_plan(
+                    studio.SwapGenReq(**{**self.base_req, "frames": None, **kw}), self.cfg, self.doc, is_preview=True
+                )
+
+        base_meta = dict(self.source_meta)
+        # 30 fps 160-frame source: 5.33s resamples to 128 @24fps (not 160), and preview caps at 124.
+        meta30 = dict(base_meta, fps=30.0, nb_frames=160, duration=160 / 30.0)
+        full30 = plan_with_meta(meta30, duration_mode="full")
+        self.assertTrue(full30["ok"], full30["conflicts"])
+        self.assertEqual(full30["effective"]["frames"], 128)
+        self.assertEqual(full30["effective"]["grid_frames"], 141)
+        prev30 = plan_with_meta(meta30, duration_mode="preview_5s")
+        self.assertEqual(prev30["effective"]["frames"], 124)
+        self.assertEqual(prev30["effective"]["grid_frames"], 124)
+        # Engine grid cap: N=1008 fits, 1009 requires G=1025 and is rejected.
+        meta1008 = dict(base_meta, nb_frames=1008, duration=1008 / 24.0)
+        ok1008 = plan_with_meta(meta1008, frames=1008)
+        self.assertTrue(ok1008["ok"], ok1008["conflicts"])
+        self.assertEqual(ok1008["effective"]["grid_frames"], 1008)
+        self.assertIn("rocm_swap_frames", self._ids(plan_with_meta(meta1008, frames=1009)))
+        # Long full source beyond capacity is rejected, never silently truncated.
+        meta_long = dict(base_meta, nb_frames=1100, duration=1100 / 24.0)
+        over = plan_with_meta(meta_long, duration_mode="full")
+        self.assertIn("rocm_swap_frames", self._ids(over))
+        self.assertFalse(studio._plan_readiness(over, "swap")["ready"])
+        self.assertEqual(plan_with_meta(meta_long, duration_mode="preview_5s")["effective"]["frames"], 124)
+        # Source shorter than the engine minimum or silent is rejected.
+        too_short = plan_with_meta(dict(base_meta, nb_frames=3, duration=3 / 24.0))
+        self.assertIn("rocm_swap_guide_duration", self._ids(too_short))
+        silent = plan_with_meta(dict(base_meta, has_audio=False))
+        self.assertIn("rocm_swap_audio_missing", self._ids(silent))
+        # Start-second boundary rules on a long source: clamp near the tail; normal start is kept.
+        meta12 = dict(base_meta, nb_frames=288, duration=12.0)
+        clamped = plan_with_meta(meta12, start_sec=10.0)
+        self.assertTrue(clamped["ok"], clamped["conflicts"])
+        self.assertEqual(clamped["effective"]["start_sec"], 6.8)
+        self.assertEqual(clamped["effective"]["frames"], 124)
+        normal = plan_with_meta(meta12, start_sec=2.0)
+        self.assertEqual(normal["effective"]["start_sec"], 2.0)
+        self.assertEqual(normal["effective"]["frames"], 124)
+
+    @staticmethod
+    def _media_tool(name):
+        found = shutil.which(name)
+        if found:
+            return found
+        home = Path.home() / ".local/state/tela-rocm-rust/studio-media-tools/node_modules"
+        pkg = "@ffmpeg-installer/linux-x64" if name == "ffmpeg" else "@ffprobe-installer/linux-x64"
+        cand = home / pkg / name
+        return str(cand) if cand.is_file() else ""
+
+    def _real_probe(self, path):
+        ffprobe = self._media_tool("ffprobe")
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True, text=True,
+        )
+        data = json.loads(out.stdout or "{}")
+        streams = data.get("streams", [])
+        v = next((s for s in streams if s.get("codec_type") == "video"), {})
+        a = next((s for s in streams if s.get("codec_type") == "audio"), {})
+        cnt = subprocess.run(
+            [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+             "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True,
+        )
+        try:
+            frames = int((cnt.stdout or "0").strip().splitlines()[0])
+        except (ValueError, IndexError):
+            frames = int(v.get("nb_frames") or 0)
+        return {
+            "frames": frames,
+            "width": int(v.get("width") or 0),
+            "height": int(v.get("height") or 0),
+            "has_audio": bool(a),
+            "audio_duration": float(a.get("duration") or 0.0),
+            "sample_rate": str(a.get("sample_rate") or ""),
+            "duration": float((data.get("format") or {}).get("duration") or 0.0),
+        }
+
+    def _make_source(self, path, *, fps=24, frames=124, audio_rate=44100, audio_duration=None,
+                     has_audio=True, width=320, height=240):
+        ffmpeg = self._media_tool("ffmpeg")
+        dur = frames / float(fps)
+        adur = dur if audio_duration is None else float(audio_duration)
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc=size={width}x{height}:rate={fps}:duration={dur:.6f}",
+        ]
+        if has_audio:
+            cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={audio_rate}:duration={adur:.6f}"]
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", f"{dur:.6f}"]
+        cmd += ["-c:a", "aac", "-ar", str(audio_rate)] if has_audio else ["-an"]
+        cmd += [str(path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        meta = self._real_probe(path)
+        self.assertEqual(meta["frames"], frames, (path, meta))
+        self.assertEqual(meta["has_audio"], has_audio, (path, meta))
+        return meta
+
+    def _run_real_worker(self, source_path, **req_overrides):
+        ffmpeg, ffprobe = self._media_tool("ffmpeg"), self._media_tool("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("real ffmpeg/ffprobe not available")
+        root = Path(tempfile.mkdtemp(prefix="rocm-swap-real-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        outputs = root / "outputs"
+        (outputs / "swaps").mkdir(parents=True)
+        cache = root / "cache"
+        cache.mkdir()
+        role = root / "role.png"
+        role.write_bytes(b"\x89PNG\r\n\x1a\n")
+        capture = {
+            "argv": None, "cwd": None, "guide_path": None, "guide_frames": None,
+            "guide_audio": None, "engine_calls": 0, "ffmpeg_cmds": [], "logs": [],
+        }
+
+        def find_tool(name):
+            if name == "ffmpeg":
+                return ffmpeg
+            if name == "ffprobe":
+                return ffprobe
+            return self._find_tool(name)
+
+        manager = studio.TaskManager()
+
+        def fake_run_cmd(cmd, cwd=None, env=None, capture_tela_hud=False, video_profile=None):
+            if Path(cmd[0]).name.lower() in ("ffmpeg", "ffmpeg.exe"):
+                capture["ffmpeg_cmds"].append(list(cmd))
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    capture["logs"].append(proc.stderr or "")
+                return proc.returncode
+            capture["engine_calls"] += 1
+            capture["argv"] = list(cmd)
+            capture["cwd"] = cwd
+            guide = Path(cmd[cmd.index("--guide") + 1])
+            capture["guide_path"] = str(guide)
+            gm = self._real_probe(guide)
+            capture["guide_frames"] = gm["frames"]
+            capture["guide_audio"] = gm["audio_duration"]
+            n = int(cmd[cmd.index("--frames") + 1])
+            out = Path(cmd[cmd.index("-o") + 1])
+            cap = (n - 0.01) / 24.0
+            proc = subprocess.run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(guide),
+                "-t", f"{cap:.6f}", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-af", "apad", "-c:a", "aac", "-b:a", "192k", "-ar", "32000", str(out),
+            ], capture_output=True, text=True)
+            return proc.returncode
+
+        data = dict(self.base_req)
+        data.pop("frames", None)
+        data.update({"role_image": str(role), "guide_video": str(source_path)})
+        data.update(req_overrides)
+        req = studio.SwapGenReq(**data)
+        with patch.object(studio, "OUTPUT_DIR", outputs), \
+             patch.object(studio, "TELA_EXE", root / "bin" / "tela"), \
+             patch.object(studio, "_safe_tela_io_dir", return_value=cache), \
+             patch.object(studio, "_refresh_doc_if_queued_stale", side_effect=lambda cfg, doc: doc), \
+             patch.object(studio, "scan_models_directory", return_value=self.scan), \
+             patch.object(studio, "find_tool", side_effect=find_tool), \
+             patch.object(studio, "TASKS", manager), \
+             patch.object(manager, "run_cmd", side_effect=fake_run_cmd), \
+             patch.object(manager, "log", side_effect=lambda m, **k: capture["logs"].append(m)), \
+             patch.object(studio, "_record_last_run", side_effect=lambda *a, **k: None):
+            result = studio._worker_gen_swap(req, self.cfg, self.doc)
+        return result, capture, outputs
+
+    def test_real_ffmpeg_preprocessing_frame_grid_audio_and_cwd(self):
+        if not self._media_tool("ffmpeg") or not self._media_tool("ffprobe"):
+            self.skipTest("real ffmpeg/ffprobe not available")
+        root = Path(tempfile.mkdtemp(prefix="rocm-swap-media-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+
+        def check_case(name, source, expected_n, expected_g, expected_start=0.0, **overrides):
+            with self.subTest(case=name):
+                res, cap, outputs = self._run_real_worker(source, **overrides)
+                self.assertEqual(cap["engine_calls"], 1)
+                self.assertEqual(cap["cwd"], studio.ROOT_DIR)
+                argv = cap["argv"]
+                self.assertEqual(argv[argv.index("--frames") + 1], str(expected_n))
+                self.assertEqual(argv[argv.index("--fit") + 1], "exact")
+                self.assertEqual(cap["guide_frames"], expected_g)
+                self.assertEqual(res["frames"], expected_n)
+                self.assertEqual(res["grid_frames"], expected_g)
+                self.assertEqual(res["duration"], round(expected_n / 24.0, 2))
+                meta = json.loads(Path(res["path"]).with_suffix(".meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["frames"], expected_n)
+                self.assertEqual(meta["grid_frames"], expected_g)
+                self.assertEqual(meta["duration_mode"], overrides.get("duration_mode", "preview_5s"))
+                self.assertAlmostEqual(meta["start_sec"], expected_start, places=2)
+                self.assertEqual(meta["params"]["frames"], overrides.get("frames"))
+                self.assertEqual(meta["frames_explicit"], overrides.get("frames") is not None)
+                out_path = Path(res["path"])
+                orig_ref = out_path.with_name(out_path.stem + "_orig_ref.mp4")
+                self.assertTrue(orig_ref.is_file())
+                om = self._real_probe(orig_ref)
+                self.assertEqual(om["frames"], expected_n)
+                self.assertTrue(om["has_audio"])
+                self.assertLessEqual(abs(om["audio_duration"] - expected_n / 24.0), 0.01,
+                                     (om, expected_n / 24.0))
+                self.assertEqual(om["sample_rate"], "32000")
+                # The engine receives the original N-frame clip when no grid padding is needed;
+                # otherwise it receives a separate temporary G-frame guide.
+                if expected_g == expected_n:
+                    self.assertEqual(Path(cap["guide_path"]), orig_ref)
+                else:
+                    self.assertNotEqual(Path(cap["guide_path"]), orig_ref)
+                    self.assertLessEqual(abs(cap["guide_audio"] - expected_g / 24.0), 0.01)
+                for cmd in cap["ffmpeg_cmds"]:
+                    self.assertNotIn("-frames:v", cmd)
+                    self.assertEqual(cmd[cmd.index("-af") + 1], "apad")
+                    self.assertEqual(cmd[cmd.index("-ar") + 1], "32000")
+                    self.assertIn("-t", cmd)
+                    self.assertIn("libx264", cmd)
+                return res, cap, outputs
+
+        src124 = root / "src_124f_44k.mp4"
+        self._make_source(src124, frames=124, audio_rate=44100)
+        res124, cap124, _ = check_case("124->124 sync", src124, 124, 124)
+        self.assertAlmostEqual(self._real_probe(Path(res124["path"]).with_name(
+            Path(res124["path"]).stem + "_orig_ref.mp4"))["audio_duration"], 124 / 24.0, delta=0.01)
+        self.assertIn("5.166250", cap124["ffmpeg_cmds"][0])
+
+        src107 = root / "src_107f.mp4"
+        self._make_source(src107, frames=107)
+        check_case("107->107", src107, 107, 107)
+        res_ignored, cap_ignored, _ = check_case(
+            "short source ignores start", src107, 107, 107, start_sec=4.0)
+        self.assertTrue(any("忽略起始秒" in line for line in cap_ignored["logs"]))
+
+        src120 = root / "src_120f.mp4"
+        self._make_source(src120, frames=120)
+        _, cap120, _ = check_case("120->120 internal 124", src120, 120, 124)
+        self.assertEqual(len(cap120["ffmpeg_cmds"]), 2)
+        self.assertIn("tpad=stop_mode=clone:stop=4", " ".join(cap120["ffmpeg_cmds"][1]))
+
+        # Legacy API explicitly passing frames=39 still delivers 39.
+        _, cap39, _ = check_case("explicit legacy 39", src124, 39, 39, frames=39)
+        self.assertEqual(cap39["argv"][cap39["argv"].index("--frames") + 1], "39")
+
+        src30 = root / "src_30fps_150f.mp4"
+        self._make_source(src30, fps=30, frames=150)
+        check_case("30fps 150f -> 120f @24fps", src30, 120, 124)
+
+        src30b = root / "src_30fps_160f.mp4"
+        self._make_source(src30b, fps=30, frames=160)
+        check_case("30fps 160f 5.33s preview cap 124", src30b, 124, 124)
+
+        # 44.1k AAC source with a short audio track is padded to the video duration.
+        src_short_audio = root / "src_short_audio.mp4"
+        self._make_source(src_short_audio, frames=124, audio_rate=44100, audio_duration=2.0)
+        self.assertLess(self._real_probe(src_short_audio)["audio_duration"], 2.5)
+        check_case("short audio padded", src_short_audio, 124, 124)
+
+        # Long source: preview caps at 124, full takes the whole source, start clamps near tail.
+        src_long = root / "src_long_12s.mp4"
+        self._make_source(src_long, frames=288)
+        check_case("long preview", src_long, 124, 124)
+        check_case("long preview start 2s", src_long, 124, 124, expected_start=2.0, start_sec=2.0)
+        _, cap_clamp, _ = check_case(
+            "long preview tail clamp", src_long, 124, 124, expected_start=6.8, start_sec=10.0)
+        self.assertIn("6.800", cap_clamp["ffmpeg_cmds"][0])
+        check_case("long full", src_long, 288, 294, duration_mode="full")
+        self.assertEqual(self._real_probe(src_long)["frames"], 288)
 
     def test_progress_milestones_include_swap_and_block(self):
         self.assertEqual(studio._HUD_MILESTONE_RE.search("Swap 1/6 预加载").group(1), "Swap 1/6")
@@ -562,8 +867,22 @@ class RocmSwapTests(unittest.TestCase):
             '<option value="auto">自动</option>', "const opts = [['auto', '自动'],",
             "toast('原动作视频不含音轨')",
             '当前引擎不支持换人，请更新引擎。',
+            # A: original duration/start controls are restored for ROCm; frames default to auto.
+            '<option value="preview_5s">先试 5 秒（推荐）</option>',
+            '<option value="full">完整原视频（不限时长）</option>',
+            'id="bSwapDur"', 'id="pSwapDur"',
+            'id="bSwapFrames" value="" placeholder="自动"',
+            'id="psSwapFrames" value="" placeholder="自动"',
+            'syncSwapField(\'dur\', state.swap.durMode)',
         ]:
             self.assertIn(needle, html)
+        for implicit in (
+            '.rocm-swap #bSwapDurWrap', '.rocm-swap #pSwapDurWrap',
+            'id="bSwapFrames" value="39"', 'id="psSwapFrames" value="39"',
+            "numOr(state.swap.frames, 39)", "syncSwapField('frames', 39)",
+            "state.swap.frames = 39",
+        ):
+            self.assertNotIn(implicit, html)
         # Adaptation-only labels, resident experimental/acceptance banners are removed.
         for forbidden in [
             '有声驱动视频', '完整单张角色设定图', '整张完整设定图，不裁切',

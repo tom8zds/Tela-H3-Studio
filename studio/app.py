@@ -7242,7 +7242,9 @@ def _rocm_lightx2v_files(scan: dict[str, Any]) -> list[dict[str, Any]]:
 # The measured gfx1100 LightX2V recipe is opt-in and scoped to one child.
 # Never set process-wide variables or apply this approximate attention to
 # other workflows. An empty value removes an inherited override in run_cmd.
-ROCM_SWAP_DEFAULT_FRAMES = 39
+ROCM_SWAP_PREVIEW_MAX_FRAMES = 124
+ROCM_SWAP_MIN_FRAMES = 5
+ROCM_SWAP_MAX_GRID_FRAMES = 1024
 ROCM_SWAP_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 ROCM_SWAP_CLI = "remake-swap"
 ROCM_SWAP_SUPPORTED_ATTENTION = ("bf16", "bf16-wmma", "int8", "ck-int8-tiled")
@@ -9602,14 +9604,132 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
 
 
-def _rocm_swap_frames(req: "SwapGenReq") -> int:
-    raw = getattr(req, "frames", ROCM_SWAP_DEFAULT_FRAMES)
-    if raw in (None, 0, ""):
-        return ROCM_SWAP_DEFAULT_FRAMES
+def _rocm_swap_duration_seconds(meta: dict[str, Any] | None) -> float:
+    if not meta:
+        return 0.0
+    try:
+        dur = float(meta.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if math.isfinite(dur) and dur > 0:
+        return dur
+    try:
+        nb = int(meta.get("nb_frames") or 0)
+    except (TypeError, ValueError):
+        nb = 0
+    if nb > 0:
+        try:
+            fps = float(meta.get("fps") or 0.0)
+        except (TypeError, ValueError):
+            fps = 0.0
+        return nb / (fps if math.isfinite(fps) and fps > 0 else 24.0)
+    return 0.0
+
+
+def _rocm_swap_explicit_frames(req: "SwapGenReq") -> int | None:
+    raw = getattr(req, "frames", None)
+    if raw in (None, "", 0):
+        return None
     try:
         return int(raw)
     except (TypeError, ValueError):
         return -1
+
+
+def _rocm_swap_max_output_frames() -> int:
+    """Largest requested N whose 5+17k ceiling still fits the engine grid cap."""
+    return ((ROCM_SWAP_MAX_GRID_FRAMES - 5) // 17) * 17 + 5
+
+
+def _rocm_swap_timing(
+    req: "SwapGenReq",
+    meta: dict[str, Any] | None = None,
+    *,
+    fallback_frames: int = ROCM_SWAP_PREVIEW_MAX_FRAMES,
+) -> dict[str, Any]:
+    """Resolve ROCm swap start, delivered frames N and engine grid G.
+
+    preview_5s follows the original Studio rules (124-frame cap, short sources
+    start at 0, tail starts clamp earlier); full takes the whole source from 0.
+    An explicit ``frames=N`` overrides the duration-derived count.  The engine
+    receives N while the guide is tail-padded to the 5+17k ceiling G.
+    """
+    mode = (getattr(req, "duration_mode", "preview_5s") or "preview_5s").strip().lower()
+    preview = mode != "full"
+    logs: list[str] = []
+    errors: list[tuple[str, str]] = []
+    try:
+        start_val = float(getattr(req, "start_sec", 0.0) if getattr(req, "start_sec", 0.0) is not None else 0.0)
+    except (TypeError, ValueError):
+        start_val = float("nan")
+    if not math.isfinite(start_val) or start_val < 0:
+        errors.append(("rocm_swap_start", "试片起始秒必须是不小于 0 的数字。"))
+        start_val = 0.0
+    src_dur = _rocm_swap_duration_seconds(meta)
+    avail: int | None = None
+    start_s = 0.0
+    if preview:
+        start_s = max(0.0, start_val)
+        if meta is not None and src_dur > 0:
+            if src_dur <= 5.5:
+                if start_s > 0.0:
+                    logs.append(f"原视频总长 {src_dur:.2f}s，已自动从 0.0s 起完整取段（忽略起始秒 {start_s:.1f}s）。")
+                start_s = 0.0
+            elif start_s + 5.17 > src_dur:
+                clamped_s = max(0.0, round(src_dur - 5.20, 2))
+                logs.append(f"起始秒 {start_s:.1f}s 剩余时长不足 5 秒，已自动前移至 {clamped_s:.2f}s。")
+                start_s = clamped_s
+            avail = max(0, int(round((src_dur - start_s) * 24.0)))
+        auto_n = min(ROCM_SWAP_PREVIEW_MAX_FRAMES, avail) if avail is not None else ROCM_SWAP_PREVIEW_MAX_FRAMES
+    else:
+        if meta is not None and src_dur > 0:
+            avail = max(0, int(round(src_dur * 24.0)))
+        auto_n = avail if avail is not None else max(ROCM_SWAP_MIN_FRAMES, int(fallback_frames or 0))
+    explicit = _rocm_swap_explicit_frames(req)
+    max_n = _rocm_swap_max_output_frames()
+    frames = explicit if explicit is not None else auto_n
+    if explicit is not None:
+        if explicit < ROCM_SWAP_MIN_FRAMES or explicit > max_n:
+            errors.append(("rocm_swap_frames",
+                           f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{max_n} 帧之间（当前 {explicit}）。"))
+        elif avail is not None and explicit > avail:
+            need = explicit / 24.0
+            errors.append(("rocm_swap_guide_duration",
+                           f"引导视频可用时长不足：从 {start_s:g}s 起需要 {explicit} 帧（{need:.2f}s），当前约 {src_dur:.2f}s。"))
+    else:
+        if frames < ROCM_SWAP_MIN_FRAMES:
+            if meta is not None:
+                need = ROCM_SWAP_MIN_FRAMES / 24.0
+                errors.append(("rocm_swap_guide_duration",
+                               f"引导视频可用时长不足：从 {start_s:g}s 起需要 {ROCM_SWAP_MIN_FRAMES} 帧（{need:.2f}s），当前约 {src_dur:.2f}s。"))
+        elif frames > max_n:
+            errors.append(("rocm_swap_frames",
+                           f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{max_n} 帧之间（当前 {frames}）。"))
+    eff_frames = frames if ROCM_SWAP_MIN_FRAMES <= frames <= max_n else max(
+        ROCM_SWAP_MIN_FRAMES, min(max_n, frames if frames >= ROCM_SWAP_MIN_FRAMES else ROCM_SWAP_MIN_FRAMES))
+    grid_frames, pad_frames = _calc_h3_tail_pad_frames(eff_frames)
+    if grid_frames > ROCM_SWAP_MAX_GRID_FRAMES:
+        errors.append(("rocm_swap_frames",
+                       f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{max_n} 帧之间（当前 {eff_frames}）。"))
+    return {
+        "preview": preview,
+        "duration_mode": "preview_5s" if preview else "full",
+        "start_sec": start_s,
+        "frames": eff_frames,
+        "grid_frames": grid_frames,
+        "pad_frames": pad_frames,
+        "explicit": explicit is not None,
+        "requested_frames": explicit,
+        "auto_frames": auto_n,
+        "max_frames": max_n,
+        "logs": logs,
+        "errors": errors,
+    }
+
+
+def _rocm_swap_frames(req: "SwapGenReq", meta: dict[str, Any] | None = None, *,
+                      fallback_frames: int = ROCM_SWAP_PREVIEW_MAX_FRAMES) -> int:
+    return int(_rocm_swap_timing(req, meta, fallback_frames=fallback_frames)["frames"])
 
 
 def _compile_rocm_swap(
@@ -9668,13 +9788,6 @@ def _compile_rocm_swap(
         attention = requested_attn
         require(attention in attn_modes, "rocm_swap_attention",
                 f"当前引擎不支持换人注意力模式 {attention}；可用：{', '.join(attn_modes) or '无'}。")
-
-    # Frame count must sit on the 5+17k grid used by the engine (default 39 frames).
-    frames = _rocm_swap_frames(req)
-    require(frames >= 5 and frames <= 1024 and (frames - 5) % 17 == 0, "rocm_swap_frames",
-            "ROCm 换人帧数须为 5+17k（例如 39 帧），且不超过 1024。")
-    if frames < 5 or frames > 1024 or (frames - 5) % 17 != 0:
-        frames = ROCM_SWAP_DEFAULT_FRAMES
 
     # Output size: default 9:16 @ 0.98MP = 736x1312; guide_mp is an internal
     # guidance resolution, never the delivered video size.
@@ -9737,8 +9850,7 @@ def _compile_rocm_swap(
     guide_placeholder = guide_path in ("", "<guide_video>")
     require(not guide_placeholder, "rocm_swap_guide",
             "请上传包含原声的引导视频（MP4/MOV）。")
-    start_sec = float(req.start_sec or 0.0)
-    require(math.isfinite(start_sec) and start_sec >= 0, "rocm_swap_start", "试片起始秒必须是不小于 0 的数字。")
+    guide_meta: dict[str, Any] | None = None
     if not guide_placeholder:
         guide_p = Path(guide_path)
         require(guide_p.is_file(), "rocm_swap_guide", f"找不到引导视频：{guide_path}")
@@ -9749,14 +9861,19 @@ def _compile_rocm_swap(
             require(bool(gm.get("probed")), "rocm_swap_guide",
                     "无法读取引导视频信息，请确认文件完整且 ffprobe 可用。")
             if gm.get("probed"):
+                guide_meta = gm
                 require(bool(gm.get("has_audio")), "rocm_swap_audio_missing",
                         "ROCm 换人强制保留原声，请选择包含音轨的有声引导视频。")
-                src_dur = float(gm.get("duration") or 0.0)
-                if src_dur <= 0 and int(gm.get("nb_frames") or 0) > 0:
-                    src_dur = int(gm["nb_frames"]) / float(gm.get("fps") or 24.0)
-                need = frames / 24.0
-                require(src_dur <= 0 or start_sec + need <= src_dur + 0.1, "rocm_swap_guide_duration",
-                        f"引导视频可用时长不足：从 {start_sec:g}s 起需要 {frames} 帧（{need:.2f}s），当前约 {src_dur:.2f}s。")
+
+    fallback_frames = ROCM_SWAP_PREVIEW_MAX_FRAMES
+    if (req.duration_mode or "preview_5s").strip().lower() == "full":
+        fallback_frames = int(round(clip_dur * 24.0)) if clip_dur and clip_dur > 0 else 360
+    timing = _rocm_swap_timing(req, guide_meta, fallback_frames=fallback_frames)
+    for cid, detail in timing["errors"]:
+        if not any(c.get("id") == cid and c.get("message") == detail for c in conflicts):
+            require(False, cid, detail)
+    frames = int(timing["frames"])
+    grid_frames = int(timing["grid_frames"])
 
     # Narrow recipe only: reject LoRA, extra references, blur/pins/upscale/CUDA-only flags.
     audio_mode = (req.audio_mode or "auto").strip().lower()
@@ -9960,7 +10077,11 @@ def _compile_rocm_swap(
         "final_size": resolved_size,
         "chained_post_upscaler": False,
         "frames": frames,
+        "grid_frames": grid_frames,
         "duration": round(frames / 24.0, 3),
+        "duration_mode": timing["duration_mode"],
+        "start_sec": round(float(timing["start_sec"]), 3),
+        "frames_explicit": bool(timing["explicit"]),
         "cfg": 1.0,
         "steps": 0,
         "sampler": "euler",
@@ -9998,6 +10119,7 @@ def _compile_rocm_swap(
         "cmd_display": _format_cmd_display(cmd),
         "effective": eff,
         "vram_plan": {"summary": summary, "level": "err" if conflicts else "ok", "vram_budget": ""},
+        "timing_logs": timing["logs"],
         "conflicts": conflicts,
         "model_conflicts": [],
         "has_errors": bool(conflicts),
@@ -11324,7 +11446,7 @@ class SwapGenReq(BaseModel):
     window_blend: str = "auto"
     window_rope: str = "local"
     audio_mode: str = "auto"
-    frames: int = 39  # ROCm Viggle Remake Swap output frame count (5+17k, default 39)
+    frames: int | None = None  # ROCm Viggle Remake Swap explicit output frames (None = derive from duration/source)
     seed: int = -1
     out_name: str = ""
     batch_count: int = 1
@@ -16768,7 +16890,11 @@ def _worker_gen_swap_rocm(
     doc: dict[str, Any],
     requested_seed: int | None = None,
 ) -> dict[str, Any]:
-    """ROCm Viggle Remake Swap: 39-frame six-step Euler CFG1 with original audio."""
+    """ROCm Viggle Remake Swap: six-step Euler CFG1 with original audio.
+
+    The engine receives the delivered frame count N while its guide input is
+    tail-padded to the 5+17k ceiling G; the comparison clip stays at N frames.
+    """
     doc = _refresh_doc_if_queued_stale(cfg, doc)
     raw_req_seed = int(req.seed if req.seed is not None else -1)
     orig_seed = raw_req_seed if requested_seed is None else int(requested_seed)
@@ -16794,8 +16920,16 @@ def _worker_gen_swap_rocm(
     if not guide_p.is_file():
         raise RuntimeError(f"找不到原动作视频：{guide_p}")
 
+    source_meta: dict[str, Any] | None = None
+    try:
+        probed_src = probe_media_file(guide_p)
+        if probed_src.get("probed"):
+            source_meta = probed_src
+    except Exception:
+        source_meta = None
+
     ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
-    stem = f"swap_rocm_{ts}_{_rocm_swap_frames(req)}f"
+    stem = f"swap_rocm_{ts}_{_rocm_swap_frames(run_req, source_meta)}f"
     swap_root = OUTPUT_DIR / "swaps"
     out_path = resolve_out_path(swap_root, req.out_name, f"{stem}.mp4", ".mp4")
     out_rel = out_path.resolve().relative_to(swap_root.resolve()).as_posix()
@@ -16819,24 +16953,31 @@ def _worker_gen_swap_rocm(
     except BaseException:
         pfile.unlink(missing_ok=True)
         raise
+    for msg in pre_plan.get("timing_logs") or []:
+        TASKS.log(msg)
     eff_pre = pre_plan["effective"]
     target_size = str(eff_pre["size"])
     frames = int(eff_pre["frames"])
+    grid_frames = int(eff_pre.get("grid_frames") or _calc_h3_tail_pad_frames(frames)[0])
+    pad_frames = max(0, grid_frames - frames)
+    start_s = max(0.0, float(eff_pre.get("start_sec") or 0.0))
+    duration_mode = str(eff_pre.get("duration_mode") or "preview_5s")
+    explicit_frames = bool(eff_pre.get("frames_explicit"))
     tw, th = [int(x) for x in target_size.split("x")]
-    start_s = max(0.0, float(req.start_sec or 0.0))
 
-    orig_ref_created = False
+    guide_input_path: Path | None = None
     tela_out_path, is_staged = _prepare_render_out_path(out_path)
     try:
         crop_fit = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},setsar=1"
         in_time_args = ["-ss", f"{start_s:.3f}"] if start_s > 0 else []
+        cap_t = f"{(frames - 0.01) / 24.0:.6f}"
         TASKS.log(
             f"第 1/2 步：FFmpeg 取前 {frames} 帧对齐 24fps 并无变形居中裁切到 {target_size}（保留原声音轨）..."
         )
         rc_ff = TASKS.run_cmd([
             ffmpeg, "-y", *in_time_args, "-i", str(guide_p),
             "-r", "24", "-vf", crop_fit,
-            "-t", f"{frames / 24.0:.6f}",
+            "-t", cap_t,
             "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
             "-af", "apad",
             "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
@@ -16844,7 +16985,6 @@ def _worker_gen_swap_rocm(
         ])
         if rc_ff != 0 or not orig_ref_path.is_file():
             raise RuntimeError("FFmpeg 预处理原视频失败。")
-        orig_ref_created = True
 
         prep_meta = probe_media_file(orig_ref_path)
         if not prep_meta.get("probed"):
@@ -16857,17 +16997,61 @@ def _worker_gen_swap_rocm(
         prep_frames = int(prep_meta.get("nb_frames") or 0)
         if prep_frames <= 0 and float(prep_meta.get("duration") or 0.0) > 0:
             prep_frames = int(round(float(prep_meta["duration"]) * 24.0))
-        if prep_frames != frames:
-            raise RuntimeError(f"预处理引导视频帧数不符：期望 {frames} 帧，实际 {prep_frames} 帧。")
+        if explicit_frames:
+            if prep_frames != frames:
+                raise RuntimeError(f"预处理引导视频帧数不符：期望 {frames} 帧，实际 {prep_frames} 帧。")
+        else:
+            if prep_frames < 1:
+                raise RuntimeError("FFmpeg 预处理原视频失败。")
+            if prep_frames != frames:
+                if prep_frames < ROCM_SWAP_MIN_FRAMES or prep_frames > _rocm_swap_max_output_frames():
+                    raise RuntimeError(
+                        f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{_rocm_swap_max_output_frames()} 帧之间（当前 {prep_frames}）。")
+                frames = prep_frames
+            grid_frames, pad_frames = _calc_h3_tail_pad_frames(frames)
+            if grid_frames > ROCM_SWAP_MAX_GRID_FRAMES:
+                raise RuntimeError(
+                    f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{_rocm_swap_max_output_frames()} 帧之间（当前 {frames}）。")
 
-        # The preprocessed guide already starts at offset 0 and holds exactly `frames` frames.
-        final_req = run_req.model_copy(update={"start_sec": 0}) if float(run_req.start_sec or 0) else run_req
+        clip_guide_path = orig_ref_path
+        if pad_frames > 0:
+            guide_input_path = _safe_tela_io_dir() / f"guide_{ts}_{uuid.uuid4().hex[:6]}_in.mp4"
+            TASKS.log(
+                f"原片段 {frames} 帧 ({frames / 24.0:.2f}s) 不足 17k+5 网格，已临时尾帧补齐 +{pad_frames} 帧至 {grid_frames} 帧供引擎引导，成片仍按 {frames} 帧输出。"
+            )
+            cap_g = f"{(grid_frames - 0.01) / 24.0:.6f}"
+            rc_pad = TASKS.run_cmd([
+                ffmpeg, "-y", "-i", str(orig_ref_path),
+                "-vf", f"tpad=stop_mode=clone:stop={pad_frames}",
+                "-t", cap_g,
+                "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-af", "apad",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
+                str(guide_input_path),
+            ])
+            if rc_pad != 0 or not guide_input_path.is_file():
+                raise RuntimeError("FFmpeg 尾帧补齐预处理原视频失败。")
+            guide_meta = probe_media_file(guide_input_path)
+            if not guide_meta.get("probed"):
+                raise RuntimeError("无法读取预处理后的引导视频（ffprobe 失败）。")
+            if not guide_meta.get("has_audio"):
+                raise RuntimeError("预处理后的引导视频丢失了原声音轨。")
+            guide_frames = int(guide_meta.get("nb_frames") or 0)
+            if guide_frames <= 0 and float(guide_meta.get("duration") or 0.0) > 0:
+                guide_frames = int(round(float(guide_meta["duration"]) * 24.0))
+            if guide_frames != grid_frames:
+                raise RuntimeError(f"预处理引导视频帧数不符：期望 {grid_frames} 帧，实际 {guide_frames} 帧。")
+            clip_guide_path = guide_input_path
+
+        # The preprocessed guide already starts at offset 0; the engine gets
+        # the delivered frame count N and rounds up to G internally.
+        final_req = run_req.model_copy(update={"start_sec": 0, "frames": frames})
         plan = compile_swap_plan(
             final_req, cfg, doc,
             target_size=target_size,
             clip_dur=frames / 24.0,
             final_audio="forced",
-            guide_input_path_str=str(orig_ref_path),
+            guide_input_path_str=str(clip_guide_path),
             out_path_str=str(tela_out_path),
             prompt_arg=prompt_arg,
             is_preview=False,
@@ -16896,6 +17080,8 @@ def _worker_gen_swap_rocm(
         if is_staged:
             tela_out_path.unlink(missing_ok=True)
     finally:
+        if guide_input_path is not None:
+            guide_input_path.unlink(missing_ok=True)
         pfile.unlink(missing_ok=True)
 
     _write_output_meta(out_path, {
@@ -16910,6 +17096,10 @@ def _worker_gen_swap_rocm(
         "base_size": target_size,
         "duration": round(out_dur, 2),
         "frames": out_frames,
+        "grid_frames": grid_frames,
+        "duration_mode": duration_mode,
+        "start_sec": round(start_s, 3),
+        "frames_explicit": explicit_frames,
         "fps": 24,
         "seed": actual_seed,
         "requested_seed": orig_seed,
@@ -16920,7 +17110,7 @@ def _worker_gen_swap_rocm(
         "audio_verified": True,
         "identity_verified": False,
         "identity_note": "已验证有声成片输出、尺寸、帧数与原声音轨；人物身份一致性需人工目检，本界面不宣称身份验证通过。",
-        "params": {**req.model_dump(), "seed": orig_seed, "frames": frames},
+        "params": {**req.model_dump(), "seed": orig_seed},
     })
     _record_last_run(
         "swap",
@@ -16942,7 +17132,10 @@ def _worker_gen_swap_rocm(
         "output_rel": out_rel,
         "size": target_size,
         "frames": out_frames,
+        "grid_frames": grid_frames,
         "duration": round(out_dur, 2),
+        "duration_mode": duration_mode,
+        "start_sec": round(start_s, 3),
         "seed": actual_seed,
         "swap_engine": "viggle_swap",
         "rocm_swap": True,
@@ -17399,7 +17592,17 @@ def _render_task_base_title(kind: str, req: Any, doc: dict[str, Any] | None = No
     eng = (getattr(req, "swap_engine", "ref2va") or "ref2va").strip().lower()
     prefix = "Viggle 视频编辑" if eng == "viggle_edit" else ("Viggle 换人" if eng == "viggle_swap" else "视频换人")
     if (doc or {}).get("backend") == "rocm":
-        return f"{prefix} (ROCm · {int(getattr(req, 'frames', 39) or 39)} 帧 · 有声)"
+        gp = str(getattr(req, "guide_video", "") or "").strip()
+        meta = None
+        if gp and gp != "<guide_video>":
+            try:
+                if Path(gp).is_file():
+                    probed = probe_media_file(Path(gp))
+                    meta = probed if probed.get("probed") else None
+            except Exception:
+                meta = None
+        timing = _rocm_swap_timing(req, meta, fallback_frames=360)
+        return f"{prefix} (ROCm · {int(timing['frames'])} 帧 · 有声)"
     return f"{prefix} (5秒试片)" if getattr(req, "duration_mode", "preview_5s") == "preview_5s" else f"{prefix} (全长输出)"
 
 

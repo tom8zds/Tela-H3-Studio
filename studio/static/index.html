@@ -1233,8 +1233,6 @@
 .rocm-swap #psWinModeWrap, .rocm-swap #psSparkWrap, .rocm-swap #psSparkReblockWrap,
 .rocm-swap #psWinBlendWrap, .rocm-swap #psWinManualRow, .rocm-swap #psStepsWrap,
 .rocm-swap #psExtraWrap, .rocm-swap #psSwapEncFold,
-.rocm-swap #bSwapDurWrap, .rocm-swap #bSwapStartWrap,
-.rocm-swap #pSwapDurWrap, .rocm-swap #pSwapStartWrap,
 .rocm-swap #bSwapLuWrap, .rocm-swap #bSwapUpWrap,
 .rocm-swap #ps-4, .rocm-swap #ps-5 { display:none !important; }
 </style>
@@ -1507,7 +1505,7 @@
         <div class="g2 hidden" id="bSwapRocmFields">
           <div>
             <div class="lbl">输出帧数</div>
-            <input type="number" class="mono" id="bSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" />
+            <input type="number" class="mono" id="bSwapFrames" value="" placeholder="自动" min="5" max="1008" step="1" oninput="syncSwapField('frames', this.value)" />
           </div>
           <div>
             <div class="lbl">注意力精度</div>
@@ -3013,7 +3011,7 @@
           </div>
           <div class="g2">
             <div id="psStepsWrap"><div class="lbl">步数 (0=自动匹配 LoRA)</div><input type="number" class="mono" id="psSteps" value="0" min="0" max="50" oninput="schedulePreview()" /></div>
-            <div id="psRocmSwapFields" class="hidden"><div class="lbl">输出帧数</div><input type="number" class="mono" id="psSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" /></div>
+            <div id="psRocmSwapFields" class="hidden"><div class="lbl">输出帧数</div><input type="number" class="mono" id="psSwapFrames" value="" placeholder="自动" min="5" max="1008" step="1" oninput="syncSwapField('frames', this.value)" /></div>
             <div><div class="lbl">随机种子 (-1随机)</div><input type="number" class="mono" id="psSeed" value="-1" oninput="schedulePreview()" /></div>
           </div>
           <div id="psSwapFlagsRow" style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--ink-2);">
@@ -4663,7 +4661,7 @@ const state = {
     pins: '', keyframeUntil: 0.9,
     target: '', roleDesc: '', charType: 'realistic', isTurnaround: false, blurMode: 'none',
     aspect: 'auto', mp: '0.98', customW: 736, customH: 1312, durMode: 'preview_5s', startSec: 0,
-    frames: 39, attnQuant: 'auto',
+    frames: null, attnQuant: 'auto',
     lora: 'auto', loraStr: 1.0, extraLoras: [], customPrompt: '',
     sparkReblockReuse: 'on',
     upscaleMode: 'off',
@@ -5505,9 +5503,8 @@ function setRocmSwapControls(initial) {
   }
   if (state.swap.engine !== 'viggle_swap') setSwapEngine('viggle_swap', { preserveMp: true, preserveCkpt: true, silent: true });
   if (initial) {
-    state.swap.frames = 39;
     state.swap.attnQuant = 'auto';
-    syncSwapField('frames', 39);
+    syncSwapField('frames', '');
   }
 }
 function rocmVideoHint(sub) {
@@ -6234,8 +6231,9 @@ function updateStepSummaries() {
   if (state.swap.extraRefs?.length) swapMatParts.push(`+${state.swap.extraRefs.length}图`);
   if (state.swap.controlnet && state.swap.controlnet !== 'off') swapMatParts.push('CN');
   setCardSummary('ps-2', swapMatParts.join(' · '));
-  const swDurTxt = rocmImageEngine()
-    ? `${Math.max(5, Math.round(numOr(state.swap.frames, 39)))}帧 · 24fps`
+  const swFramesExplicit = state.swap.frames != null && String(state.swap.frames).trim() !== '';
+  const swDurTxt = swFramesExplicit
+    ? `${Math.max(5, Math.round(numOr(state.swap.frames, 0)))}帧 · 24fps`
     : (state.swap.durMode === 'preview_5s' ? '5s试片' : '全长');
   setCardSummary('ps-3', `${state.swap.aspect === 'custom' ? getActiveCanvasSize('swap') : (state.swap.aspect || 'auto')} · ${state.swap.aspect === 'custom' ? '自定义' : (state.swap.mp || '0.5') + 'MP'} · ${swDurTxt}`);
   const swPipe = _calcPipelineSizeInfo('swap');
@@ -6487,14 +6485,16 @@ function syncSwapField(field, val) {
     state.swap.durMode = val;
     document.getElementById('bSwapDur').value = val;
     document.getElementById('pSwapDur').value = val;
-    document.getElementById('bSwapStartWrap').classList.toggle('hidden', val !== 'preview_5s');
+    document.getElementById('bSwapStartWrap')?.classList.toggle('hidden', val !== 'preview_5s');
+    document.getElementById('pSwapStartWrap')?.classList.toggle('hidden', val !== 'preview_5s');
   }
   if (field === 'start') { state.swap.startSec = numOr(val, 0); document.getElementById('bSwapStart').value = val; document.getElementById('pSwapStart').value = val; }
   if (field === 'frames') {
-    state.swap.frames = Math.max(0, Math.round(numOr(val, 39)));
+    const rawFrames = String(val ?? '').trim();
+    state.swap.frames = rawFrames === '' ? null : Math.max(0, Math.round(numOr(rawFrames, 0)));
     for (const id of ['bSwapFrames', 'psSwapFrames']) {
       const el = document.getElementById(id);
-      if (el && document.activeElement !== el) el.value = String(state.swap.frames);
+      if (el && document.activeElement !== el) el.value = state.swap.frames == null ? '' : String(state.swap.frames);
     }
   }
   if (field === 'pins') {
@@ -8235,9 +8235,7 @@ function applyUploadedFile(target, d) {
   } else if (target === 'swapVid') {
     state.swap.vidPath = d.path; state.swap.vidUrl = d.url; state.swap.vidName = d.orig_name; state.swap.vidMeta = d.meta;
     const vDur = Number(d.meta?.duration || 0);
-    if (rocmImageEngine()) {
-      syncSwapField('start', 0);
-    } else if (vDur > 0) {
+    if (vDur > 0) {
       if (vDur <= 5.5) syncSwapField('start', 0);
       else if ((state.swap.startSec || 0) + 5.17 > vDur) syncSwapField('start', Math.max(0, Math.floor((vDur - 5.2) * 2) / 2));
     }
@@ -10037,9 +10035,11 @@ function buildTaskPayload(forSubmit = false) {
     const rocmSwapMode = rocmImageEngine();
     const clipDur = state.swap.durMode === 'preview_5s' ? 5.0 : (state.swap.vidMeta?.duration || 15.0);
     const isRemake = state.swap.engine === 'viggle_swap' || state.swap.engine === 'viggle_edit';
+    const explicitSwapFrames = state.swap.frames != null && String(state.swap.frames).trim() !== ''
+      ? Math.max(0, Math.round(numOr(state.swap.frames, 0))) : null;
     const body = {
       swap_engine: rocmSwapMode ? 'viggle_swap' : (state.swap.engine || 'ref2va'),
-      frames: rocmSwapMode ? Math.max(5, Math.round(numOr(state.swap.frames, 39))) : 39,
+      frames: rocmSwapMode ? explicitSwapFrames : 39,
       checkpoint: isPro ? document.getElementById('psCkpt').value : 'auto',
       lora: isRemake ? 'none' : state.swap.lora,
       lora_strength: state.swap.loraStr,
@@ -10118,7 +10118,7 @@ function buildTaskPayload(forSubmit = false) {
         lora: 'none', lora2: '', lora_mode: 'auto', lora_strength: 1.0, extra_loras: [],
         ref_tokens: 'full', use_codecopsd: false, ref_cache: 'off',
         pins: '', keyframe_until: 0.9, ref_mask: '', extra_ref_images: [], refmods: [],
-        blur_mode: 'none', audio_mode: 'auto', start_sec: 0,
+        blur_mode: 'none', audio_mode: 'auto',
         steps: 0, cfg: 1, sampler: 'auto', knots: '', shift: '',
         spark_mode: 'off', spark_reblock_reuse: 'off', window_mode: 'auto', window_frames: 141, window_overlap: 39,
         window_blend: 'auto', window_rope: 'local', dit_quant: 'auto', vae_dec_quant: 'int8', cuda_graph: 'auto',
@@ -11924,8 +11924,9 @@ function applyMetaParamsToWorkspace(kind, p) {
     if (p.aspect) syncSwapField('aspect', p.aspect);
     if (p.mp) syncSwapField('mp', p.mp);
     if (p.duration_mode) syncSwapField('dur', p.duration_mode);
-    if (p.start_sec != null) syncSwapField('start', rocmImageEngine() ? 0 : p.start_sec);
+    if (p.start_sec != null) syncSwapField('start', p.start_sec);
     if (p.frames != null) syncSwapField('frames', p.frames);
+    else syncSwapField('frames', '');
     if (p.is_turnaround != null) syncSwapField('turn', !!p.is_turnaround);
     if (p.char_type) setSwapCharType(p.char_type);
     setIfOpt('pSwapStyle', p.prompt_style || 'concise', 'concise');
@@ -13837,6 +13838,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   syncVidField('aspect', '16:9');
   syncImgField('aspect', '9:16');
   syncSwapField('aspect', 'auto');
+  syncSwapField('dur', state.swap.durMode);
   syncUpscaleField('upscaler', state.upscale.upscaler);
   ['bVidPrompt', 'pVidPrompt', 'bSwapEditPrompt', 'pSwapCustomPrompt', 'bImgPrompt', 'pImgPrompt'].forEach(id => {
     bindRefAutocomplete(document.getElementById(id));

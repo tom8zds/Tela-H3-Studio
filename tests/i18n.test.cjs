@@ -1115,6 +1115,104 @@ test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match se
   assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
 });
 
+test('ROCm swap restores duration and start controls without implicit 39 frames',async()=>{
+  const f=await fixture(), forms=new Map(); const vm=require('vm');
+  const html=read('studio/static/index.html');
+  const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
+  const get=id=>{
+    if(!forms.has(id)) forms.set(id,{id,value:'',checked:false,textContent:'',innerHTML:'',placeholder:'',options:[],selectedOptions:[],dataset:{},style:{},classList:makeCls(),
+      querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},getAttribute:()=>'',setAttribute(){}});
+    return forms.get(id);
+  };
+  f.context.document.getElementById=get;
+  f.context.document.documentElement={classList:makeCls()};
+  f.context.document.querySelector=()=>({after(){},classList:makeCls(),dataset:{}});
+  f.context.document.querySelectorAll=()=>[];
+  f.context.window.addEventListener=()=>{};
+  f.context.setTimeout=()=>1; f.context.clearTimeout=()=>{};
+  f.context.I18n=f.i18n;
+  const run=s=>vm.runInContext(s,f.context);
+  run(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
+  run(`task='swap';
+    ['renderSwapDrops','renderSwapExtraList','refreshCompatibilitySelects','renderExtraLoras','renderRefmodLists','syncLatentUpscale','syncSparkReblockReuse','syncChainedUpscale','syncControlField','renderDialList','schedulePreview','updateSwapPinsHint','updateSwapCustomPreview','_refreshChainedUpscaleUi','refreshOom','updateCli','setSwapCharType'].forEach(n=>{ globalThis[n]=()=>{}; });
+    appStatus={env:{doctor:{backend:'rocm',capabilities:{swap:true,swap_engines:['viggle_swap'],swap_cli:'remake-swap',swap_attention:['ck-int8-tiled']}}}};
+    setRocmSwapControls(true);`);
+
+  // Restored original controls are no longer hidden/forced to 39 by ROCm CSS/markup.
+  assert.ok(!html.includes('.rocm-swap #bSwapDurWrap'));
+  assert.ok(!html.includes('.rocm-swap #pSwapDurWrap'));
+  assert.ok(!html.includes('id="bSwapFrames" value="39"'));
+  assert.ok(!html.includes('id="psSwapFrames" value="39"'));
+  assert.ok(html.includes('<option value="preview_5s">先试 5 秒（推荐）</option>'));
+  assert.ok(html.includes('<option value="full">完整原视频（不限时长）</option>'));
+  assert.ok(html.includes('id="bSwapFrames" value="" placeholder="自动"'));
+  assert.ok(html.includes('id="psSwapFrames" value="" placeholder="自动"'));
+
+  // Normal default is auto (null), never the legacy implicit 39.
+  assert.equal(run('state.swap.frames'), null);
+  assert.equal(get('bSwapFrames').value, '');
+  assert.equal(get('psSwapFrames').value, '');
+  assert.equal(run('state.swap.durMode'), 'preview_5s');
+  assert.equal(run('state.swap.startSec'), 0);
+  for(const ui of ['beginner','pro']) {
+    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.frames,null,ui);
+    assert.equal(p.duration_mode,'preview_5s',ui);
+    assert.equal(p.start_sec,0,ui);
+  }
+
+  // Duration and start sync both panels and hide/show the start row together.
+  run("syncSwapField('dur','full')");
+  assert.equal(get('bSwapDur').value,'full');
+  assert.equal(get('pSwapDur').value,'full');
+  assert.equal(get('bSwapStartWrap').classList.contains('hidden'),true);
+  assert.equal(get('pSwapStartWrap').classList.contains('hidden'),true);
+  run("syncSwapField('dur','preview_5s');syncSwapField('start',2.5)");
+  assert.equal(get('bSwapStartWrap').classList.contains('hidden'),false);
+  assert.equal(get('pSwapStartWrap').classList.contains('hidden'),false);
+  assert.equal(get('bSwapStart').value,2.5);
+  assert.equal(get('pSwapStart').value,2.5);
+  const moved=run("task='swap';buildTaskPayload(true)");
+  assert.equal(moved.duration_mode,'preview_5s');
+  assert.equal(moved.start_sec,2.5);
+
+  // Manual frames are explicit; clearing returns to auto; old API value 39 stays valid.
+  run("syncSwapField('frames','39')");
+  assert.equal(get('bSwapFrames').value,'39');
+  assert.equal(get('psSwapFrames').value,'39');
+  for(const ui of ['beginner','pro']) {
+    const p=run(`mode='${ui}';buildTaskPayload(true)`);
+    assert.equal(p.frames,39,ui);
+    assert.equal(p.start_sec,2.5,ui);
+  }
+  run("syncSwapField('frames','120')");
+  assert.equal(run("buildTaskPayload(true).frames"),120);
+  run("syncSwapField('frames','')");
+  assert.equal(run('state.swap.frames'),null);
+  assert.equal(get('bSwapFrames').value,'');
+  assert.equal(get('psSwapFrames').value,'');
+  assert.equal(run("buildTaskPayload(true).frames"),null);
+
+  // ROCm upload uses the same start-second boundary rules as the original page.
+  run("syncSwapField('start',4.0);applyUploadedFile('swapVid',{path:'/v5.mp4',url:'/u/v5.mp4',orig_name:'v5.mp4',meta:{duration:5.0}});");
+  assert.equal(run('state.swap.startSec'),0);
+  run("syncSwapField('start',8.0);applyUploadedFile('swapVid',{path:'/v10.mp4',url:'/u/v10.mp4',orig_name:'v10.mp4',meta:{duration:10.0}});");
+  assert.equal(run('state.swap.startSec'),4.5);
+
+  // History restore keeps duration/start and clears auto frames instead of forcing 39.
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'full',start_sec:3.5,frames:null});");
+  assert.equal(run('state.swap.durMode'),'full');
+  assert.equal(run('state.swap.startSec'),3.5);
+  assert.equal(run('state.swap.frames'),null);
+  assert.equal(get('bSwapFrames').value,'');
+  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'preview_5s',start_sec:1.0,frames:39});");
+  assert.equal(run('state.swap.durMode'),'preview_5s');
+  assert.equal(run('state.swap.startSec'),1);
+  assert.equal(run('state.swap.frames'),39);
+  assert.equal(get('bSwapFrames').value,'39');
+  assert.equal(get('psSwapFrames').value,'39');
+});
+
 test('ROCm video acceleration shares both forms and keeps Turbo separate from TeaCache',async()=>{
   const f=await fixture(), forms=new Map();
   const get=id=>{
