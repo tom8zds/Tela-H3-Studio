@@ -24,7 +24,7 @@ Windows 硬件监控约每 3 秒读取一次 `GPU Adapter Memory`。`VRAM` 是�
 - 目前联调 H3 Image 静帧文生图、多参考图编辑和画布局部重绘，配置原始 50 层 Qwen3-VL 32B INT8 ConvRot 文本塔、BF16 视觉塔、H3 Image W4A8 码本或 INT8 ConvRot 图像 DiT、FP16 图像 VAE 和 Qwen 2.5 分词器。
 - 模型可按各自的目录或绝对路径选择。若工作流同时发现不同架构或精度的权重，请检查命令预览中的实际文件路径，并与 `doctor` 的模型能力交叉核对。保留其他模型文件。
 - 从 512×512、六步 Euler、CFG 1、固定种子开始。普通图通过后再验证单图编辑和多图合成。参考图顺序与提示词中的 Picture 编号对应。
-- 目前 Rust 引擎没有提供故事板、视频重绘、换人、FaceFix、通用 LoRA 叠加、RefMod 和超分后端。上游界面展示这些选项不代表当前 AMD 引擎支持执行。
+- 目前 Rust 引擎没有提供故事板、视频重绘、FaceFix、通用 LoRA 叠加、RefMod 和超分后端。视频换人仅在引擎报告 `capabilities.swap=true`、`swap_cli="remake-swap"`、`swap_engines=["viggle_swap"]` 且目标为 `gfx1100` 时以实验性六步配方开放；旧引擎、非 `gfx1100` 设备或缺少模型时会给出原因并阻止入队。上游界面展示的其他选项不代表当前 AMD 引擎支持执行。
 
 在 ROCm 模式下，模型管家只推荐引擎支持的图像精度。W4A8 与 INT8 ConvRot 图像底座由用户关联本地目录，组合下载只包含缺少的 INT8 文本编码器和 2D 图像 VAE。目录中已有的其他权重仍会保留。下载图像模型不会触发 CUDA 或 FFmpeg 自动安装。视频、换人和超分在引擎尚未提供相应能力时会在入队前提示。
 
@@ -85,6 +85,31 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 - 直接请求视频 API 时可只指定 `size=256x256`。简易模式和专业模式的上传素材都在命令预览和提交时接受同一套检查。
 
 已在隔离 Studio 队列验证过单尾帧、双参考图和猫图加同主体视频的 256×256 有声短片。后者手动指定 `:0.0625mp`，输入 24 帧取前 22 帧作视觉参考，输出 24 帧。完整五秒高分辨率性能待验证。
+
+## Viggle Remake Swap（实验性）
+
+引擎报告以下契约后，ROCm 页面开放「Viggle 换人 (6 步)」入口：
+
+- `doctor`：`backend=rocm`、`gpu.arch=gfx1100`、`capabilities.swap=true`、`swap_cli="remake-swap"`、`swap_engines=["viggle_swap"]`、`swap_attention` 包含 `bf16` / `bf16-wmma` / `int8` / `ck-int8-tiled`。
+- 模型目录：`viggle-remake-swap-int4.safetensors`（`remake_swap` / INT4）、`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（INT8 ConvRot 文本编码器）、`video_vae_int8`、`audio_vae_fp32`，以及包含 `vocab.json` 与 `merges.txt` 的 Qwen2.5 分词器目录（`models/text_encoders/qwen25_tokenizer`、ComfyUI 回退目录或 `TELA_TOKENIZER`）。
+- 工具：现有 `FFmpeg` 与 `ffprobe` 路径会显式解析并传入子进程。
+
+ROCm 仅开放单张完整角色设定图 + 有声驱动视频：不支持 Ref2VA 换人、Viggle 视频编辑、LoRA、RefMod、追加参考图、关键帧锚定、柔化、像素/潜空间超分、ControlNet、Dial、Spark、分窗、步间缓存、自定义步数/采样器/CFG/Shift/Sigmas 或附加 CLI 参数。音轨强制保留原声。旧引擎缺少 `remake-swap` 时页面显示更新提示，预检以 `rocm_workflow_missing` 阻止入队，CUDA 版换人不受影响。
+
+预检与执行共用同一编译器，仅 `--stage check` / `--stage render` 不同：
+
+```powershell
+tela.exe remake-swap --stage check --models <模型目录> --checkpoint viggle-remake-swap-int4.safetensors --text-encoder <Qwen INT8 ConvRot> --video-vae <视频 VAE> --audio-vae <音频 VAE> --tokenizer <qwen25_tokenizer> --guide <本地有声视频> --ref <完整角色设定图> --size 736x1312 --frames 39 --fit exact --seed 12345 --quant attn=ck-int8-tiled --guide-mp 0.28 --ffmpeg <ffmpeg> --ffprobe <ffprobe> --prompt @<utf8 prompt> -o <新mp4>
+```
+
+- 默认 9:16、0.98 MP → 输出 `736x1312`；`--guide-mp 0.28` 是引导内部精细度，不是输出尺寸。帧数为 `5 + 17k`，默认 39 帧；24 fps 下时长 `1.625s`。允许从更长有声视频（如 107 帧）取前 39 帧。
+- 页面保留原换人提示词构造与自定义入口（专业模式）。引擎固定 Euler 六步、CFG 1、保留原声；命令行不传 `--steps`、CUDA 参数或 timing 选项。
+- 子进程仅在本次换人任务中附加 `TELA_SWAP_MEMORY=compact+1536`、`TELA_VIDEO_CHUNK=auto`、`TELA_VIDEO_GEMM=rank4x4`，不写入 Studio 进程环境或其它任务。
+- 队列日志与进度会显示 `Swap 1/6`、`block 10/50` 等里程碑。完成前会核对真实输出文件、尺寸、帧数、原声音轨和队列状态；取消或失败时清理临时引导/成片文件。
+- 验收例：39 帧、24 fps、有声 Cara 驱动视频、完整单张 Dama 设定图、`736x1312`、seed `12345`。历史实测总耗时约 199.763 秒，但人物身份一致性尚未通过验收；因此元数据与舞台明确标注 `identity_verified=false`，页面只确认有声成片和音轨，不宣称身份换人成功，需人工目检。
+- 页面切换为 ROCm 时自动选中 Viggle 换人并锁定 0.98 MP / 39 帧 / `ck-int8-tiled`，隐藏 CUDA 参数控件。旧历史参数回填时强制 ROCm 支持的字段。
+
+离线回归不加载真实模型或 GPU：`tests/test_rocm_swap.py` 覆盖编译器、模型/能力/设备/缺件/错误配置、预检与执行参数一致、空格路径、子进程环境隔离、进度、失败/取消与队列状态、前端静态契约及 CUDA 不分派回归；`tests/test_rocm_swap_offline.py` 用本机依赖和标准库模拟的 `tela`/`ffmpeg`/`ffprobe` 启动隔离 Studio，走通上传、`/api/status`、`/api/preview-cmd`、`/api/generate/swap`、队列进度、成片与原片段 HTTP 播放、无声拒绝及取消路径。真实 AMD 引擎、真实模型、人物身份效果和页面人工操作仍由真实 Studio 验收。
 
 ## 常驻出图
 
