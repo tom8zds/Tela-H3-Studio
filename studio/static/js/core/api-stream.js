@@ -499,6 +499,10 @@ export function startTaskWatch(resume = false) {
         if (st.last_error) {
           store.pendingShotRefmodAttach = null;
           store.pendingSingleShotIdx = -1;
+          // The final SSE clear_hud can race with the poll that closes the
+          // stream; always drop a stale HUD frame when a task fails/cancels.
+          renderTelaHud([]);
+          renderTelaHudStatus('');
           document.getElementById('taskTitle').textContent = '❌ ' + st.last_error;
           document.getElementById('taskProg').textContent = downloadText || (st.elapsed_text ? `总耗时 ${st.elapsed_text} · 已中止` : '');
           document.getElementById('logPanel').classList.remove('hidden');

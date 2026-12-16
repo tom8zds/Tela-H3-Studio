@@ -147,6 +147,18 @@ class TelaHudParser:
             cr_wrote = self._cr_wrote_row
             self._cr_wrote_row = False
 
+            # Rust VideoHud forwards an ordinary stderr log over a drawn HUD
+            # with `ESC[NA\r ESC[J <log>\n ESC[?25l <redrawn frame>`.  Preserve
+            # the log line as a normal log instead of swallowing it as a row;
+            # the following cursor-hide + rows repopulate the HUD frame.
+            clear_down = _HUD_CLEAR_DOWN_RE.search(line)
+            if clear_down and self.in_hud:
+                log_text = _HUD_CLEAR_DOWN_RE.sub("", line, count=1)
+                log_text = log_text.replace(HUD_EL, "").rstrip("\r")
+                if log_text.strip():
+                    self.on_log(log_text, preserve_ansi=True)
+                return
+
             if HUD_HIDE_CURSOR in line:
                 self._enter_hud()
                 line = line.replace(HUD_HIDE_CURSOR, "")
@@ -264,7 +276,13 @@ class TelaHudParser:
         self.buf += ch
         if self.buf.endswith(HUD_HIDE_CURSOR):
             self.buf = self.buf[: -len(HUD_HIDE_CURSOR)]
+            redraw_rows = self._redraw_prefix_rows if self.in_hud else 0
             self._enter_hud()
+            if redraw_rows:
+                # The redraw body after an interleaved log line has no
+                # `ESC[NA\r` prefix of its own; keep the height so it still
+                # broadcasts once as a complete frame.
+                self._expected_rows = redraw_rows
         elif self.buf.endswith(HUD_SHOW_CURSOR):
             prefix = self.buf[: -len(HUD_SHOW_CURSOR)].replace(HUD_EL, "")
             self.buf = ""
@@ -293,6 +311,7 @@ class TelaHudParser:
         self._maybe_emit(force=True)
 
 
+_HUD_CLEAR_DOWN_RE = re.compile(r"\x1b\[[0-2]?J")
 _HUD_MILESTONE_RE = re.compile(
     r"\b(step\s+\d+/\d+|swap\s+\d+/\d+|block\s+\d+/\d+|done\s+\d+/\d+|encode|decode|calibrate|loading)\b",
     re.IGNORECASE,
@@ -322,12 +341,28 @@ def _clean_hud_text(plain: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _split_hud_timing(tail: str) -> tuple[str, str | None]:
+    """Split a HUD timing tail into elapsed part and remaining-time part.
+
+    Both the original Rust HUD (`8.0 s/~29s left`, `2.2 s`) and the legacy
+    preview (`8.0 s / ~29 s`) are accepted.  The remaining-time value is the
+    estimated sampling time left, never total job wall-clock time.
+    """
+    split = re.search(r"/\s*~", tail)
+    if not split:
+        return tail, None
+    return tail[: split.start()], tail[split.end():]
+
+
 def _format_hud_summary(meta: dict[str, Any]) -> str:
     stage = str(meta.get("stage") or "")
     parts: list[str] = []
     if stage == "sample":
         if meta.get("step") is not None and meta.get("steps"):
-            parts.append(f"采样 step {meta['step']}/{meta['steps']}")
+            label = f"采样 step {meta['step']}/{meta['steps']}"
+            if meta.get("percent") is not None:
+                label += f" {int(meta['percent'])}%"
+            parts.append(label)
         else:
             parts.append("采样")
     elif stage == "done":
@@ -407,6 +442,7 @@ def _parse_tela_hud(lines: list[str]) -> dict[str, Any] | None:
         "stage": "",
         "step": None,
         "steps": None,
+        "percent": None,
         "block": None,
         "blocks": None,
         "speed_s_per_step": None,
@@ -439,20 +475,32 @@ def _parse_tela_hud(lines: list[str]) -> dict[str, Any] | None:
                 if bm:
                     meta["block"] = int(bm.group(1))
                     meta["blocks"] = int(bm.group(2))
-            tm = re.search(r"\b(\d+(?:\.\d+)?)\s*s\b", tail)
+            time_part, eta_part = _split_hud_timing(tail)
+            tm = re.search(r"\b(\d+(?:\.\d+)?)\s*s\b", time_part)
             if tm:
                 meta["elapsed_s"] = float(tm.group(1))
-            em = re.search(r"/\s*~\s*(\d+(?:\.\d+)?)\s*s\b", tail)
-            if em:
-                meta["eta_s"] = float(em.group(1))
-            bar_tail = tail[: tm.start()] if tm else tail
-            glyphs = [c for c in bar_tail if c in "·░▒▓█"]
-            if glyphs:
-                lvl = {"·": 0.0, "░": 0.25, "▒": 0.5, "▓": 0.75, "█": 1.0}
-                meta["bar_fraction"] = round(sum(lvl[c] for c in glyphs) / len(glyphs), 4)
+            if eta_part is not None:
+                em = re.search(r"(\d+(?:\.\d+)?)\s*s\b", eta_part)
+                if em:
+                    meta["eta_s"] = float(em.group(1))
+            pm = re.search(r"(?<!\d)(\d{1,3})\s*%", time_part)
+            if pm and int(pm.group(1)) <= 100:
+                meta["percent"] = int(pm.group(1))
+            elif meta["stage"] == "sample" and meta["steps"]:
+                meta["percent"] = (int(meta["step"]) * 100) // int(meta["steps"])
+            elif meta["stage"] == "done":
+                meta["percent"] = 100
+            bar_tail = time_part[: tm.start()] if tm else time_part
+            if meta["percent"] is not None:
+                meta["bar_fraction"] = round(meta["percent"] / 100.0, 4)
+            else:
+                glyphs = [c for c in bar_tail if c in "·░▒▓█"]
+                if glyphs:
+                    lvl = {"·": 0.0, "░": 0.25, "▒": 0.5, "▓": 0.75, "█": 1.0}
+                    meta["bar_fraction"] = round(sum(lvl[c] for c in glyphs) / len(glyphs), 4)
     if compute_line:
         cm = _clean_hud_text(compute_line)
-        sm = re.search(r"(\d+(?:\.\d+)?)\s*s/step", cm)
+        sm = re.search(r"(\d+(?:\.\d+)?)\s*s/step\b", cm)
         if sm:
             meta["speed_s_per_step"] = float(sm.group(1))
         mode = re.search(r"\b(dense|spark\s+\d+%)", cm, re.I)
@@ -501,6 +549,7 @@ def _parse_status_hud(plain: str) -> dict[str, Any] | None:
         "stage": "calibrate" if verb == "calibrate" else "loading",
         "step": None,
         "steps": None,
+        "percent": None,
         "block": None,
         "blocks": None,
         "speed_s_per_step": None,
@@ -514,12 +563,14 @@ def _parse_status_hud(plain: str) -> dict[str, Any] | None:
     if bm:
         meta["block"] = int(bm.group(1))
         meta["blocks"] = int(bm.group(2))
-    tm = re.search(r"\b(\d+(?:\.\d+)?)\s*s\b", tail)
+    time_part, eta_part = _split_hud_timing(tail)
+    tm = re.search(r"\b(\d+(?:\.\d+)?)\s*s\b", time_part)
     if tm:
         meta["elapsed_s"] = float(tm.group(1))
-    em = re.search(r"/\s*~\s*(\d+(?:\.\d+)?)\s*s\b", tail)
-    if em:
-        meta["eta_s"] = float(em.group(1))
+    if eta_part is not None:
+        em = re.search(r"(\d+(?:\.\d+)?)\s*s\b", eta_part)
+        if em:
+            meta["eta_s"] = float(em.group(1))
     meta["summary"] = _format_hud_summary(meta)
     return meta
 
