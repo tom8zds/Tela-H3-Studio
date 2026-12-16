@@ -338,7 +338,7 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
                            '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
                            '<div class="lbl">输出帧数</div>', '<option value="auto">自动</option>',
                            '<div class="lbl">注意力精度 (attn)</div>',
-                           '当前 ROCm 引擎换人能力不完整：缺少 remake-swap / viggle_swap / swap_attention',
+                           '当前引擎不支持换人，请更新引擎。',
                            "toast('原动作视频不含音轨')"):
                 self.assertIn(needle, page.text)
             for forbidden in ('stSwapRocmNote', '有声驱动视频', '完整单张角色设定图',

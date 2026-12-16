@@ -4833,6 +4833,7 @@
   "输出帧数": "Output frames",
   "引擎换人能力不完整": "The engine's swap capability is incomplete",
   "无音轨": "no audio track",
-  "当前 ROCm 引擎换人能力不完整：缺少 remake-swap / viggle_swap / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。": "The current ROCm engine's swap capability is incomplete: missing remake-swap / viggle_swap / swap_attention. Update the ROCm engine; CUDA swap is unaffected.",
-  "当前 ROCm 引擎不支持视频换人；请更新 ROCm 引擎（支持 Viggle Remake Swap / remake-swap 的 gfx1100 引擎），CUDA 版换人不受影响。": "The current ROCm engine does not support video swap. Update the ROCm engine (a gfx1100 engine with Viggle Remake Swap / remake-swap support); CUDA swap is unaffected."
+  "当前引擎不支持换人": "The current engine does not support character swapping",
+  "请更新引擎": "Please update the engine",
+  "当前引擎不支持换人，请更新引擎。": "This engine doesn’t support character swapping. Please update the engine."
 }

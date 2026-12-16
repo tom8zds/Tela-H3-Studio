@@ -126,10 +126,8 @@ test('ROCm swap labels, complete hints and audio toast use localized copy',async
   assert.equal(f.i18n.text('注意力精度'),'Attention precision');
   assert.equal(f.i18n.text('自动'),'Auto');
   assert.equal(f.i18n.text('原动作视频不含音轨'),'Source motion video has no audio track');
-  assert.equal(f.i18n.text('当前 ROCm 引擎换人能力不完整：缺少 remake-swap / viggle_swap / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。'),
-    "The current ROCm engine's swap capability is incomplete: missing remake-swap / viggle_swap / swap_attention. Update the ROCm engine; CUDA swap is unaffected.");
-  assert.equal(f.i18n.text('当前 ROCm 引擎不支持视频换人；请更新 ROCm 引擎（支持 Viggle Remake Swap / remake-swap 的 gfx1100 引擎），CUDA 版换人不受影响。'),
-    'The current ROCm engine does not support video swap. Update the ROCm engine (a gfx1100 engine with Viggle Remake Swap / remake-swap support); CUDA swap is unaffected.');
+  assert.equal(f.i18n.text('当前引擎不支持换人，请更新引擎。'),
+    "This engine doesn’t support character swapping. Please update the engine.");
   const en=JSON.parse(read('studio/static/locales/en.json'));
   assert.equal(Object.hasOwn(en,'需要'),false);
   assert.equal(Object.hasOwn(en,'请上传包含音轨的有声视频'),false);
