@@ -285,7 +285,7 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   f.context.confirm=()=>true;
   f.context.FormData=class{};
   const calls=[];
-  f.context.fetch=async(url,opts)=>{calls.push({url,method:opts?.method||'GET'});return {ok:true,json:async()=>({ok:true,models:{available_refmods:[]},env:{doctor:{}}})};};
+  f.context.fetch=async(url,opts)=>{calls.push({url,method:opts?.method||'GET',body:opts?.body||''});return {ok:true,json:async()=>({ok:true,models:{available_refmods:[]},env:{doctor:{}}})};};
   f.context.I18n=f.i18n;
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
 
@@ -350,6 +350,9 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   const catHtml=forms.get('mgrCatalogList').innerHTML;
   assert.ok(catHtml.includes('cat-row cat-req'));
   assert.ok(catHtml.indexOf('Video VAE')<catHtml.indexOf('Optional'));
+  getEl('mgrQuantTools'); getEl('mgrAllPkgs');
+  getEl('mgrPkgTitle').textContent='勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）';
+  getEl('mgrDetailsSum').textContent='展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具';
   vm.runInContext(`
     appStatus.env.doctor={backend:'rocm',gpu_arch:'gfx1100',cc_supported:true,vram_total_gb:16,
       capabilities:{dit_quant:['w4a8','int8']}};
@@ -366,19 +369,51 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   assert.doesNotMatch(forms.get('mgrHwTitle').textContent,/CUDA|sm_/);
   assert.match(forms.get('mgrPrecSeg').innerHTML,/W4A8/);
   assert.doesNotMatch(forms.get('mgrPrecSeg').innerHTML,/INT4/);
-  assert.ok(forms.get('mgrQuantTools').classList.contains('hidden'));
+  // ROCm keeps the original model-manager layout, copy, package grid and full catalog.
+  assert.ok(!forms.get('mgrQuantTools').classList.contains('hidden'));
+  assert.ok(!forms.get('mgrAllPkgs').classList.contains('hidden'));
+  assert.equal(forms.get('mgrPkgTitle').textContent,'勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）');
+  assert.equal(forms.get('mgrDetailsSum').textContent,'展开模型明细、不兼容提示与本机 INT4 / NVFP4 自压工具');
+  assert.match(html,/勾选你想玩的功能（已按上方精度映射，自动包含 4 个核心底座文件）/);
+  assert.match(html,/展开模型明细、不兼容提示与本机 INT4 \/ NVFP4 自压工具/);
   assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
   vm.runInContext(`appStatus.env.driver.backend='rocm'; renderModelManager();`,f.context);
   assert.ok(!forms.get('mgrEnvWarn').classList.contains('hidden'));
   vm.runInContext(`appStatus.env.driver.driver_ok=true; renderModelManager();`,f.context);
   assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
-  assert.match(forms.get('mgrPkgGrid').innerHTML,/H3 Image/);
-  assert.doesNotMatch(forms.get('mgrPkgGrid').innerHTML,/Ref2VA|Pika/);
-  assert.equal(forms.get('mgrDlTotal').textContent,'27.1 GB');
+  const pkgGrid=forms.get('mgrPkgGrid').innerHTML;
+  for (const title of ['视频换人 & 多参','16MP 超清生图','文生视频 & 首尾帧','Viggle Remake 换人/编辑',
+    'RelayVSR ×2 极速超分','RelayVSR ×4 极速超分','SeedVR2 3B 质感超分','SeedVR2 7B Sharp 旗舰超分',
+    'H3 3D-Conv v1 潜空间二采','H3 LMS v0.1 锐度潜空间二采','Fun ControlNet-Union v2']) {
+    assert.ok(pkgGrid.includes(title),title);
+  }
+  for (const pkg of ['swap','image','video','remake','upscale_relayvsr','upscale_relayvsr_x4']) {
+    assert.ok(pkgGrid.includes(`onclick="togglePkg('${pkg}')"`),pkg);
+  }
+  assert.match(pkgGrid,/Ref2VA INT4 \+ Pika 6步/);
+  assert.match(pkgGrid,/FL2VA INT4 \+ LightX2V 8步/);
+  assert.match(pkgGrid,/Viggle INT4 \(11\.8G · 全通用\)/);
+  assert.equal(forms.get('mgrDlTotal').textContent,'28.3 GB');
+  assert.ok(vm.runInContext("mgrPkgs.has('video')",f.context));
   const amdHtml=forms.get('mgrCatalogList').innerHTML;
   assert.match(amdHtml,/Local Image/);
-  assert.doesNotMatch(amdHtml,/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/);
+  assert.match(amdHtml,/Video VAE/);
+  assert.match(amdHtml,/Optional/);
+  assert.doesNotMatch(amdHtml,/downloadSingleModel\('dit_image_w4a8'\)/);
   assert.match(amdHtml,/downloadSingleModel\('qwen3vl_int8'\)/);
+  assert.match(amdHtml,/downloadSingleModel\('video_vae_int8'\)/);
+  vm.runInContext(`toggleAllPkgs();`,f.context);
+  assert.equal(vm.runInContext('mgrPkgs.size',f.context),10);
+  assert.ok(vm.runInContext("mgrPkgs.has('image')",f.context));
+  assert.ok(vm.runInContext("mgrPkgs.has('upscale_relayvsr')",f.context));
+  assert.match(forms.get('mgrDlCount').textContent,/请关联本地 H3 Image 底座目录/);
+  vm.runInContext(`mgrPkgs=new Set(['image','video']); renderModelManager(); document.getElementById('mgrDirInput').value='/models';`,f.context);
+  await vm.runInContext('downloadSelectedBundle();',f.context);
+  const bundleCall=calls.find(c=>c.url==='/api/download-bundle');
+  assert.ok(bundleCall);
+  const bundlePayload=JSON.parse(bundleCall.body);
+  assert.deepEqual([...bundlePayload.playstyles].sort(),['image','video']);
+  assert.equal(bundlePayload.precision,'w4a8');
 });
 
 test('multi-item queue refreshes gallery on every intermediate completion and handles trailing failure cleanly',async()=>{

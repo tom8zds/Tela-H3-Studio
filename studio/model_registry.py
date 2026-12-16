@@ -1457,21 +1457,23 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
     """Resolves user-selected playstyles (swap/image/video/remake) + precision (nvfp4/int4/int8) to catalog IDs."""
     prec = precision.lower().strip()
     if rocm:
-        if prec not in ("w4a8", "int8") or set(playstyles) != {"image"}:
-            raise ValueError("unsupported ROCm image bundle")
-        return ["qwen3vl_int8", "image_vae_2d", f"dit_image_{prec}"]
-    if prec == "nvfp4" and gpu_cc > 0 and gpu_cc < 120:
-        prec = "int4"
-    if prec not in ("nvfp4", "int4", "int8", "w4a8"):
-        prec = "nvfp4" if gpu_cc >= 120 else "int4"
-
-    if prec == "nvfp4":
-        text_enc_id = "qwen3vl_nvfp4_awq"
-    elif prec == "int4":
-        text_enc_id = "qwen3vl_int4"
-    else:
-        # w4a8 images still condition on the INT8-ConvRot text tower locally.
+        if prec not in ("w4a8", "int8"):
+            raise ValueError("unsupported ROCm bundle precision")
+        # ROCm video/swap/Viggle route weights are the INT4 catalog entries while
+        # the image route uses the engine's local W4A8 / INT8 ConvRot checkpoints.
         text_enc_id = "qwen3vl_int8"
+    else:
+        if prec == "nvfp4" and gpu_cc > 0 and gpu_cc < 120:
+            prec = "int4"
+        if prec not in ("nvfp4", "int4", "int8", "w4a8"):
+            prec = "nvfp4" if gpu_cc >= 120 else "int4"
+        if prec == "nvfp4":
+            text_enc_id = "qwen3vl_nvfp4_awq"
+        elif prec == "int4":
+            text_enc_id = "qwen3vl_int4"
+        else:
+            # w4a8 images still condition on the INT8-ConvRot text tower locally.
+            text_enc_id = "qwen3vl_int8"
 
     chosen = {str(p).lower().strip() for p in (playstyles or []) if str(p).strip()}
     base_playstyles = chosen & {"swap", "image", "video", "remake"}
@@ -1496,7 +1498,9 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
         ])
 
     if "swap" in base_playstyles:
-        if prec == "nvfp4":
+        if rocm or prec == "int4":
+            ids.append("dit_ref2va_int4")
+        elif prec == "nvfp4":
             ids.append("dit_ref2va_nvfp4")
         elif prec == "int8":
             ids.append("dit_singularity_int8")
@@ -1506,7 +1510,9 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
 
     if "image" in base_playstyles:
         # Local ROCm builds ship int8_convrot / w4a8 image DiTs; the CUDA packs ship nvfp4/int4.
-        if prec == "nvfp4" and (gpu_cc == 0 or gpu_cc >= 120):
+        if rocm:
+            ids.append("dit_image_" + prec)
+        elif prec == "nvfp4" and (gpu_cc == 0 or gpu_cc >= 120):
             ids.append("dit_image_nvfp4")
         elif prec == "w4a8":
             ids.append("dit_image_w4a8")
@@ -1516,7 +1522,9 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
             ids.append("dit_image_int4")
 
     if "video" in base_playstyles:
-        if prec == "nvfp4":
+        if rocm or prec == "int4":
+            ids.append("dit_fl2va_int4")
+        elif prec == "nvfp4":
             ids.append("dit_fl2va_nvfp4")
         elif prec == "int8":
             ids.append("dit_fl2va_int8")
@@ -1525,10 +1533,10 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
         ids.append("lora_lightx2v_fl2va_8step")
 
     if "remake" in base_playstyles:
-        if prec == "nvfp4":
-            ids.extend(["dit_viggle_remake_swap_nvfp4", "dit_viggle_remake_edit_nvfp4"])
-        elif prec == "int4":
+        if rocm or prec == "int4":
             ids.extend(["dit_viggle_remake_swap_int4", "dit_viggle_remake_edit_int4"])
+        elif prec == "nvfp4":
+            ids.extend(["dit_viggle_remake_swap_nvfp4", "dit_viggle_remake_edit_nvfp4"])
         else:
             ids.extend(["dit_viggle_remake_swap_int8", "dit_viggle_remake_edit_int8"])
 

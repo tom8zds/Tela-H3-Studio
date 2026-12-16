@@ -138,9 +138,10 @@ class RocmImageTests(unittest.TestCase):
         self.scan['available_text_encoders'].pop()
         studio._rocm_image_status(self.scan, caps)
         self.assertFalse(self.scan['ready_for_image'])
+        core = ['qwen3vl_int8', 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d']
         for prec in ('w4a8', 'int8'):
             ids = studio.build_bundle_model_ids(prec, ['image'], rocm=True)
-            self.assertEqual(ids, ['qwen3vl_int8', 'image_vae_2d', 'dit_image_' + prec])
+            self.assertEqual(ids, core + ['dit_image_' + prec])
         with self.assertRaises(ValueError):
             studio.build_bundle_model_ids('int4', ['image'], rocm=True)
 

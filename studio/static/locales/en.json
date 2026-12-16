@@ -4877,5 +4877,7 @@
   "该模式不可用": "this mode is unavailable",
   "不会回退到": "no fallback to",
   "能力": "capability",
-  "设备": "device"
+  "设备": "device",
+  "ROCm 组合下载仅支持 W4A8 或 INT8 图像底座精度。": "ROCm bundle downloads support only W4A8 or INT8 image checkpoint precision.",
+  "FL2VA INT4 + LightX2V 8步": "FL2VA INT4 + LightX2V 8-step"
 }

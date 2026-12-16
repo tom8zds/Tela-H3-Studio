@@ -13598,6 +13598,16 @@ def _is_valid_downloaded_model(file_path: Path, category: str, gpu_cc: int = 0) 
 LOCAL_IMAGE_DITS = {"dit_image_w4a8", "dit_image_int8"}
 
 
+def _is_local_only_model(item: dict[str, Any] | str) -> bool:
+    """True for catalog weights without an online source that must be linked locally."""
+    if isinstance(item, str):
+        entry = next((m for m in MODEL_CATALOG if m.get("id") == item), None)
+        if entry is None:
+            return False
+        item = entry
+    return item.get("id") in LOCAL_IMAGE_DITS or not (item.get("ms_repo") or item.get("hf_repo"))
+
+
 def _publish_download(staged: Path, target: Path, rocm: bool) -> None:
     # A file may appear during a long download. Both paths use the same volume.
     if not rocm:
@@ -13630,7 +13640,7 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
         return {"ok": True, "completed": []}
     if not targets:
         raise RuntimeError("未选择有效的模型项")
-    if any(item["id"] in LOCAL_IMAGE_DITS for item in targets):
+    if any(_is_local_only_model(item) for item in targets):
         raise RuntimeError("ROCm 图像底座仅支持关联本地模型目录。")
     _ensure_download_sdks()
 
@@ -13747,7 +13757,7 @@ def _worker_download_models(model_ids: list[str], models_dir: Path, gpu_cc: int 
 
 @app.post("/api/download-models")
 def api_download_models(req: DownloadReq) -> dict[str, Any]:
-    if LOCAL_IMAGE_DITS.intersection(req.model_ids):
+    if any(_is_local_only_model(mid) for mid in req.model_ids):
         raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
     cfg = load_config()
     if not cfg.get("models_dir"):
@@ -13774,14 +13784,18 @@ def api_download_bundle(req: DownloadBundleReq) -> dict[str, Any]:
     models_dir = Path(raw)
     doc = run_tela_doctor(str(models_dir))
     gpu_cc = doc.get("gpu_cc", 0)
+    rocm = doc.get("backend") == "rocm"
     prec = req.precision
     if prec == "auto":
         prec = doc.get("recommended_precision", "int4")
-
-    rocm = doc.get("backend") == "rocm"
-    if rocm and (set(req.playstyles) != {"image"} or prec not in _rocm_image_formats(doc.get("capabilities") or {})):
-        raise HTTPException(status_code=400, detail="当前 ROCm 引擎仅支持 H3 Image W4A8 或 INT8 图像组合。")
-    target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc, rocm=rocm)
+        if rocm and prec not in ("w4a8", "int8"):
+            prec = "w4a8"
+    if rocm and prec not in ("w4a8", "int8"):
+        raise HTTPException(status_code=400, detail="ROCm 组合下载仅支持 W4A8 或 INT8 图像底座精度。")
+    try:
+        target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc, rocm=rocm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     cfg["models_dir"] = str(models_dir)
     scan = scan_models_directory(
         models_dir,
@@ -13791,7 +13805,7 @@ def api_download_bundle(req: DownloadBundleReq) -> dict[str, Any]:
     )
     installed_map = {c["id"]: c["installed"] for c in scan["catalog"]}
     missing_ids = [mid for mid in target_ids if not installed_map.get(mid, False)]
-    local_ids = [mid for mid in missing_ids if mid in LOCAL_IMAGE_DITS]
+    local_ids = [mid for mid in missing_ids if _is_local_only_model(mid)]
     missing_ids = [mid for mid in missing_ids if mid not in local_ids]
     if local_ids and not missing_ids:
         raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
