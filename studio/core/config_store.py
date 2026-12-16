@@ -319,6 +319,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vram_policy": "auto",  # auto | quality | speed | low_vram
     "vram_budget_mode": "recommended",  # recommended | low | high | custom
     "vram_budget_custom_gb": 0.0,
+    "rocm_resident": True,
     "ram_budget_mode": "auto",  # auto | custom
     "ram_budget_custom_gb": 0.0,
     "spill_dir": "",
@@ -373,6 +374,7 @@ def load_config() -> dict[str, Any]:
     cfg["vram_policy"] = _normalize_vram_policy(cfg.get("vram_policy"))
     cfg["vram_budget_mode"] = _normalize_vram_budget_mode(cfg.get("vram_budget_mode"))
     cfg["vram_budget_custom_gb"] = max(0.0, round(_safe_float(cfg.get("vram_budget_custom_gb"), 0.0), 1))
+    cfg["rocm_resident"] = bool(cfg.get("rocm_resident", True))
     cfg["ram_budget_mode"] = _normalize_ram_budget_mode(cfg.get("ram_budget_mode"))
     cfg["ram_budget_custom_gb"] = max(0.0, round(_safe_float(cfg.get("ram_budget_custom_gb"), 0.0), 1))
     cfg["spill_dir"] = str(cfg.get("spill_dir") or "").strip()

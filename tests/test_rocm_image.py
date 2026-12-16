@@ -128,6 +128,22 @@ class RocmImageTests(unittest.TestCase):
         self.assertEqual(plan['effective']['lora'], 'pika_ref2va.safetensors')
         self.assertIn('--facefix', plan['cmd'])
 
+    def test_rocm_update_compat_uses_business_layer_without_changing_updater(self):
+        with patch.object(studio, '_tela_binary_is_rocm', return_value=True):
+            meta = studio._build_update_local_meta(
+                {}, {'tela_version': '0.1.0-rocm', 'tela_exists': True})
+            compat = meta['tela_compat']
+            self.assertEqual(compat['status'], 'rocm_local')
+            self.assertEqual(compat['backend'], 'rocm')
+            self.assertEqual(compat['local_version'], '0.1.0-rocm')
+            self.assertEqual(compat['min_version'], '')
+            self.assertEqual(compat['best_version'], '')
+            missing = studio._evaluate_tela_compatibility(
+                '', False, min_tela_version='0.5.1', best_tela_version='0.5.22')
+            self.assertEqual(missing['status'], 'missing')
+            self.assertEqual(missing['backend'], 'rocm')
+            self.assertIn('ROCm', missing['summary'])
+
     def test_image_only_readiness_and_bundle(self):
         caps = self.doc['capabilities']
         self.scan.update(ready_for_video=True, ready_for_swap=True, ready_for_upscale=True, catalog=[])

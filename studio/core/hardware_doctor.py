@@ -38,6 +38,8 @@ _DOCTOR_CACHE: dict[str, Any] = {"ts": 0.0, "models_dir": "", "device": -1, "dat
 _CLI_CAPS_CACHE_LOCK = threading.Lock()
 _CLI_CAPS_CACHE: dict[str, Any] = {"sig": None, "caps": None}
 
+_ROCm_BINARY_CACHE: dict[str, Any] = {"path": "", "is_rocm": None}
+
 
 def refresh_windows_path() -> None:
     os_mod = app_attr("os", os)
@@ -341,6 +343,62 @@ def inject_nvidia_cuda_paths() -> list[Path]:
     return dirs
 
 
+def _tela_binary_is_rocm() -> bool:
+    """True when bin/tela is a ROCm build, which needs no CUDA/cuBLAS DLLs.
+
+    ROCm engines answer `--version` with a "rocm" tag (e.g. "tela 0.1.0-rocm");
+    the probe result is cached per executable path+mtime+size.
+    """
+    tela_exe = app_attr("TELA_EXE", DEFAULT_CONTEXT.TELA_EXE)
+    cache = app_attr("_ROCm_BINARY_CACHE", _ROCm_BINARY_CACHE)
+    os_mod = app_attr("os", os)
+    sub = app_attr("subprocess", subprocess)
+    try:
+        stat = tela_exe.stat()
+        key = (str(tela_exe), stat.st_mtime_ns, stat.st_size)
+    except (OSError, AttributeError):
+        key = (str(tela_exe), None, None)
+    if cache.get("path") == key and cache.get("is_rocm") is not None:
+        return bool(cache["is_rocm"])
+    is_rocm = False
+    try:
+        proc = sub.run(
+            [str(tela_exe), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=sub.CREATE_NO_WINDOW if os_mod.name == "nt" else 0,
+        )
+        is_rocm = proc.returncode == 0 and "-rocm" in proc.stdout.lower()
+    except Exception:
+        is_rocm = False
+    cache.update({"path": key, "is_rocm": is_rocm})
+    return is_rocm
+
+
+def _engine_backend() -> str:
+    """Runtime backend of bin/tela: "rocm" for an AMD build, otherwise "cuda"."""
+    is_rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    return "rocm" if is_rocm_fn() else "cuda"
+
+
+def _engine_runtime_ok() -> bool:
+    """True when bin/tela can actually run here; ROCm builds need no CUDA DLLs."""
+    tela_exe = app_attr("TELA_EXE", DEFAULT_CONTEXT.TELA_EXE)
+    is_rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    cublas_fn = app_attr("check_cublas_installed", check_cublas_installed)
+    return tela_exe.is_file() and (is_rocm_fn() or cublas_fn())
+
+
+def _rocm_image_formats(caps: dict[str, Any]) -> list[str]:
+    advertised = caps.get("dit_quant", ["w4a8", "int8"])
+    if not isinstance(advertised, (list, tuple, set)):
+        return []
+    return [q for q in ("w4a8", "int8") if q in advertised]
+
+
 def _infer_required_cuda_major() -> int:
     """Infers whether local bin/ requires CUDA 13 (`cu13`) vs CUDA 12 (`cu12`) via PE import scan first."""
     tela_exe = app_attr("TELA_EXE", DEFAULT_CONTEXT.TELA_EXE)
@@ -370,6 +428,11 @@ def _infer_required_cuda_major() -> int:
 
 
 def check_cuda_runtime_details() -> dict[str, Any]:
+    # An AMD engine links amdhip64/hipBLAS, so CUDA/cuBLAS DLLs are irrelevant:
+    # report the runtime as healthy instead of demanding CUDA next to a working GPU.
+    is_rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    if is_rocm_fn():
+        return {"ok": True, "missing_dlls": [], "toolkit": "rocm", "backend": "rocm"}
     os_mod = app_attr("os", os)
     bin_dir = app_attr("BIN_DIR", DEFAULT_CONTEXT.BIN_DIR)
     req_major = app_attr("_infer_required_cuda_major", _infer_required_cuda_major)()
@@ -464,7 +527,10 @@ def _probe_tela_doctor_json(
     tela_exe = app_attr("TELA_EXE", DEFAULT_CONTEXT.TELA_EXE)
     bin_dir = app_attr("BIN_DIR", DEFAULT_CONTEXT.BIN_DIR)
     check_cublas_fn = app_attr("check_cublas_installed", check_cublas_installed)
-    if not (tela_exe.is_file() and check_cublas_fn()):
+    is_rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    if not tela_exe.is_file():
+        return None, ""
+    if not (is_rocm_fn() or check_cublas_fn()):
         return None, ""
     app_attr("inject_nvidia_cuda_paths", inject_nvidia_cuda_paths)()
     short_fn = app_attr("_win_short_path", _win_short_path)
@@ -558,8 +624,70 @@ def _query_nvidia_smi_gpus() -> list[dict[str, Any]]:
         return []
 
 
+def _enumerate_rocm_gpus(force_refresh: bool = False) -> list[dict[str, Any]]:
+    """Enumerates AMD GPUs by asking the ROCm engine, so ordinals match `tela --device N`."""
+    gpu_lock = app_attr("_GPU_LIST_CACHE_LOCK", _GPU_LIST_CACHE_LOCK)
+    gpu_cache = app_attr("_GPU_LIST_CACHE", _GPU_LIST_CACHE)
+    probe_doc_fn = app_attr("_probe_tela_doctor_json", _probe_tela_doctor_json)
+    now = time.monotonic()
+    if not force_refresh:
+        with gpu_lock:
+            if (
+                gpu_cache.get("backend") == "rocm"
+                and gpu_cache["gpus"] is not None
+                and (now - gpu_cache["ts"]) <= 15.0
+            ):
+                return [dict(g) for g in gpu_cache["gpus"]]
+
+    base_doc, _ = probe_doc_fn("", device=0)
+    caps = (base_doc or {}).get("capabilities") or {}
+    quants = [str(q) for q in (caps.get("dit_quant") or [])]
+    precision = "w4a8" if "w4a8" in quants else ("int8" if "int8" in quants else "int8")
+
+    gpus: list[dict[str, Any]] = []
+    for idx in range(8):
+        doc = base_doc if idx == 0 else probe_doc_fn("", device=idx)[0]
+        gpu = (doc or {}).get("gpu") or {}
+        if not gpu.get("name"):
+            break
+        gpus.append({
+            "index": idx,
+            "physical_index": idx,
+            "name": str(gpu["name"]),
+            "vendor": "amd",
+            "gpu_arch": str(gpu.get("arch") or ""),
+            "driver_version": "",
+            "vram_total_gb": round(float(gpu.get("vram_total_mb") or 0) / 1024.0, 1),
+            "vram_free_gb": round(float(gpu.get("vram_free_mb") or 0) / 1024.0, 1),
+            "gpu_cc": int(gpu.get("cc") or 0),
+            "cc_supported": True,
+            "is_blackwell": False,
+            "recommended_precision": precision,
+        })
+
+    with gpu_lock:
+        gpu_cache["ts"] = time.monotonic()
+        gpu_cache["cuda_vis"] = ""
+        gpu_cache["backend"] = "rocm"
+        gpu_cache["gpus"] = [dict(g) for g in gpus]
+    return gpus
+
+
+def enumerate_gpus(force_refresh: bool = False) -> list[dict[str, Any]]:
+    """Enumerates visible GPUs aligned to tela `--device N` ordinals (AMD via the engine, NVIDIA via nvidia-smi)."""
+    backend_fn = app_attr("_engine_backend", _engine_backend)
+    if backend_fn() == "rocm":
+        enum_rocm = app_attr("_enumerate_rocm_gpus", _enumerate_rocm_gpus)
+        return enum_rocm(force_refresh=force_refresh)
+    enum_nv = app_attr("enumerate_nvidia_gpus", enumerate_nvidia_gpus)
+    return enum_nv(force_refresh=force_refresh)
+
+
 def enumerate_nvidia_gpus(force_refresh: bool = False) -> list[dict[str, Any]]:
-    """Enumerates all CUDA-visible NVIDIA GPUs aligned to tela `--device N` ordinals."""
+    """CUDA path only: visible NVIDIA GPUs from nvidia-smi / `tela doctor`."""
+    backend_fn = app_attr("_engine_backend", _engine_backend)
+    if backend_fn() == "rocm":
+        return []
     os_mod = app_attr("os", os)
     gpu_lock = app_attr("_GPU_LIST_CACHE_LOCK", _GPU_LIST_CACHE_LOCK)
     gpu_cache = app_attr("_GPU_LIST_CACHE", _GPU_LIST_CACHE)
@@ -574,7 +702,8 @@ def enumerate_nvidia_gpus(force_refresh: bool = False) -> list[dict[str, Any]]:
     if not force_refresh:
         with gpu_lock:
             if (
-                gpu_cache["gpus"] is not None
+                gpu_cache.get("backend") == "cuda"
+                and gpu_cache["gpus"] is not None
                 and gpu_cache["cuda_vis"] == cuda_vis
                 and (now - gpu_cache["ts"]) <= 15.0
             ):
@@ -651,6 +780,7 @@ def enumerate_nvidia_gpus(force_refresh: bool = False) -> list[dict[str, Any]]:
     with gpu_lock:
         gpu_cache["ts"] = time.monotonic()
         gpu_cache["cuda_vis"] = cuda_vis
+        gpu_cache["backend"] = "cuda"
         gpu_cache["gpus"] = [dict(g) for g in visible]
     return visible
 
@@ -678,7 +808,48 @@ def _device_cli_flags(doc: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
     return []
 
 
+def inspect_gpu_driver(device: int | None = None) -> dict[str, Any]:
+    """Reports the active GPU + driver/runtime: AMD through the ROCm engine, NVIDIA through nvidia-smi."""
+    backend_fn = app_attr("_engine_backend", _engine_backend)
+    if backend_fn() != "rocm":
+        inspect_nv = app_attr("inspect_nvidia_driver", inspect_nvidia_driver)
+        return inspect_nv(device=device)
+    res: dict[str, Any] = {
+        "has_gpu": False,
+        "gpu_name": "",
+        "driver_version": "",
+        "vram_total_gb": 0.0,
+        "gpu_count": 0,
+        "driver_ok": True,
+        "driver_warn": "",
+        "vendor": "amd",
+        "backend": "rocm",
+        "message": "待检测",
+    }
+    try:
+        enum_fn = app_attr("enumerate_gpus", enumerate_gpus)
+        get_dev_fn = app_attr("get_active_gpu_device", get_active_gpu_device)
+        gpus = enum_fn()
+        res["gpu_count"] = len(gpus)
+        if gpus:
+            idx = get_dev_fn(gpus=gpus) if device is None else max(0, min(len(gpus) - 1, int(device)))
+            g = gpus[idx]
+            arch = str(g.get("gpu_arch") or "")
+            res["has_gpu"] = True
+            res["gpu_name"] = g["name"]
+            res["driver_version"] = arch
+            res["vram_total_gb"] = g["vram_total_gb"]
+            res["message"] = f"{g['name']} ({g['vram_total_gb']:.0f}GB{f' · {arch}' if arch else ''}) · ROCm"
+        else:
+            res["driver_ok"] = False
+            res["message"] = "ROCm 引擎未报告可用 AMD 显卡"
+    except Exception as exc:
+        res["message"] = f"驱动读取提示: {exc}"
+    return res
+
+
 def inspect_nvidia_driver(device: int | None = None) -> dict[str, Any]:
+    """CUDA path only: NVIDIA driver/runtime status from nvidia-smi."""
     os_mod = app_attr("os", os)
     res: dict[str, Any] = {
         "has_gpu": False,
@@ -688,6 +859,8 @@ def inspect_nvidia_driver(device: int | None = None) -> dict[str, Any]:
         "gpu_count": 0,
         "driver_ok": True,
         "driver_warn": "",
+        "vendor": "nvidia",
+        "backend": "cuda",
         "message": "待检测",
     }
     if os_mod.name != "nt":
@@ -697,7 +870,7 @@ def inspect_nvidia_driver(device: int | None = None) -> dict[str, Any]:
         res["message"] = "未检测到 NVIDIA 显卡驱动（请先安装 NVIDIA 官方驱动 572+）"
         return res
     try:
-        gpus = app_attr("enumerate_nvidia_gpus", enumerate_nvidia_gpus)()
+        gpus = app_attr("enumerate_gpus", enumerate_gpus)()
         res["gpu_count"] = len(gpus)
         if gpus:
             get_dev_fn = app_attr("get_active_gpu_device", get_active_gpu_device)
@@ -999,6 +1172,7 @@ def _probe_tela_cli_capabilities() -> dict[str, bool]:
         "text_w4a16": False,
         "preview_taeh3": False,
         "quantize_v2_mixed": False,
+        "rocm_ck_sol_tiled": False,
     }
     tela_exe = app_attr("TELA_EXE", DEFAULT_CONTEXT.TELA_EXE)
     bin_dir = app_attr("BIN_DIR", DEFAULT_CONTEXT.BIN_DIR)
@@ -1015,7 +1189,9 @@ def _probe_tela_cli_capabilities() -> dict[str, bool]:
     with caps_lock:
         if caps_cache["sig"] == sig and isinstance(caps_cache["caps"], dict):
             return dict(caps_cache["caps"])
-    if not app_attr("check_cublas_installed", check_cublas_installed)():
+    is_rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    check_cublas_fn = app_attr("check_cublas_installed", check_cublas_installed)
+    if not (is_rocm_fn() or check_cublas_fn()):
         return defaults
     app_attr("inject_nvidia_cuda_paths", inject_nvidia_cuda_paths)()
     sub = app_attr("subprocess", subprocess)
@@ -1065,6 +1241,7 @@ def _probe_tela_cli_capabilities() -> dict[str, bool]:
         "ref_match_max": ":max" in help_txt,
         "ref_prompt_only": ":prompt" in help_txt,
         "spark_reblock_reuse": "--spark-reblock-reuse" in help_txt,
+        "rocm_ck_sol_tiled": "ck-sol-tiled" in help_txt,
         "dub": "--dub" in help_txt,
         "extend": "--extend" in help_txt,
         "guidance": "--guidance" in help_txt,
@@ -1090,6 +1267,8 @@ def _probe_tela_cli_capabilities() -> dict[str, bool]:
 
 
 def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str, Any]:
+    backend_fn = app_attr("_engine_backend", _engine_backend)
+    backend = backend_fn()
     parse_sv = app_attr("parse_semver", parse_semver)
     ver_at_least = app_attr("tela_version_at_least", tela_version_at_least)
     rec_ver = app_attr("RECOMMENDED_TELA_VERSION", RECOMMENDED_TELA_VERSION)
@@ -1124,6 +1303,7 @@ def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str,
         "text_w4a16": False,
         "preview_taeh3": False,
         "quantize_v2_mixed": False,
+        "rocm_ck_sol_tiled": False,
     }
     # Semver >= 0.5.19 / >= 0.5.20 / >= 0.5.21 / >= 0.5.22 implies upstream release features (unless explicit binary probe says otherwise)
     ver_0519 = parsed is None or parsed >= (0, 5, 19) or ("dev" in (ver or "").lower() and parsed >= (0, 5, 18))
@@ -1131,6 +1311,7 @@ def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str,
     ver_0521 = parsed is None or parsed >= (0, 5, 21) or ("dev" in (ver or "").lower() and parsed >= (0, 5, 20))
     ver_0522 = parsed is None or parsed >= (0, 5, 22) or ("dev" in (ver or "").lower() and parsed >= (0, 5, 21))
     return {
+        "rocm_ck_sol_tiled": backend == "rocm" and bool(cli_caps.get("rocm_ck_sol_tiled", False)),
         "ref_cache": ver_at_least(ver, (0, 4, 9)),
         "attn_fp4": ver_at_least(ver, (0, 4, 11)),
         "vae_bf16": ver_at_least(ver, (0, 4, 16)),
@@ -1185,9 +1366,29 @@ def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str,
         "quantize_v2_mixed": bool(cli_caps.get("quantize_v2_mixed") or ver_0522),
         "recommended_version": rec_ver,
         "best_version": best_ver,
-        "needs_upgrade": parsed is not None and parsed < rec,
-        "recommend_upgrade_best": parsed is not None and parsed < best,
+        "engine_backend": backend,
+        # The ROCm engine reports its own version line ("0.1.0-rocm"); upstream 0.5.x numbers
+        # describe a different codebase, so never demand an upgrade the fork cannot take.
+        "needs_upgrade": backend != "rocm" and parsed is not None and parsed < rec,
+        "recommend_upgrade_best": backend != "rocm" and parsed is not None and parsed < best,
     }
+
+
+def _rocm_devices(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use HIP ordinals verbatim. Older engines only report the selected GPU."""
+    devices = []
+    for gpu in report.get("gpus") or [report.get("gpu")]:
+        if not isinstance(gpu, dict) or not gpu.get("name"):
+            continue
+        devices.append({
+            "index": int(gpu.get("device", 0)), "name": str(gpu["name"]), "backend": "rocm",
+            "adapter_luid": str(gpu.get("adapter_luid") or ""),
+            "gpu_arch": str(gpu.get("arch") or ""), "gpu_cc": 0, "is_blackwell": False,
+            "cc_supported": True,
+            "vram_total_gb": round(float(gpu.get("vram_total_mb") or 0) / 1024, 1),
+            "vram_free_gb": round(float(gpu["vram_free_mb"]) / 1024, 1) if "vram_free_mb" in gpu else None,
+        })
+    return devices
 
 
 def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str, Any]:
@@ -1200,12 +1401,15 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
     doc_cache = app_attr("_DOCTOR_CACHE", _DOCTOR_CACHE)
 
     mem = app_attr("get_host_memory_info", get_host_memory_info)()
-    gpus = app_attr("enumerate_nvidia_gpus", enumerate_nvidia_gpus)()
+    backend_fn = app_attr("_engine_backend", _engine_backend)
+    rocm = backend_fn() == "rocm"
+    enum_fn = app_attr("enumerate_gpus", enumerate_gpus)
+    gpus = enum_fn()
     get_dev_fn = app_attr("get_active_gpu_device", get_active_gpu_device)
     dev = get_dev_fn(gpus=gpus) if device is None else max(0, int(device))
     if gpus and dev >= len(gpus):
         dev = 0
-    cuda_vis = os_mod.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    cuda_vis = "" if rocm else os_mod.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     tela_ver = app_attr("get_tela_version", get_tela_version)()
     info: dict[str, Any] = {
         "tela_exists": tela_exe.is_file(),
@@ -1222,9 +1426,12 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
         "gpu_device": dev,
         "gpu_count": len(gpus),
         "cuda_visible_devices": cuda_vis,
-        "gpu_name": "未检测到 NVIDIA GPU",
+        "gpu_name": "未检测到 HIP GPU" if rocm else "未检测到 NVIDIA GPU",
         "gpu_cc": 0,
+        "gpu_arch": "",
         "gpu_support": "unknown",
+        "backend": "rocm" if rocm else "cuda",
+        "capabilities": {},
         "gpu_unified": False,
         "cc_supported": True,
         "kernel_image_ok": True,
@@ -1298,10 +1505,16 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
                 info["doctor_checkpoints"] = models_block["checkpoints"]
         if "codec_gazer" in media:
             info["codec_gazer"] = bool(media.get("codec_gazer"))
+        if data.get("backend"):
+            info["backend"] = str(data["backend"])
+        if isinstance(data.get("capabilities"), dict):
+            info["capabilities"] = dict(data["capabilities"])
         if gpu.get("name"):
             info["gpu_name"] = str(gpu["name"])
         if gpu.get("cc") is not None:
             info["gpu_cc"] = int(gpu["cc"])
+        if gpu.get("arch"):
+            info["gpu_arch"] = str(gpu["arch"])
         if gpu.get("support"):
             info["gpu_support"] = str(gpu["support"])
         if "unified" in gpu:
@@ -1356,7 +1569,17 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
     if info["kernel_image_ok"] is False:
         info["cc_supported"] = False
     info["is_blackwell"] = cc >= 120
-    info["recommended_precision"] = "nvfp4" if cc >= 120 else "int4"
+    if str(info.get("backend") or "cuda") == "rocm":
+        # Use the precision formats advertised by the installed ROCm engine.
+        info["gpus"] = _rocm_devices(data or {})
+        info["gpu_count"] = len(info["gpus"])
+        info["hip_device_ok"] = any(g["index"] == dev for g in info["gpus"])
+        info["cuda_visible_devices"] = ""
+        caps = info.get("capabilities") or {}
+        quants = _rocm_image_formats(caps)
+        info["recommended_precision"] = quants[0] if quants else "auto"
+    else:
+        info["recommended_precision"] = "nvfp4" if cc >= 120 else "int4"
 
     total_vram = info["vram_total_gb"]
     if total_vram >= 20.0:
@@ -1379,11 +1602,15 @@ __all__ = [
     "REQUIRED_CUDA_DLLS",
     "_CLI_CAPS_CACHE",
     "_CLI_CAPS_CACHE_LOCK",
+    "_ROCm_BINARY_CACHE",
     "_DOCTOR_CACHE",
     "_DOCTOR_CACHE_LOCK",
     "_GPU_LIST_CACHE",
     "_GPU_LIST_CACHE_LOCK",
     "_device_cli_flags",
+    "_engine_backend",
+    "_engine_runtime_ok",
+    "_enumerate_rocm_gpus",
     "_find_nvidia_smi",
     "_infer_required_cuda_major",
     "_invalidate_gpu_caches",
@@ -1396,6 +1623,9 @@ __all__ = [
     "_probe_tela_cli_capabilities",
     "_probe_tela_doctor_json",
     "_query_nvidia_smi_gpus",
+    "_rocm_devices",
+    "_rocm_image_formats",
+    "_tela_binary_is_rocm",
     "_win_short_path",
     "add_dir_to_persistent_windows_path",
     "check_cublas_installed",
@@ -1404,6 +1634,7 @@ __all__ = [
     "compute_tela_capabilities",
     "compute_vram_budget_flags",
     "discover_nvidia_cuda_bin_dirs",
+    "enumerate_gpus",
     "enumerate_nvidia_gpus",
     "find_tool",
     "get_active_gpu_device",
@@ -1412,6 +1643,7 @@ __all__ = [
     "get_host_ram_gb",
     "get_tela_version",
     "inject_nvidia_cuda_paths",
+    "inspect_gpu_driver",
     "inspect_nvidia_driver",
     "list_windows_drives",
     "parse_semver",

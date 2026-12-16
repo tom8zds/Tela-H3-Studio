@@ -66,6 +66,13 @@ def resolve_auto_checkpoint_and_lora(
         cands = [d for d in dits if d["role"] == role]
         if prefer_precision:
             p_hit = next((d["filename"] for d in cands if d.get("precision") == prefer_precision), "")
+            if not p_hit:
+                # Header-based inference can lag the filename (e.g. W4A8 reads as int4);
+                # the filename marker is the operator's explicit choice, so honour it.
+                p_hit = next(
+                    (d["filename"] for d in cands if prefer_precision in str(d.get("filename", "")).lower()),
+                    "",
+                )
             if p_hit:
                 return p_hit
         return cands[0]["filename"] if cands else ""
@@ -505,14 +512,17 @@ def select_quant_and_lora_flags(
     ckpt_low = checkpoint.lower()
     is_nvfp4 = "nvfp4" in ckpt_low
     is_int4 = "int4" in ckpt_low
+    is_w4a8 = "w4a8" in ckpt_low and not is_int4
     is_bf16 = "bf16" in ckpt_low
-    is_lowbit = is_nvfp4 or is_int4
+    is_lowbit = is_nvfp4 or is_int4 or is_w4a8
 
     # 1. DiT quantization (strict v0.4.x vocabulary: nvfp4|nvfp4a8|w4a8|int8|bf16)
     dq = (dit_quant or "auto").strip().lower()
     if dq in ("", "auto"):
         if is_nvfp4:
             dq = "nvfp4"
+        elif is_w4a8:
+            dq = "w4a8"
         elif is_int4:
             dq = "w4a8"
         elif is_bf16:

@@ -768,9 +768,11 @@ def _plan_readiness(plan: dict[str, Any], task_kind: str) -> dict[str, Any]:
     tela_exe = app_attr("TELA_EXE", TELA_EXE)
     cublas_fn = app_attr("check_cublas_installed", check_cublas_installed)
     find_fn = app_attr("find_tool", find_tool)
+    rocm_fn = app_attr("_tela_binary_is_rocm", None)
+    is_rocm = bool(rocm_fn()) if callable(rocm_fn) else False
     if not tela_exe.is_file():
         reasons.insert(0, "未找到 Tela 引擎")
-    elif not cublas_fn():
+    elif not (is_rocm or cublas_fn()):
         reasons.insert(0, "缺少 Tela 所需的 CUDA 运行库")
     if task_kind in ("swap", "upscale") and not (find_fn("ffmpeg") and find_fn("ffprobe")):
         reasons.append("缺少 FFmpeg 或 ffprobe")

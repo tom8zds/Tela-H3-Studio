@@ -8,6 +8,7 @@ from studio.catalog.definitions import (
     LEGAL_TELA_LORA_SUFFIXES,
     MODEL_CATALOG,
     NON_H3_MODEL_KEYWORDS,
+    ROCM_SWAP_CHECKPOINT,
     build_bundle_model_ids,
 )
 from studio.catalog.headers import (
@@ -33,6 +34,7 @@ __all__ = [
     "LEGAL_TELA_LORA_SUFFIXES",
     "MODEL_CATALOG",
     "NON_H3_MODEL_KEYWORDS",
+    "ROCM_SWAP_CHECKPOINT",
     "build_bundle_model_ids",
     "flatten_subfolders_with_hardlinks",
     "inspect_controlnet_header",

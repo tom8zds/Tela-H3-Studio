@@ -92,7 +92,7 @@ Pika Flex 使用 `pika_h3_flex_ref2va_v1_bf16.safetensors`，API 可传 `lora=au
 
 - `doctor`：`backend=rocm`、`gpu.arch=gfx1100`、`capabilities.swap=true`、`swap_cli="remake-swap"`、`swap_engines` 为已声明模式列表（可包含 `ref2va`、`viggle_swap`、`viggle_edit`）、`swap_attention` 包含 `bf16` / `bf16-wmma` / `int8` / `ck-int8-tiled`。
 - 公共模型与工具：`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（INT8 ConvRot 文本编码器）、`video_vae_int8`、`audio_vae_fp32`，包含 `vocab.json` 与 `merges.txt` 的 Qwen2.5 分词器目录（`models/text_encoders/qwen25_tokenizer`、ComfyUI 回退目录或 `TELA_TOKENIZER`），以及现有 `FFmpeg` / `ffprobe` 路径。
-- 各模式主模型（均为 INT4，须存在且匹配角色）：`viggle_swap` → `viggle-remake-swap-int4.safetensors`（`remake_swap`）；`ref2va` → `minimax-h3-ref2va-int4.safetensors` 或 `minimax-h3-ref2va-v1.3-int4.safetensors`（`ref2va`）；`viggle_edit` → `viggle-remake-edit-int4.safetensors`（`remake_edit`）。
+- 各模式主模型（均为 INT4，须存在且匹配角色）：`viggle_swap` → `viggle-remake-swap-int4.safetensors`（`remake_swap`）；`ref2va` → 仅 `minimax-h3-ref2va-int4.safetensors`（`ref2va`，真实引擎不接受旧版 v1.3 别名，换人路线会明确拒绝；普通视频底座目录仍保留该别名）；`viggle_edit` → `viggle-remake-edit-int4.safetensors`（`remake_edit`）。
 
 页面状态 `models.swap_engine_status[engine]` 分别给出 `declared`、`ready`、`missing`，`models.swap_declared_engines` / `models.swap_ready_engines` 列出声明与就绪模式。只声明 `viggle_swap` 的旧引擎与 W02 行为完全一致，仍只开放 Viggle 换人（6 步）。缺少某模式权重时仅禁用该模式并在提示/按钮说明缺失项，不会用其他权重重试；所有模式都未就绪时明确提示原因。未声明的模式、未知模式、旧引擎缺少 `remake-swap`、非 `gfx1100` 设备均在入队前阻止（`rocm_swap_engine` / `rocm_workflow_missing` 等）。CUDA 版换人流程不受影响。
 

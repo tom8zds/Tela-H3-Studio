@@ -173,7 +173,9 @@ def api_fix_ffmpeg(force: bool = Query(default=False)) -> dict[str, Any]:
 @router.post("/api/fix-all-env")
 def api_fix_all_env() -> dict[str, Any]:
     tasks = app_attr("TASKS", None)
-    tasks.start_task("env_fix", "一键自动补齐 CUDA 12 运行库与 FFmpeg", app_attr("_worker_fix_all_env", _worker_fix_all_env))
+    rocm_fn = app_attr("_tela_binary_is_rocm", None)
+    title = "自动配置 FFmpeg" if callable(rocm_fn) and rocm_fn() else "一键自动补齐 CUDA 12 运行库与 FFmpeg"
+    tasks.start_task("env_fix", title, app_attr("_worker_fix_all_env", _worker_fix_all_env))
     return {"ok": True}
 
 

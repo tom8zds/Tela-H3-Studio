@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
+ROCM_SWAP_CHECKPOINT = "viggle-remake-swap-int4.safetensors"
+
 # Complete verified model catalog with ModelScope priority + HF-Mirror fallback.
 # Core base stack (4 files, ~18.7-19.7 GB with v0.5.1 4-bit Qwen3-VL, or ~31.1 GB with INT8):
 # video_vae_int8_convrot bundles full FP16/F32 encoder weights, so video_vae_fp16 (4.8 GB) is optional.
@@ -236,6 +238,41 @@ MODEL_CATALOG: list[dict[str, Any]] = [
         "ms_path": None,
         "hf_repo": "sfumato-ai/MiniMax-H3-INT4",
         "hf_path": "dit/minimax-h3-image-int4.safetensors",
+    },
+    # ---------- LOCAL ROCm IMAGE DIT (int8_convrot / w4a8, no CUDA-only quant required) ----------
+    {
+        "id": "dit_image_int8",
+        "name": "H3-Image 剪枝 INT8-ConvRot 底座 (本地 ROCm)",
+        "category": "diffusion_models",
+        "filename": "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "alt_filenames": ["minimax_h3_image_int8_convrot.safetensors"],
+        "size_gb": 19.54,
+        "group": "dit_int8",
+        "role": "image",
+        "precision": "int8",
+        "badge": "ROCm/INT8",
+        "desc": "H3-Image INT8 ConvRot · 6 步 PDD 出图",
+        "ms_repo": None,
+        "ms_path": None,
+        "hf_repo": None,
+        "hf_path": None,
+    },
+    {
+        "id": "dit_image_w4a8",
+        "name": "H3-Image 剪枝 W4A8 底座 (本地 ROCm · 4bit 权重)",
+        "category": "diffusion_models",
+        "filename": "minimax_h3_image_pruned_w4a8.safetensors",
+        "alt_filenames": ["minimax_h3_image_w4a8.safetensors"],
+        "size_gb": 11.69,
+        "group": "dit_int8",
+        "role": "image",
+        "precision": "w4a8",
+        "badge": "省显存/省 IO",
+        "desc": "H3-Image W4A8 · 4bit 权重按 GEMM 需要展开",
+        "ms_repo": None,
+        "ms_path": None,
+        "hf_repo": None,
+        "hf_path": None,
     },
     # ---------- INT8 ORACLE / FULL DIT (Block-streaming supported on ALL 30/40/50 GPUs) ----------
     {
@@ -767,12 +804,16 @@ LEGAL_TELA_LORA_SUFFIXES = (
 )
 
 
-def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 0) -> list[str]:
+def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 0, *, rocm: bool = False) -> list[str]:
     """Resolves user-selected playstyles (swap/image/video/remake) + precision (nvfp4/int4/int8) to catalog IDs."""
     prec = precision.lower().strip()
+    if rocm:
+        if prec not in ("w4a8", "int8") or set(playstyles) != {"image"}:
+            raise ValueError("unsupported ROCm image bundle")
+        return ["qwen3vl_int8", "image_vae_2d", f"dit_image_{prec}"]
     if prec == "nvfp4" and gpu_cc > 0 and gpu_cc < 120:
         prec = "int4"
-    if prec not in ("nvfp4", "int4", "int8"):
+    if prec not in ("nvfp4", "int4", "int8", "w4a8"):
         prec = "nvfp4" if gpu_cc >= 120 else "int4"
 
     if prec == "nvfp4":
@@ -780,6 +821,7 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
     elif prec == "int4":
         text_enc_id = "qwen3vl_int4"
     else:
+        # w4a8 images still condition on the INT8-ConvRot text tower locally.
         text_enc_id = "qwen3vl_int8"
 
     chosen = {str(p).lower().strip() for p in (playstyles or []) if str(p).strip()}
@@ -814,8 +856,15 @@ def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 
         ids.append("lora_pika_ref2va_6step")
 
     if "image" in base_playstyles:
-        # H3-Image has official NVFP4 (50-series) and universal INT4; INT8 mode uses universal INT4 H3-Image
-        ids.append("dit_image_nvfp4" if (prec == "nvfp4" and (gpu_cc == 0 or gpu_cc >= 120)) else "dit_image_int4")
+        # Local ROCm builds ship int8_convrot / w4a8 image DiTs; the CUDA packs ship nvfp4/int4.
+        if prec == "nvfp4" and (gpu_cc == 0 or gpu_cc >= 120):
+            ids.append("dit_image_nvfp4")
+        elif prec == "w4a8":
+            ids.append("dit_image_w4a8")
+        elif prec == "int8":
+            ids.append("dit_image_int8")
+        else:
+            ids.append("dit_image_int4")
 
     if "video" in base_playstyles:
         if prec == "nvfp4":

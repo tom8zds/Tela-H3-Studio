@@ -179,6 +179,7 @@ def scan_models_directory(
         "has_h3_image_dit": False,
         "has_viggle_remake_swap": False,
         "has_viggle_remake_edit": False,
+        "qwen_tokenizer_dir": "",
         "has_preview_taeh3": False,
         "preview_taeh3_path": "",
         "preview_taeh3_from_fallback": False,
@@ -191,6 +192,22 @@ def scan_models_directory(
             entry["from_fallback"] = False
             result["catalog"].append(entry)
         return result
+
+    # Qwen2.5 BPE tokenizer directory used by the ROCm engine (read-only discovery).
+    tok_candidates: list[Path] = []
+    tok_env = os.environ.get("TELA_TOKENIZER", "").strip()
+    if tok_env:
+        tok_candidates.append(Path(tok_env))
+    for root, _ in search_roots:
+        tok_candidates.extend([root / "text_encoders" / "qwen25_tokenizer",
+                               root.parent / "comfy" / "text_encoders" / "qwen25_tokenizer"])
+    for tok_dir in tok_candidates:
+        try:
+            if (tok_dir / "vocab.json").is_file() and (tok_dir / "merges.txt").is_file():
+                result["qwen_tokenizer_dir"] = str(tok_dir)
+                break
+        except OSError:
+            continue
 
     # 1. Inspect catalog entries across primary + fallback roots (top-level first, then subfolders read-only)
     cat_files_cache: dict[str, list[Path]] = {}
@@ -357,6 +374,7 @@ def scan_models_directory(
                     "role": role,
                     "precision": h["precision"],
                     "compatible": h["is_tela_compatible"],
+                    "rocm_video_int4": h.get("rocm_video_int4", False),
                     "is_unpruned": bool(h.get("is_unpruned_adaln", False)),
                     "reason": h["reason"],
                     "from_fallback": is_fb,
@@ -371,7 +389,11 @@ def scan_models_directory(
                 else:
                     result["incompatible_dit"].append(rec)
 
-    prec_order = {"nvfp4": 0, "int4": 1, "int8": 2, "bf16": 3} if gpu_cc >= 120 else {"int4": 0, "int8": 1, "bf16": 2, "nvfp4": 9}
+    prec_order = (
+        {"nvfp4": 0, "int4": 1, "w4a8": 2, "int8": 3, "bf16": 4}
+        if gpu_cc >= 120
+        else {"int4": 0, "w4a8": 1, "int8": 2, "bf16": 3, "nvfp4": 9}
+    )
     role_order = {"ref2va": 0, "fl2va": 1, "remake_swap": 2, "remake_edit": 3, "general": 4, "image": 5}
     result["available_dit"].sort(
         key=lambda d: (

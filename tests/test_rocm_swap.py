@@ -1077,6 +1077,27 @@ class RocmSwapTests(unittest.TestCase):
         self.assertIn("rocm_swap_checkpoint", self._ids(compiled_missing))
         # Ref2VA requires its own Pika Flex 6-step LCM adapter; missing weight is
         # not ready and never falls back to a 25-step schedule.
+        # Ref2VA swap must reject the legacy v1.3 filename alias at the real
+        # engine boundary (auto discovery, readiness and explicit selection),
+        # while the catalog keeps that alias for ordinary video resolution.
+        v13_scan = copy.deepcopy(self.scan)
+        v13_name = "minimax-h3-ref2va-v1.3-int4.safetensors"
+        for dit in v13_scan["available_dit"]:
+            if dit.get("filename") == "minimax-h3-ref2va-int4.safetensors":
+                dit["filename"] = v13_name
+                dit["abs_path"] = str(self.models_dir / "diffusion_models" / v13_name)
+        studio._rocm_image_status(v13_scan, doc_all["capabilities"], gpu_arch="gfx1100")
+        self.assertFalse(v13_scan["swap_engine_status"]["ref2va"]["ready"])
+        self.assertIn("checkpoint:minimax-h3-ref2va-int4.safetensors",
+                      v13_scan["swap_engine_status"]["ref2va"]["missing"])
+        self.assertNotIn("ref2va", v13_scan["swap_ready_engines"])
+        auto_v13 = self._compile(doc=doc_all, scan=v13_scan, swap_engine="ref2va",
+                                 role_desc="a woman")
+        self.assertIn("rocm_swap_checkpoint", self._ids(auto_v13))
+        explicit_v13 = self._compile(doc=doc_all, swap_engine="ref2va",
+                                     role_desc="a woman", checkpoint=v13_name)
+        self.assertIn("rocm_swap_checkpoint", self._ids(explicit_v13))
+        self.assertIn(v13_name, next(m for m in studio.MODEL_CATALOG if m["id"] == "dit_ref2va_int4")["alt_filenames"])
         no_pika = copy.deepcopy(self.scan)
         no_pika["available_loras"] = []
         studio._rocm_image_status(no_pika, doc_all["capabilities"], gpu_arch="gfx1100")

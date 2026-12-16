@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import deque
 import datetime
 import io
+import json
 import os
 from pathlib import Path
 import queue
@@ -255,9 +256,115 @@ class TelaHudParser:
 
 
 _HUD_MILESTONE_RE = re.compile(
-    r"\b(step\s+\d+/\d+|done\s+\d+/\d+|encode|decode|calibrate|loading)\b",
+    r"\b(step\s+\d+/\d+|swap\s+\d+/\d+|block\s+\d+/\d+|done\s+\d+/\d+|encode|decode|calibrate|loading)\b",
     re.IGNORECASE,
 )
+
+
+def _rocm_video_profile(line: str) -> dict[str, Any]:
+    """Keep only performance data from one native render, never raw command lines or paths."""
+    prefix = 'TELA_VIDEO_PROFILE_V1 '
+    if not line.startswith(prefix) or len(line) > 65536:
+        return {}
+    try:
+        raw = json.loads(line[len(prefix):])
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict) or raw.get('block_trace') is not False:
+        return {}
+    counts = ('frames', 'padded_frames', 'steps', 'actual_nfe', 'rows', 'tile_rows',
+              'resident_limit', 'block_hits', 'block_loads')
+    if any(type(raw.get(k)) is not int or not 0 <= raw[k] <= 2**53 for k in counts):
+        return {}
+    if not (0 < raw['frames'] <= raw['padded_frames'] and 0 < raw['steps'] <= 1000
+            and raw['actual_nfe'] > 0 and raw['block_hits'] + raw['block_loads'] == 50 * raw['actual_nfe']):
+        return {}
+    report = {k: raw[k] for k in counts}
+    if type(raw.get('preloaded')) is int and 0 <= raw['preloaded'] <= 50:
+        report['preloaded'] = raw['preloaded']
+    if 'stream_slot' in raw:
+        if type(raw['stream_slot']) is not bool:
+            return {}
+        if raw['stream_slot']:
+            kept, loaded = raw['resident_limit'], report.get('preloaded')
+            if (raw.get('accelerated') is not True or not 1 <= kept <= 48
+                    or loaded not in (1, kept + 1)
+                    or raw['block_hits'] != kept * (raw['actual_nfe'] - 1) + loaded):
+                return {}
+        report['stream_slot'] = raw['stream_slot']
+    for key in ('attention', 'gemm', 'adapter_gemm', 'video_rope', 'ck_packing', 'step_cache', 'fast_preset', 'slot_policy'):
+        val = raw.get(key)
+        if isinstance(val, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', val):
+            report[key] = val
+    if 'attention' not in report:
+        return {}
+    for key in ('vae_ck_int8', 'vae_dpp', 'vae_fused', 'reuse_v', 'accelerated', 'packed_weight_scales', 'vae_direct_half', 'gpu_event_capture', 'wmma_local_fence', 'compact_panels'):
+        if type(raw.get(key)) is bool:
+            report[key] = raw[key]
+    if type(raw.get('free_at_plan_bytes')) is int and 0 < raw['free_at_plan_bytes'] <= 2**53:
+        report['free_at_plan_mib'] = round(raw['free_at_plan_bytes'] / (1 << 20), 1)
+    if type(raw.get('dense_warmup_steps')) is int and 0 <= raw['dense_warmup_steps'] <= report['steps']:
+        report['dense_warmup_steps'] = raw['dense_warmup_steps']
+    schedule = raw.get('step_attention')
+    if (isinstance(schedule, list) and len(schedule) == report['steps'] <= 50
+            and all(isinstance(v, str) and v in ('cached','ck-int8-tiled',report['attention']) for v in schedule)):
+        report['step_attention'] = schedule
+    if any(k in raw for k in ('step_hits','step_loads')):
+        for key, total in [('step_hits','block_hits'), ('step_loads','block_loads')]:
+            values = raw.get(key)
+            if not (isinstance(values,list) and len(values) == report['steps']
+                    and all(type(n) is int and 0 <= n <= 100 for n in values)
+                    and sum(values) == report[total]):
+                return {}
+            if report['steps'] <= 50:
+                report[key] = values
+        if any(h + n not in (0, 50, 100) for h,n in zip(raw['step_hits'],raw['step_loads'])):
+            return {}
+    # Sampling excludes preload. Per-step values are a breakdown, never added to it.
+    for key in ('input_vision', 'conditioning', 'preload', 'sampling_excluding_preload',
+                'audio_decode', 'video_decode_and_mux', 'total'):
+        ms = raw.get(key + '_ms')
+        if type(ms) not in (int, float) or not 0 <= ms < 1e12:
+            return {}
+        report[key + '_s'] = round(ms / 1000, 3)
+    times = raw.get('step_ms')
+    if (isinstance(times, list) and len(times) == report['steps'] <= 50
+            and all(type(t) in (int, float) and 0 <= t < 1e12 for t in times)):
+        report['step_s'] = [round(t / 1000, 3) for t in times]
+    for key in ('vae_tiles','vae_batches','vae_batch_capacity'):
+        if type(raw.get(key)) is int and 0 < raw[key] <= 2**31:
+            report[key] = raw[key]
+    for key in ('vae_tiles','vae_setup'):
+        ms = raw.get(key + '_ms')
+        if type(ms) in (int,float) and 0 <= ms < 1e12:
+            report[key + '_s'] = round(ms/1000,3)
+    # Nested samples, not whole-render totals. Only the positive passes for
+    # zero-based layers 0,24,49 are measured. No free-form text is persisted.
+    samples = raw.get('sampled_gpu_layers')
+    if isinstance(samples,list) and 0 < len(samples) <= min(50,report['steps']):
+        keys = ('base_ms','lora_ms','attention_ms')
+        if all(isinstance(row,dict) and row.get('layers') == [0,24,49]
+               and type(row.get('step')) is int and 1 <= row['step'] <= report['steps']
+               and all(isinstance(row.get(k),list) and len(row[k]) == 3
+                       and all(type(t) in (int,float) and 0 <= t < 1e12 for t in row[k]) for k in keys)
+               for row in samples):
+            report['sampled_gpu_layers'] = [{k:row[k] for k in ('step','layers',*keys)} for row in samples]
+            # A nested envelope cannot prove accurate attribution: the HIP
+            # events themselves can stall the stream. Never publish phase means.
+            previous = 0
+            for row, stored in zip(samples, report['sampled_gpu_layers']):
+                layer_ms = row.get('layer_ms')
+                if not (report.get('step_s') and previous < row['step'] and isinstance(layer_ms, list)
+                        and len(layer_ms) == 3 and all(type(v) in (float,int) and 0 < v < 1e12 for v in layer_ms)
+                        and sum(layer_ms) <= times[row['step']-1] * 1.01 + 0.5
+                        and all(sum(row[k][i] for k in keys) <= layer_ms[i] * 1.01 + 0.1 for i in range(3))):
+                    report['gpu_intervals_nested'] = False
+                    break
+                stored['layer_ms'] = layer_ms
+                previous = row['step']
+            else:
+                report['gpu_intervals_nested'] = True
+    return report
 
 
 class TaskManager:
@@ -401,6 +508,10 @@ class TaskManager:
         kind = str(item.get("kind") or "generate")
         target_fn = item.get("_fn")
         target_args = item.get("_args") or ()
+        if kind != "image":
+            image_session = app_attr("IMAGE_SESSION", None)
+            if image_session is not None:
+                image_session.release()
         self._begin_task_runtime("generate", title, preserve_debug_log=bool(item.get("_pump_continuing")))
         self._broadcast({"queue_event": "start", "task_id": item.get("id", ""), "title": title})
         self.log(f"▶ 开始任务：{title} (类型={kind})")
@@ -462,6 +573,9 @@ class TaskManager:
                 if qctrl is not None:
                     qctrl.release_system_task()
                 raise HTTPException(status_code=409, detail=f"当前正在执行任务：{self.title}，请等待完成或先点击停止。")
+        image_session = app_attr("IMAGE_SESSION", None)
+        if image_session is not None:
+            image_session.release(after_task=True)
         self._begin_task_runtime(task_type, title)
 
         def wrapper() -> None:
@@ -530,6 +644,7 @@ class TaskManager:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
         capture_tela_hud: bool = False,
+        video_profile: dict[str, Any] | None = None,
     ) -> int:
         if self.cancel_flag:
             raise RuntimeError("任务已取消")
@@ -569,6 +684,7 @@ class TaskManager:
         else:
             exec_cmd, staged_files = list(cmd), []
         creationflags = subproc_mod.CREATE_NO_WINDOW if os_mod.name == "nt" else 0
+        stream = None
         try:
             if capture_tela_hud:
                 proc = subproc_mod.Popen(
@@ -606,11 +722,18 @@ class TaskManager:
 
             buf = ""
             last_cr_emit = 0.0
+
+            def log_line(msg: str, **kwargs: Any) -> None:
+                if video_profile is not None and msg.startswith('TELA_VIDEO_PROFILE_V1 '):
+                    prof_fn = app_attr("_rocm_video_profile", _rocm_video_profile)
+                    video_profile.update(prof_fn(msg))
+                self.log(msg, **kwargs)
+
             hud_parser = (
                 TelaHudParser(
                     on_hud=self.update_hud,
                     on_status=self.update_hud_status,
-                    on_log=self.log,
+                    on_log=log_line,
                 )
                 if capture_tela_hud
                 else None
@@ -657,12 +780,12 @@ class TaskManager:
 
             rc = proc.wait()
             self.log(f"[EXIT] 子进程退出码: {rc}")
-            with self.lock:
-                self.proc = None
             return rc
         finally:
             with self.lock:
                 self.proc = None
+            if stream is not None:
+                stream.close()
             for sf in staged_files:
                 try:
                     sf.unlink(missing_ok=True)
@@ -687,10 +810,17 @@ class TaskManager:
                     or "prompt file is not valid utf-8" in low
                     or "prompt file is utf-16" in low
                 ):
-                    return (
-                        f"{err}（检测到 Windows 中文 GBK/UTF-8 编码兼容错误："
-                        f"请升级 bin/tela.exe 至 v{best_tela_ver}+，并确保导入文本/路径使用 UTF-8 编码）"
+                    try:
+                        from studio.core.hardware_doctor import _engine_backend as _default_backend
+                    except Exception:
+                        _default_backend = lambda: "cuda"
+                    backend_fn = app_attr("_engine_backend", _default_backend)
+                    hint = (
+                        "请确保导入文本/路径使用 UTF-8 编码"
+                        if backend_fn() == "rocm"
+                        else f"请升级 bin/tela.exe 至 v{best_tela_ver}+，并确保导入文本/路径使用 UTF-8 编码"
                     )
+                    return f"{err}（检测到 Windows 中文 GBK/UTF-8 编码兼容错误：{hint}）"
                 return err
         return ""
 
@@ -708,5 +838,6 @@ __all__ = [
     "TaskManager",
     "TelaHudParser",
     "_HUD_MILESTONE_RE",
+    "_rocm_video_profile",
     "fmt_elapsed",
 ]

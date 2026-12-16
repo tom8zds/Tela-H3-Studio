@@ -59,6 +59,9 @@ from studio.core.context import (
 )
 from studio.core.hardware_doctor import (
     _device_cli_flags,
+    _engine_backend,
+    _rocm_image_formats,
+    _tela_binary_is_rocm,
     _invalidate_gpu_caches,
     _probe_exe_output,
     add_dir_to_persistent_windows_path,
@@ -134,6 +137,46 @@ from studio.updater import (
 # ==============================================================================
 # Tela Studio Self-Updater & Compatible Tela Engine Metadata
 # ==============================================================================
+def _evaluate_tela_compatibility(
+    local_tela_version: str,
+    tela_exists: bool,
+    *,
+    min_tela_version: str,
+    best_tela_version: str,
+) -> dict[str, Any]:
+    """Keep upstream updater untouched while preserving ROCm local-version semantics."""
+    backend_fn = app_attr("_engine_backend", _engine_backend)
+    backend = str(backend_fn() or "cuda")
+    if backend != "rocm":
+        res = app_attr("evaluate_tela_compatibility", evaluate_tela_compatibility)(
+            local_tela_version,
+            tela_exists,
+            min_tela_version=min_tela_version,
+            best_tela_version=best_tela_version,
+        )
+        res["backend"] = backend
+        return res
+    local_v = (local_tela_version or "").strip().lstrip("vV")
+    if not tela_exists:
+        status, summary = "missing", "未检测到 bin/tela.exe，请放入 ROCm 版 tela.exe。"
+    else:
+        status, summary = (
+            "rocm_local",
+            f"本机为自研 ROCm 引擎 tela v{local_v or '?'}（非上游 v0.5.x 版本线），"
+            "能力以引擎 `doctor --json` 报告为准，无需升级到上游版本。",
+        )
+    return {
+        "local_version": local_v,
+        "tela_exists": bool(tela_exists),
+        "min_version": "",
+        "best_version": "",
+        "backend": "rocm",
+        "releases_url": "",
+        "status": status,
+        "summary": summary,
+    }
+
+
 def _build_update_local_meta(cfg: dict[str, Any], doctor: dict[str, Any] | None = None) -> dict[str, Any]:
     root_dir = Path(app_attr("ROOT_DIR", ROOT_DIR))
     tela_exe = Path(app_attr("TELA_EXE", TELA_EXE))
@@ -163,7 +206,7 @@ def _build_update_local_meta(cfg: dict[str, Any], doctor: dict[str, Any] | None 
         if (cached and cached.get("update_available"))
         else best_tela
     )
-    tela_compat = evaluate_tela_compatibility(
+    tela_compat = app_attr("_evaluate_tela_compatibility", _evaluate_tela_compatibility)(
         str(local_tela or ""),
         bool(tela_exists),
         min_tela_version=min_tela,
@@ -230,7 +273,7 @@ def _enrich_update_check_response(
         res["block_reason"] = ""
     res["pending_apply"] = get_update_paths(root_dir)["pending_file"].is_file()
     res["backups"] = list_backups(root_dir)
-    res["tela_compat"] = evaluate_tela_compatibility(
+    res["tela_compat"] = app_attr("_evaluate_tela_compatibility", _evaluate_tela_compatibility)(
         local_tela,
         tela_exists,
         min_tela_version=min_tela,
@@ -681,7 +724,9 @@ def _worker_fix_ffmpeg(force_upgrade: bool = False) -> dict[str, Any]:
 
 
 def _worker_fix_all_env() -> dict[str, Any]:
-    app_attr("_worker_fix_cublas", _worker_fix_cublas)()
+    rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    if not rocm_fn():
+        app_attr("_worker_fix_cublas", _worker_fix_cublas)()
     app_attr("_worker_fix_ffmpeg", _worker_fix_ffmpeg)()
     return {"ok": True}
 
@@ -732,6 +777,20 @@ def _is_valid_downloaded_model(file_path: Path, category: str, gpu_cc: int = 0) 
     return hdr is not None
 
 
+LOCAL_IMAGE_DITS = {"dit_image_w4a8", "dit_image_int8"}
+
+
+def _publish_download(staged: Path, target: Path, rocm: bool) -> None:
+    # A file may appear during a long download. Both paths use the same volume.
+    if not rocm:
+        os.replace(staged, target)
+    elif os.name == "nt":
+        os.rename(staged, target)  # Windows refuses to replace an existing target.
+    else:
+        os.link(staged, target)
+        staged.unlink()
+
+
 def _worker_download_models(
     model_ids: list[str],
     models_dir: Path,
@@ -758,10 +817,13 @@ def _worker_download_models(
              "models_dir": str(models_dir)}
             for item in targets
         ]
-    if not check_cuda()["ok"]:
+    rocm_fn = app_attr("_tela_binary_is_rocm", _tela_binary_is_rocm)
+    publish_fn = app_attr("_publish_download", _publish_download)
+    rocm = bool(rocm_fn())
+    if not rocm and not check_cuda()["ok"]:
         tasks.log("▶ [前置自检 1/2] 检测到缺少 CUDA 12 运行库，正在自动补齐...")
         fix_cublas_fn()
-    if not (find_fn("ffmpeg") and find_fn("ffprobe")):
+    if not rocm and not (find_fn("ffmpeg") and find_fn("ffprobe")):
         tasks.log("▶ [前置自检 2/2] 检测到缺少 FFmpeg，正在自动配齐...")
         fix_ffmpeg_fn()
     if not model_ids:
@@ -769,6 +831,8 @@ def _worker_download_models(
         return {"ok": True, "completed": []}
     if not targets:
         raise RuntimeError("未选择有效的模型项")
+    if any(item["id"] in LOCAL_IMAGE_DITS for item in targets):
+        raise RuntimeError("ROCm 图像底座仅支持关联本地模型目录。")
     tasks.log(f"▶ 当前模型下载路由：{route_label}")
     ensure_sdks_fn(route)
 
@@ -801,6 +865,9 @@ def _worker_download_models(
             tasks.set_download_item(item["id"], state="installed")
             completed.append(item["filename"])
             continue
+        elif final_dst.is_file() and rocm:
+            tasks.set_download_item(item["id"], state="failed")
+            raise RuntimeError(f"保留现有文件 {item['filename']}，请检查权重或选择其他目录。")
         elif final_dst.is_file():
             tasks.log(f"[{idx}/{total}] ⚠ 检测到不完整残缺文件，将重新下载：{item['filename']}")
 
@@ -832,7 +899,7 @@ def _worker_download_models(
                     if is_valid_fn(cand_in_stage, item["category"], gpu_cc=gpu_cc):
                         if tasks.cancel_flag:
                             raise RuntimeError("下载任务已取消")
-                        os.replace(cand_in_stage, final_dst)
+                        publish_fn(cand_in_stage, final_dst, rocm)
                         downloaded_ok = True
                 if not downloaded_ok and route == "auto":
                     tasks.set_download_item(item["id"], state="downloading")
@@ -862,7 +929,7 @@ def _worker_download_models(
                         if is_valid_fn(staged_file, item["category"], gpu_cc=gpu_cc):
                             if tasks.cancel_flag:
                                 raise RuntimeError("下载任务已取消")
-                            os.replace(staged_file, final_dst)
+                            publish_fn(staged_file, final_dst, rocm)
                         else:
                             tasks.set_download_item(item["id"], state="downloading")
                             continue
@@ -1566,6 +1633,11 @@ def setup_newbie_service(req: NewbieSetupReq) -> dict[str, Any]:
 
 def save_settings_service(req: SettingsReq) -> dict[str, Any]:
     cfg = app_attr("load_config", load_config)()
+    session_keys = ("models_dir", "extra_models_dirs", "gpu_device", "rocm_resident", "ram_budget_mode",
+                    "ram_budget_custom_gb", "comfyui_fallback", "vram_budget_mode", "vram_budget_custom_gb", "vram_policy")
+    previous = [cfg.get(k) for k in session_keys]
+    if req.rocm_resident is not None:
+        cfg["rocm_resident"] = bool(req.rocm_resident)
     inv_caches = app_attr("_invalidate_gpu_caches", _invalidate_gpu_caches)
     get_doc_fn = app_attr("get_cached_doctor", get_cached_doctor)
     presets_fn = app_attr("compute_vram_budget_presets", compute_vram_budget_presets)
@@ -1741,6 +1813,10 @@ def save_settings_service(req: SettingsReq) -> dict[str, Any]:
     if cfg.get("mcp_lan_enabled") and not str(cfg.get("mcp_lan_token") or "").strip():
         cfg["mcp_lan_token"] = generate_mcp_token()
     app_attr("save_config", save_config)(cfg)
+    if previous != [cfg.get(k) for k in session_keys]:
+        session = app_attr("IMAGE_SESSION", None)
+        if session is not None:
+            session.release(after_task=True)
     mcp_res = (
         app_attr("_sync_mcp_server_from_config", _sync_mcp_server_from_config)(cfg)
         if mcp_touched
@@ -1908,6 +1984,8 @@ def restart_studio_update_service() -> dict[str, Any]:
 
 
 def start_download_models_service(req: DownloadReq) -> dict[str, Any]:
+    if LOCAL_IMAGE_DITS.intersection(req.model_ids):
+        raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
     cfg = app_attr("load_config", load_config)()
     if not cfg.get("models_dir"):
         raise HTTPException(status_code=400, detail="请先完成模型存放目录设置")
@@ -1949,6 +2027,34 @@ def start_download_bundle_service(req: DownloadBundleReq) -> dict[str, Any]:
     else:
         dl_source = _normalize_model_download_source(cfg.get("model_download_source"))
     models_dir = Path(raw)
+    doc = app_attr("run_tela_doctor", run_tela_doctor)(str(models_dir))
+    gpu_cc = doc.get("gpu_cc", 0)
+    prec = req.precision
+    if prec == "auto":
+        prec = doc.get("recommended_precision", "int4")
+
+    rocm = doc.get("backend") == "rocm"
+    if rocm:
+        formats_fn = app_attr("_rocm_image_formats", _rocm_image_formats)
+        if set(req.playstyles) != {"image"} or prec not in formats_fn(doc.get("capabilities") or {}):
+            raise HTTPException(status_code=400, detail="当前 ROCm 引擎仅支持 H3 Image W4A8 或 INT8 图像组合。")
+    try:
+        target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc, rocm=rocm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    scan = app_attr("scan_models_directory", scan_models_directory)(
+        models_dir,
+        gpu_cc=gpu_cc,
+        extra_roots=app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc),
+        tela_version=str(doc.get("tela_version") or ""),
+    )
+    installed_map = {c["id"]: c["installed"] for c in scan["catalog"]}
+    missing_ids = [mid for mid in target_ids if not installed_map.get(mid, False)]
+    local_ids = [mid for mid in missing_ids if mid in LOCAL_IMAGE_DITS]
+    missing_ids = [mid for mid in missing_ids if mid not in local_ids]
+    if local_ids and not missing_ids:
+        raise HTTPException(status_code=400, detail="请关联本地 ROCm H3 Image 底座目录。")
+
     try:
         for sub in ("diffusion_models", "text_encoders", "vae", "loras"):
             (models_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -1960,22 +2066,6 @@ def start_download_bundle_service(req: DownloadBundleReq) -> dict[str, Any]:
     cfg["models_dir"] = str(models_dir)
     cfg["model_download_source"] = dl_source
     app_attr("save_config", save_config)(cfg)
-
-    doc = app_attr("run_tela_doctor", run_tela_doctor)(str(models_dir))
-    gpu_cc = doc.get("gpu_cc", 0)
-    prec = req.precision
-    if prec == "auto":
-        prec = doc.get("recommended_precision", "int4")
-
-    target_ids = build_bundle_model_ids(prec, req.playstyles, gpu_cc=gpu_cc)
-    scan = app_attr("scan_models_directory", scan_models_directory)(
-        models_dir,
-        gpu_cc=gpu_cc,
-        extra_roots=app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc),
-        tela_version=str(doc.get("tela_version") or ""),
-    )
-    installed_map = {c["id"]: c["installed"] for c in scan["catalog"]}
-    missing_ids = [mid for mid in target_ids if not installed_map.get(mid, False)]
 
     tasks = app_attr("TASKS", None)
     tasks.start_task(
@@ -1993,6 +2083,7 @@ def start_download_bundle_service(req: DownloadBundleReq) -> dict[str, Any]:
         "precision": prec,
         "queued_models": len(missing_ids),
         "model_ids": missing_ids,
+        "local_model_ids": local_ids,
         "download_source": dl_source,
     }
 
@@ -2083,6 +2174,9 @@ __all__ = [
     "_is_valid_downloaded_model",
     "_local_ai_search_roots",
     "_pip_install_with_pypi_fallback",
+    "LOCAL_IMAGE_DITS",
+    "_evaluate_tela_compatibility",
+    "_publish_download",
     "_schedule_server_exit",
     "_sync_mcp_server_from_config",
     "_try_borrow_ffmpeg_from_paths",

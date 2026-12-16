@@ -80,6 +80,24 @@ def api_hw() -> dict[str, Any]:
     return get_hw_telemetry()
 
 
+@router.get("/api/rocm/session")
+def api_rocm_session() -> dict[str, Any]:
+    session = app_attr("IMAGE_SESSION", None)
+    if session is None:
+        raise HTTPException(status_code=503, detail="ROCm 常驻会话未初始化")
+    return session.status()
+
+
+@router.post("/api/rocm/session/free")
+def api_rocm_free() -> dict[str, Any]:
+    session = app_attr("IMAGE_SESSION", None)
+    if session is None:
+        raise HTTPException(status_code=503, detail="ROCm 常驻会话未初始化")
+    if not session.release():
+        raise HTTPException(status_code=409, detail="请等待当前图像任务完成或先取消任务。")
+    return session.status()
+
+
 @router.post("/api/video/detect-cuts")
 def api_video_detect_cuts(req: DetectCutsReq) -> dict[str, Any]:
     return detect_video_cuts_service(req)
@@ -374,6 +392,8 @@ __all__ = [
     "api_parse_comfy_recipe",
     "api_preview_cmd",
     "api_record_temp_prompt",
+    "api_rocm_free",
+    "api_rocm_session",
     "api_save_prompt",
     "api_save_recipe",
     "api_status",

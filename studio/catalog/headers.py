@@ -181,6 +181,10 @@ def inspect_safetensors_header(
     has_audio_proj = any("audio_proj" in k or "audio_out" in k for k in keys)
     pdd_steps = int(meta.get("pdd_steps") or 0) if str(meta.get("pdd_steps", "")).isdigit() else 0
 
+    info["rocm_video_int4"] = has_audio_proj and any(
+        all(f"{root}blocks.0.attn.qkv_proj.{field}" in header for field in
+            ("q_weight", "w_scale", "smooth_scale", "lora_down", "lora_up"))
+        for root in ("", "model.diffusion_model.", "diffusion_model."))
     info["has_adaln_table"] = has_adaln_table
     info["is_pdd_image"] = (pdd_steps > 1 and not has_audio_proj) or ("image" in name_low and not has_audio_proj)
 
@@ -189,7 +193,9 @@ def inspect_safetensors_header(
         precision = "fp8"
     elif "nvfp4" in name_low or has_nvfp4_scales:
         precision = "nvfp4"
-    elif "int4" in name_low or "w4a4" in name_low or "w4a8" in name_low or has_int4_qweight:
+    elif "w4a8" in name_low:
+        precision = "w4a8"
+    elif "int4" in name_low or "w4a4" in name_low or has_int4_qweight:
         precision = "int4"
     elif "int8" in name_low or "convrot" in name_low:
         precision = "int8"
@@ -217,8 +223,8 @@ def inspect_safetensors_header(
         info["reason"] = f"Blackwell RTX 50 系专属 (sm_120+)，当前显卡 (sm_{gpu_cc}) 无法运行，请用 INT4 或 INT8"
         return info
 
-    if precision not in ("nvfp4", "int4", "int8", "bf16"):
-        info["reason"] = "未知量化格式，Tela 仅支持 NVFP4 / INT4 / INT8 / BF16"
+    if precision not in ("nvfp4", "int4", "w4a8", "int8", "bf16"):
+        info["reason"] = "未知量化格式，Tela 仅支持 NVFP4 / INT4 / W4A8 / INT8 / BF16"
         return info
 
     info["is_tela_compatible"] = True

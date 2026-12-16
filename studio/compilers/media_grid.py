@@ -625,7 +625,9 @@ def infer_ckpt_precision(ckpt: str) -> str:
     low = (ckpt or "").lower()
     if "nvfp4" in low:
         return "nvfp4"
-    if "int4" in low or "w4a4" in low or "w4a8" in low:
+    if "w4a8" in low:
+        return "w4a8"
+    if "int4" in low or "w4a4" in low:
         return "int4"
     if "bf16" in low:
         return "bf16"

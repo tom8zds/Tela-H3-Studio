@@ -40,7 +40,9 @@ from studio.compilers.pipelines import (
     compile_upscale_plan,
     compile_video_plan,
 )
-from studio.compilers.solver_guards import _plan_readiness, compute_vram_budget_presets
+from studio.compilers.rocm_pipelines import _rocm_image_status
+from studio import rocm_memory
+from studio.compilers.solver_guards import _add_conflict, _plan_readiness, compute_vram_budget_presets
 from studio.compilers.specs_features import _compute_pipeline_stage_sizes
 from studio.core.config_store import _fallback_model_roots, load_config
 from studio.core.context import (
@@ -59,12 +61,15 @@ from studio.core.config_store import _atomic_write_json
 from studio.core.hardware_doctor import (
     _DOCTOR_CACHE,
     _DOCTOR_CACHE_LOCK,
+    _engine_backend,
     _find_nvidia_smi,
     check_cuda_runtime_details,
+    enumerate_gpus,
     enumerate_nvidia_gpus,
     find_tool,
     get_active_gpu_device,
     get_host_memory_info,
+    inspect_gpu_driver,
     inspect_nvidia_driver,
     list_windows_drives,
     probe_ffmpeg_capabilities,
@@ -98,7 +103,8 @@ from studio.task_queue import extract_video_last_frame, outputs_url, resolve_out
 # ==============================================================================
 _HW_LOCK = threading.Lock()
 _CPU_LAST: dict[str, tuple[int, int, int]] = {}
-_GPU_LIVE_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_GPU_LIVE_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
+_AMD_GPU_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _LAST_RUN: dict[str, Any] = {}
 
 
@@ -137,14 +143,74 @@ def _cpu_percent() -> float:
     return 0.0
 
 
+def _probe_amd_gpu() -> dict[str, Any] | None:
+    """Reads the AMD adapter name and real VRAM size from the Windows display-class registry.
+
+    ROCm hosts have no nvidia-smi, and Win32_VideoController.AdapterRAM saturates at 4 GiB
+    on 16 GiB cards. The display class key carries DriverDesc plus HardwareInformation.
+    qwMemorySize in bytes, so this needs no subprocess and never blocks the 3 s poll.
+    """
+    if os.name != "nt":
+        return None
+    now = time.monotonic()
+    cache = app_attr("_AMD_GPU_CACHE", _AMD_GPU_CACHE)
+    cached = cache.get("data")
+    if cached and (now - float(cache.get("ts") or 0.0)) < 30.0:
+        return dict(cached)
+    try:
+        import winreg
+    except Exception:
+        return None
+    base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    best: dict[str, Any] | None = None
+    best_bytes = 0
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+            for i in range(16):
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                if not (len(sub) == 4 and sub.isdigit()):
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        desc = str(winreg.QueryValueEx(k, "DriverDesc")[0] or "")
+                        prov = str(winreg.QueryValueEx(k, "ProviderName")[0] or "")
+                        try:
+                            qw = int(winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")[0] or 0)
+                        except OSError:
+                            qw = 0
+                except OSError:
+                    continue
+                low = f"{prov} {desc}".lower()
+                if not any(tag in low for tag in ("advanced micro devices", "ati technologies", "radeon", "amd")):
+                    continue
+                if qw > best_bytes:
+                    best_bytes = qw
+                    best = {"name": desc, "mem_total_gb": round(qw / 1073741824.0, 1)}
+    except OSError:
+        return None
+    cache.update({"ts": now, "data": best})
+    return dict(best) if best else None
+
+
 def _gpu_live(device: int = 0) -> dict[str, Any]:
     """Queries live GPU utilization/VRAM/temperature with a 1-second per-device cache."""
     dev = max(0, int(device or 0))
     now = time.monotonic()
     hw_lock = app_attr("_HW_LOCK", _HW_LOCK)
     gpu_cache = app_attr("_GPU_LIVE_CACHE", _GPU_LIVE_CACHE)
+    doc_lock = app_attr("_DOCTOR_CACHE_LOCK", _DOCTOR_CACHE_LOCK)
+    doc_cache = app_attr("_DOCTOR_CACHE", _DOCTOR_CACHE)
+    with doc_lock:
+        doctor = doc_cache.get("data") or {}
+    rocm = doctor.get("backend") == "rocm"
+    cards = (doctor.get("gpus") or []) if rocm else []
+    card = next((g for g in cards if g.get("index") == dev), None)
+    cache_key = (dev, rocm, (card or {}).get("adapter_luid"), (card or {}).get("name"), len(cards))
     with hw_lock:
-        cached = gpu_cache.get(dev)
+        cached = gpu_cache.get(cache_key)
         if cached and (now - cached[0]) < 1.0:
             return dict(cached[1])
     out: dict[str, Any] = {
@@ -157,6 +223,15 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
         "power": None,
         "power_limit": None,
     }
+    if rocm:
+        # Only the capacity is static. Do not pass doctor's stale free-memory
+        # snapshot off as live WDDM telemetry or query an unrelated NVIDIA GPU.
+        if card:
+            out.update(ok=True, vendor="amd", name=card["name"], mem_total_gb=card["vram_total_gb"], mem_shared_gb=None)
+            out.update(rocm_memory.live(card.get("adapter_luid") or "", len(cards) == 1))
+        with hw_lock:
+            gpu_cache[cache_key] = (now, dict(out))
+        return out
     smi = app_attr("_find_nvidia_smi", _find_nvidia_smi)()
     sub_mod = app_attr("subprocess", subprocess)
     os_mod = app_attr("os", os)
@@ -200,8 +275,17 @@ def _gpu_live(device: int = 0) -> dict[str, Any]:
                 })
         except Exception:
             pass
+    if not out["ok"]:
+        amd = app_attr("_probe_amd_gpu", _probe_amd_gpu)()
+        if amd:
+            out.update({
+                "ok": True,
+                "vendor": "amd",
+                "name": amd["name"],
+                "mem_total_gb": amd["mem_total_gb"],
+            })
     with hw_lock:
-        gpu_cache[dev] = (now, dict(out))
+        gpu_cache[cache_key] = (now, dict(out))
     return out
 
 
@@ -315,6 +399,17 @@ def _run_fingerprint(cfg: dict[str, Any]) -> dict[str, Any]:
 def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
     raw = dict(req.params or {})
     task_kind = (req.task or "video").strip().lower()
+    if doc.get("backend") == "rocm" and task_kind in ("video", "swap", "upscale"):
+        if not (doc.get("capabilities") or {}).get(task_kind):
+            if task_kind == "swap":
+                detail = "当前 ROCm 引擎不支持视频换人工作流（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。"
+            else:
+                detail = f"当前 ROCm 引擎不支持 {task_kind} 工作流。"
+            conflicts = []
+            _add_conflict(conflicts, cid="rocm_workflow_missing", layer="L0", severity="error", hard=True, message=detail)
+            return {"ok": False, "has_errors": True, "has_hard_errors": True, "has_warnings": False,
+                    "cmd_display": "", "effective": {}, "vram_plan": {}, "conflicts": conflicts,
+                    "model_conflicts": [], "readiness": {"ready": False, "reasons": [detail]}}
     if task_kind == "video":
         raw.setdefault("prompt", "")
         vreq = VideoGenReq(**{k: v for k, v in raw.items() if k in VideoGenReq.model_fields})
@@ -343,9 +438,15 @@ def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str,
 # ==============================================================================
 # Safe ASCII Staging Dir, Upload Deduplication & Storage Cleaner
 # ==============================================================================
+_NATIVE_PATH_CLS = type(Path("."))
+
+
 def _safe_tela_io_dir() -> Path:
     """Returns an ASCII-safe temp/cache folder for CLI args passed to tela.exe on Windows."""
-    out_dir = Path(app_attr("OUTPUT_DIR", OUTPUT_DIR))
+    p_cls = app_attr("Path", _NATIVE_PATH_CLS)
+    if p_cls is Path:
+        p_cls = _NATIVE_PATH_CLS
+    out_dir = p_cls(app_attr("OUTPUT_DIR", OUTPUT_DIR))
     os_mod = app_attr("os", os)
     short_fn = app_attr("_win_short_path", _win_short_path)
     cache_dir = out_dir / "cache"
@@ -354,17 +455,17 @@ def _safe_tela_io_dir() -> Path:
         return cache_dir
     short_cache = short_fn(str(cache_dir))
     if short_cache and short_cache.isascii():
-        return Path(short_cache)
+        return p_cls(short_cache)
     for cand in (
-        Path(tempfile.gettempdir()) / "tela_studio_io",
-        Path(os_mod.environ.get("ProgramData", r"C:\ProgramData")) / "tela_studio_io",
-        Path(cache_dir.drive + "\\tela_studio_io") if cache_dir.drive else Path(r"C:\tela_studio_io"),
+        p_cls(tempfile.gettempdir()) / "tela_studio_io",
+        p_cls(os_mod.environ.get("ProgramData", r"C:\ProgramData")) / "tela_studio_io",
+        p_cls(cache_dir.drive + "\\tela_studio_io") if cache_dir.drive else p_cls(r"C:\tela_studio_io"),
     ):
         cand_short = short_fn(str(cand)) if not str(cand).isascii() else str(cand)
         if cand_short and cand_short.isascii():
             try:
-                Path(cand_short).mkdir(parents=True, exist_ok=True)
-                return Path(cand_short)
+                p_cls(cand_short).mkdir(parents=True, exist_ok=True)
+                return p_cls(cand_short)
             except OSError:
                 continue
     return cache_dir
@@ -1106,9 +1207,11 @@ def get_hw_telemetry() -> dict[str, Any]:
     ram_used = round(max(0.0, ram_tot - ram_avail), 1)
     ram_pct = round(ram_used * 100.0 / ram_tot, 1) if ram_tot > 0 else 0.0
     tasks = app_attr("TASKS", None)
+    image_session = app_attr("IMAGE_SESSION", None)
     return {
         "ok": True,
         "gpu": gpu,
+        "rocm_session": image_session.status() if image_session is not None else {},
         "cpu": {"pct": cpu_pct},
         "ram": {"used_gb": ram_used, "total_gb": ram_tot, "pct": ram_pct},
         "task": {
@@ -1161,13 +1264,24 @@ def get_studio_status() -> dict[str, Any]:
     cfg = app_attr("load_config", load_config)()
     models_path = Path(cfg["models_dir"]) if cfg.get("models_dir") else None
     cuda_info = app_attr("check_cuda_runtime_details", check_cuda_runtime_details)()
-    gpus = app_attr("enumerate_nvidia_gpus", enumerate_nvidia_gpus)()
+    gpus = app_attr("enumerate_gpus", enumerate_gpus)()
     active_dev = app_attr("get_active_gpu_device", get_active_gpu_device)(cfg, gpus=gpus)
-    drv_info = app_attr("inspect_nvidia_driver", inspect_nvidia_driver)(device=active_dev)
+    driver_fn = app_attr("inspect_gpu_driver", inspect_gpu_driver)
+    drv_info = driver_fn(device=active_dev)
     ffmpeg_caps = app_attr("probe_ffmpeg_capabilities", probe_ffmpeg_capabilities)()
     ffmpeg_path = ffmpeg_caps["ffmpeg_path"]
     ffprobe_path = ffmpeg_caps["ffprobe_path"]
     doctor = app_attr("run_tela_doctor", run_tela_doctor)(cfg.get("models_dir", ""), device=active_dev)
+    if doctor.get("backend") == "rocm":
+        gpus = doctor.get("gpus", [])
+        active_dev = int(doctor.get("gpu_device", active_dev))
+        drv_info = {"has_gpu": bool(gpus), "gpu_count": len(gpus), "gpu_name": doctor.get("gpu_name"),
+                    "vram_total_gb": doctor.get("vram_total_gb"), "driver_ok": bool(gpus),
+                    "message": "ROCm / HIP", "driver_warn": ""}
+        cuda_info = {"ok": False, "toolkit": "", "missing_dlls": []}
+    else:
+        cuda_info = app_attr("check_cuda_runtime_details", check_cuda_runtime_details)()
+        drv_info = driver_fn(device=active_dev)
     fb_roots_fn = app_attr("_fallback_model_roots", _fallback_model_roots)
     scan_fn = app_attr("scan_models_directory", scan_models_directory)
     scan = scan_fn(
@@ -1176,6 +1290,29 @@ def get_studio_status() -> dict[str, Any]:
         extra_roots=fb_roots_fn(cfg, doctor),
         tela_version=str(doctor.get("tela_version") or ""),
     )
+    if doctor.get("backend") == "rocm":
+        app_attr("_rocm_image_status", _rocm_image_status)(
+            scan, doctor.get("capabilities") or {}, gpu_arch=str(doctor.get("gpu_arch") or "")
+        )
+        if not ffmpeg_path or not ffprobe_path:
+            scan["ready_for_video"] = False
+            scan["ready_for_swap"] = False
+            scan["swap_ready_engines"] = []
+            for _st in (scan.get("swap_engine_status") or {}).values():
+                if _st.get("ready"):
+                    _st["ready"] = False
+                    if "ffmpeg" not in _st.get("missing", []):
+                        _st.setdefault("missing", []).append("ffmpeg")
+        if doctor.get("hip_device_ok") is False:
+            scan["ready_for_image"] = False
+            scan["ready_for_video"] = False
+            scan["ready_for_swap"] = False
+            scan["swap_ready_engines"] = []
+            for _st in (scan.get("swap_engine_status") or {}).values():
+                if _st.get("ready"):
+                    _st["ready"] = False
+                    if "hip_device" not in _st.get("missing", []):
+                        _st.setdefault("missing", []).append("hip_device")
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)
@@ -1210,6 +1347,7 @@ def get_studio_status() -> dict[str, Any]:
             )
     # Never leak API key plaintext unnecessarily while indicating configured status
     safe_cfg = dict(cfg)
+    safe_cfg["rocm_resident"] = bool(safe_cfg.get("rocm_resident", True))
     safe_cfg["gpu_device"] = active_dev
     safe_cfg["has_llm_key"] = bool((cfg.get("llm_api_key") or "").strip())
     safe_cfg["llm_api_key"] = ""
@@ -1251,13 +1389,15 @@ def get_studio_status() -> dict[str, Any]:
             "commit_avail_gb": doctor["commit_avail_gb"],
             "pagefile_gb": doctor["pagefile_gb"],
             "tela_exe_ok": tela_exe.is_file(),
+            "backend": app_attr("_engine_backend", _engine_backend)(),
+            "vendor": "amd" if app_attr("_engine_backend", _engine_backend)() == "rocm" else "nvidia",
             "cublas_ok": cuda_info["ok"],
             "cuda_toolkit": cuda_info.get("toolkit", "cu12"),
             "cuda_missing_dlls": cuda_info["missing_dlls"],
             "driver": drv_info,
             "gpus": gpus,
             "active_gpu_device": active_dev,
-            "cuda_visible_devices": os_mod.environ.get("CUDA_VISIBLE_DEVICES", "").strip(),
+            "cuda_visible_devices": doctor.get("cuda_visible_devices", ""),
             "ffmpeg_ok": bool(ffmpeg_caps["ok"]),
             "ffmpeg_path": ffmpeg_path,
             "ffprobe_path": ffprobe_path,
@@ -1267,6 +1407,8 @@ def get_studio_status() -> dict[str, Any]:
             "ffmpeg_needs_upgrade": ffmpeg_caps["needs_upgrade"],
             "ffmpeg_has_libx264": ffmpeg_caps["has_libx264"],
             "doctor": doctor,
+            "rocm_session": (app_attr("IMAGE_SESSION", None).status()
+                             if app_attr("IMAGE_SESSION", None) is not None else {}),
             "vram_presets": app_attr("compute_vram_budget_presets", compute_vram_budget_presets)(
                 float(doctor.get("vram_total_gb") or 0.0),
                 float(doctor.get("vram_free_gb") or 0.0),
@@ -1884,6 +2026,7 @@ def concat_storyboard_service(req: StoryboardConcatReq) -> dict[str, Any]:
 
 
 __all__ = [
+    "_AMD_GPU_CACHE",
     "_CPU_LAST",
     "_GALLERY_STARS_LOCK",
     "_GPU_LIVE_CACHE",
@@ -1910,6 +2053,7 @@ __all__ = [
     "_load_last_run_from_meta",
     "_load_upload_hash_index",
     "_preview_render_plan",
+    "_probe_amd_gpu",
     "_prune_thumb_cache_if_needed",
     "_record_last_run",
     "_resolve_actual_output_size",

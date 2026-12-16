@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import atexit
 import datetime
 import json
 import os
@@ -40,6 +41,22 @@ from studio.compilers.pipelines import (
     compile_video_plan,
     resolve_image_render_size,
 )
+from studio.compilers.rocm_pipelines import (
+    ROCM_SWAP_CLI,
+    ROCM_SWAP_ENGINE_SPECS,
+    ROCM_SWAP_MAX_GRID_FRAMES,
+    ROCM_SWAP_MIN_FRAMES,
+    _ROCM_PIKA_NAME,
+    _rocm_output_size,
+    _rocm_swap_engine_spec,
+    _rocm_swap_env,
+    _rocm_swap_frames,
+    _rocm_swap_max_output_frames,
+    _rocm_swap_timing,
+    _rocm_video_env,
+    _rocm_video_frames,
+)
+from studio import rocm_session
 from studio.compilers.specs_features import (
     _format_ref_spec_with_modifiers,
     _normalize_shots_payload,
@@ -47,7 +64,7 @@ from studio.compilers.specs_features import (
     _parse_refmod_entries,
 )
 from studio.core.config_store import _fallback_model_roots, _tela_runtime_env, load_config
-from studio.core.context import OUTPUT_DIR, app_attr
+from studio.core.context import BIN_DIR, OUTPUT_DIR, ROOT_DIR, app_attr
 from studio.core.hardware_doctor import _win_short_path, find_tool, get_cached_doctor, run_tela_doctor
 from studio.core.integrity_guard import enforce_task_integrity_or_raise
 from studio.model_registry import scan_models_directory
@@ -72,15 +89,30 @@ from studio.services.media_gallery import (
     _write_output_meta,
 )
 from studio.task_queue import expand_batch_seeds, outputs_url, resolve_out_path
+from studio.runtime import TelaHudParser
+
+_NATIVE_PATH_CLS = type(Path("."))
+
+
+def _path_cls():
+    cls = app_attr("Path", _NATIVE_PATH_CLS)
+    return _NATIVE_PATH_CLS if cls is Path else cls
+
+
+def _native_path(value=""):
+    return _path_cls()(value)
+
+
+IMAGE_SESSION = rocm_session.ImageSession()
+atexit.register(IMAGE_SESSION.shutdown)
 
 
 # ==============================================================================
 # Windows UTF-8 Prompt Staging & Non-ASCII Path Protection
 # ==============================================================================
 def _prepare_render_out_path(out_path: Path) -> tuple[Path, bool]:
-    """Stages -o to an ASCII temp filename on Windows when out_path contains non-ASCII characters."""
-    os_mod = app_attr("os", os)
-    if os_mod.name != "nt" or str(out_path).isascii():
+    """Stages -o to an ASCII temp filename when out_path contains non-ASCII characters."""
+    if str(out_path).isascii():
         return out_path, False
     stage_dir = app_attr("_safe_tela_io_dir", _safe_tela_io_dir)()
     ext = out_path.suffix or ".mp4"
@@ -126,7 +158,7 @@ def _stage_tela_input_path(raw_path: str, staged_files: list[Path], prefix: str 
     short_p = app_attr("_win_short_path", _win_short_path)(val)
     if short_p and short_p.isascii():
         return short_p
-    src = Path(val)
+    src = _native_path(val)
     if not src.is_file():
         return raw_path
     ext = re.sub(r"[^a-zA-Z0-9.]", "", src.suffix) or ".bin"
@@ -210,7 +242,7 @@ def _stage_tela_cmd_for_windows(cmd: list[str]) -> tuple[list[str], list[Path]]:
     os_mod = app_attr("os", os)
     if os_mod.name != "nt" or not cmd:
         return list(cmd), []
-    exe_name = Path(str(cmd[0])).name.lower()
+    exe_name = _native_path(str(cmd[0])).name.lower()
     if exe_name not in ("tela.exe", "tela"):
         return list(cmd), []
 
@@ -234,8 +266,14 @@ def _stage_tela_cmd_for_windows(cmd: list[str]) -> tuple[list[str], list[Path]]:
             if val and not val.isascii():
                 out[i + 1] = short_fn(val) or val
             i += 2
-        elif flag in ("-i", "--input", "--first-frame", "--last-frame", "--canvas", "--in", "--dub", "--from", "--plato-key"):
+        elif flag in ("-i", "--input", "--first-frame", "--last-frame", "--canvas", "--in", "--dub", "--from", "--plato-key", "--guide"):
             out[i + 1] = stage_in(val, staged_files, prefix="in")
+            i += 2
+        elif flag in ("--checkpoint", "--text-encoder", "--video-vae", "--audio-vae",
+                      "--tokenizer", "--ffmpeg", "--ffprobe"):
+            # Never copy multi-GB weights: prefer a zero-copy Windows short path.
+            if val and not val.isascii():
+                out[i + 1] = short_fn(val) or val
             i += 2
         elif flag == "--extend":
             out[i + 1] = stage_colon(val, staged_files, prefix="ext")
@@ -548,25 +586,35 @@ def _execute_planned_tela_cmds(
     *,
     stage1_log: str = "",
     stage2_log: str = "",
+    video_profile: dict[str, Any] | None = None,
+    rocm_video_env: dict[str, str] | None = None,
 ) -> int:
     """Execute 1-stage or 2-stage (`post_upscale_cmd`) Tela commands and finalize staged output."""
     _enforce_worker_integrity()
     tasks = app_attr("TASKS", None)
     runtime_env = app_attr("_tela_runtime_env", _tela_runtime_env)(cfg)
+    if rocm_video_env:
+        runtime_env.update(rocm_video_env)
     post_upscale_cmd = plan.get("post_upscale_cmd") or []
     stage2_tmp_p = Path(plan["stage2_tmp_path"]) if (post_upscale_cmd and plan.get("stage2_tmp_path")) else None
     rc = -1
+
+    def _run(cmd: list[str]) -> int:
+        if video_profile is not None:
+            return tasks.run_cmd(cmd, env=runtime_env, capture_tela_hud=True, video_profile=video_profile)
+        return tasks.run_cmd(cmd, env=runtime_env, capture_tela_hud=True)
+
     try:
         if post_upscale_cmd and stage2_tmp_p is not None:
             if stage1_log and tasks is not None:
                 tasks.log(stage1_log)
-            rc = tasks.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
+            rc = _run(plan["cmd"])
             if rc == 0 and stage2_tmp_p.is_file():
                 if stage2_log and tasks is not None:
                     tasks.log(stage2_log)
-                rc = tasks.run_cmd(post_upscale_cmd, env=runtime_env, capture_tela_hud=True)
+                rc = _run(post_upscale_cmd)
         else:
-            rc = tasks.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
+            rc = _run(plan["cmd"])
         if rc == 0:
             _finalize_render_out_path(tela_out_path, out_path, is_staged)
     finally:
@@ -589,7 +637,10 @@ def _worker_gen_image(
     _enforce_worker_integrity()
     doc = app_attr("_refresh_doc_if_queued_stale", _refresh_doc_if_queued_stale)(cfg, doc)
     run_req, actual_seed, orig_seed = _prepare_worker_seed(req, requested_seed)
-    size, _, _ = app_attr("resolve_image_render_size", resolve_image_render_size)(run_req)
+    if doc.get("backend") == "rocm":
+        size = app_attr("resolve_image_size", resolve_image_size)(run_req.aspect, run_req.megapixels, run_req.size)
+    else:
+        size, _, _ = app_attr("resolve_image_render_size", resolve_image_render_size)(run_req)
     ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
     auto_name = f"img_{ts}_{size}.png"
     out_path, out_rel, out_url = _resolve_worker_output_target("images", req.out_name, auto_name, ".png")
@@ -635,7 +686,9 @@ def _worker_gen_image(
     final_lora = eff["lora"]
     is_h3_img = "image" in final_ckpt.lower()
     if tasks is not None:
-        if is_h3_img:
+        if is_h3_img and eff.get("image_submode") == "inpaint":
+            tasks.log(f"执行 H3 Image 局部重绘 ({size}, 底座: {final_ckpt}, denoise={req.denoise:g}) ...")
+        elif is_h3_img:
             tasks.log(f"执行超清生图 ({size}, 命中原生 H3-Image 底座: {final_ckpt}, 参考图={len(refs)}) ...")
         elif (req.image_submode or "standard").strip().lower() == "inpaint":
             tasks.log(f"执行静帧局部重绘 / FaceFix ({size}, 底座: {final_ckpt}, denoise={req.denoise:g}) ...")
@@ -643,7 +696,31 @@ def _worker_gen_image(
             tasks.log(f"执行超清生图 ({size}, 底座: {final_ckpt}, 参考图={len(refs)}) ...")
         tasks.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
 
-    rc = _execute_planned_tela_cmds(plan, cfg, tela_out_path, out_path, is_staged)
+    stats = None
+    image_session = app_attr("IMAGE_SESSION", None)
+    if eff.get("rocm_resident") and image_session is not None and tasks is not None:
+        # Rust reads UTF-8 paths directly. Keep model paths stable across requests.
+        tasks.log(f"[CMD] {plan['cmd_display']}")
+        parser_cls = app_attr("TelaHudParser", TelaHudParser)
+        parser = parser_cls(on_hud=tasks.update_hud, on_status=tasks.update_hud_status, on_log=tasks.log)
+        try:
+            stats = image_session.render(
+                tasks,
+                plan["cmd"],
+                Path(app_attr("BIN_DIR", BIN_DIR)),
+                app_attr("_tela_runtime_env", _tela_runtime_env)(cfg),
+                parser,
+            )
+            rc = 0
+            if rc == 0:
+                _finalize_render_out_path(tela_out_path, out_path, is_staged)
+        finally:
+            if is_staged:
+                tela_out_path.unlink(missing_ok=True)
+    else:
+        if image_session is not None:
+            image_session.release()
+        rc = _execute_planned_tela_cmds(plan, cfg, tela_out_path, out_path, is_staged)
     if rc != 0 or not out_path.is_file():
         err = tasks.last_tela_error() if tasks is not None else ""
         raise RuntimeError(f"生图失败：{err or '请点击上方日志查看详情'}")
@@ -690,6 +767,7 @@ def _worker_gen_image(
     el_sec_img, el_txt_img = app_attr("_current_task_elapsed", _current_task_elapsed)()
     app_attr("_write_output_meta", _write_output_meta)(out_path, {
         "kind": "image",
+        **({"rocm_session": stats} if stats is not None else {}),
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "elapsed_sec": el_sec_img,
         "elapsed_text": el_txt_img,
@@ -721,6 +799,7 @@ def _worker_gen_image(
     )
     return {
         "kind": "image",
+        **({"rocm_session": stats} if stats is not None else {}),
         "path": str(out_path),
         "url": out_url,
         "name": out_path.name,
@@ -742,8 +821,9 @@ def _worker_gen_video(
     doc = app_attr("_refresh_doc_if_queued_stale", _refresh_doc_if_queued_stale)(cfg, doc)
     run_req, actual_seed, orig_seed = _prepare_worker_seed(req, requested_seed)
 
-    target_size = resolve_video_size(req.aspect, req.mp, req.size)
-    frames = seconds_to_h3_frames(req.seconds)
+    is_rocm_video = doc.get("backend") == "rocm"
+    target_size = _rocm_output_size(req) if is_rocm_video else resolve_video_size(req.aspect, req.mp, req.size)
+    frames = _rocm_video_frames(req.seconds) if is_rocm_video else seconds_to_h3_frames(req.seconds)
     sec_tag = f"{req.seconds:g}"
     ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
     auto_name = f"vid_{ts}_{sec_tag}s_{target_size}.mp4"
@@ -831,6 +911,7 @@ def _worker_gen_video(
     ffmpeg_inp = find_fn("ffmpeg") if (not is_dub and submode == "inpaint" and canvas_p and Path(canvas_p).is_file() and _is_video_path(canvas_p)) else ""
     rc = -1
     eff: dict[str, Any] = {}
+    video_profile: dict[str, Any] = {}
     effective_ckpt = ""
     effective_lora = ""
     try:
@@ -971,6 +1052,12 @@ def _worker_gen_video(
             )
             tasks.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
 
+        rocm_env = None
+        if is_rocm_video:
+            # Host counters only. Do not enable the synchronizing TELA_BLOCK_TRACE.
+            rocm_env = _rocm_video_env(eff)
+            rocm_env["TELA_VIDEO_PROFILE"] = "1"
+            rocm_env["TELA_VIDEO_GPU_EVENTS"] = ""
         rc = _execute_planned_tela_cmds(
             plan,
             cfg,
@@ -979,6 +1066,8 @@ def _worker_gen_video(
             is_staged,
             stage1_log=f"▶ [阶段 1/2] 正在执行一采 + 潜空间二采 (SelfLift → {eff.get('stage2_size', '')}) ...",
             stage2_log=f"▶ [阶段 2/2] 二采完成（显存已释放），接力执行像素后处理超分 (→ {eff.get('final_size', '')}) ...",
+            video_profile=video_profile if is_rocm_video else None,
+            rocm_video_env=rocm_env,
         )
     finally:
         for sf in (*shot_staged_files, *inpaint_temp_files):
@@ -1019,7 +1108,7 @@ def _worker_gen_video(
         latent_scale=float(eff.get("latent_upscaler_scale") or 2.0),
     )
     meta_frames = int(eff.get("frames") or frames) if (submode == "inpaint" or is_dub) else frames
-    meta_seconds = float(req.seconds)
+    meta_seconds = frames / 24.0 if is_rocm_video else float(req.seconds)
     if submode == "inpaint" or is_dub:
         final_inp_meta = probe_fn(out_path)
         probed_f = int(final_inp_meta.get("nb_frames") or 0)
@@ -1033,6 +1122,20 @@ def _worker_gen_video(
         elif meta_frames > 0:
             meta_seconds = round(meta_frames / 24.0, 2)
     meta_extra: dict[str, Any] = {}
+    if is_rocm_video:
+        if video_profile:
+            meta_extra['rocm_video_profile'] = video_profile
+        meta_extra.update(padded_frames=eff["padded_frames"], audio_mode=eff["audio_arg"],
+                          steps=eff["steps"], shift=eff["shift"], fps=24,
+                          sampler=eff.get("sampler", "euler"), knots=eff.get("knots", ""),
+                          rocm_video_preset=eff.get('rocm_video_preset', ''),
+                          rocm_vae_ck=eff.get('rocm_vae_ck', False), rocm_lora_wmma=eff.get('rocm_lora_wmma', False),
+                          step_cache_alpha=eff.get('step_cache_alpha'),
+                          rocm_lightx_sol=eff.get("rocm_lightx_sol", False), attn_quant=eff.get("attn_quant", "auto"),
+                          step_cache=eff.get('step_cache', 'off'), step_cache_thresh=eff.get('step_cache_thresh'),
+                          lora_mode=eff.get('lora_mode', 'none'), lora_strength=eff.get('lora_strength'),
+                          rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0),
+                          reference_videos=eff.get("reference_videos", 0))
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
@@ -1093,9 +1196,11 @@ def _worker_gen_video(
         "rel": out_rel,
         "output_rel": out_rel,
         "size": actual_size,
-        "seconds": meta_seconds if (submode == "inpaint" or is_dub) else req.seconds,
+        "seconds": meta_seconds if (submode == "inpaint" or is_dub or is_rocm_video) else req.seconds,
         "seed": actual_seed,
     }
+    if video_profile:
+        res_vid['rocm_video_profile'] = video_profile
     if meta_extra.get("split_clips"):
         res_vid["split_clips"] = meta_extra["split_clips"]
     app_attr("_record_last_run", _record_last_run)(
@@ -1112,6 +1217,331 @@ def _worker_gen_video(
     return res_vid
 
 
+
+def _rocm_swap_prompt_text(req: SwapGenReq) -> str:
+    engine = (req.swap_engine or "ref2va").strip().lower()
+    custom_prompt = _unwrap_nested_swap_prompt(req.custom_prompt)
+    if custom_prompt.strip():
+        return custom_prompt.strip()
+    if engine == "viggle_edit":
+        return (req.role_desc or req.target_desc or "").strip()
+    if _is_complete_prompt(req.role_desc):
+        return req.role_desc.strip()
+    extra_count = 0
+    spec = _rocm_swap_engine_spec(engine)
+    if spec and spec.get("allow_extra_refs"):
+        max_extra = max(0, int(spec.get("max_refs") or 1) - 1)
+        extra_count = min(max_extra, sum(1 for p in (req.extra_ref_images or []) if str(p or "").strip()))
+    return _build_swap_prompt(
+        role_desc=req.role_desc,
+        target_desc=req.target_desc,
+        char_type=req.char_type,
+        prompt_style=req.prompt_style,
+        is_turnaround=req.is_turnaround,
+        keep_bg=req.keep_bg,
+        blur_mode="none",
+        keep_audio=True,
+        extra_count=extra_count,
+    )
+
+
+def _validate_rocm_swap_output(out_path: Path, target_size: str, frames: int) -> tuple[dict[str, Any], int, float]:
+    if not out_path.is_file() or out_path.stat().st_size <= 0:
+        raise RuntimeError("ROCm 换人渲染未生成有效输出文件。")
+    meta = app_attr("probe_media_file", probe_media_file)(out_path)
+    if not meta.get("probed"):
+        raise RuntimeError("无法核对 ROCm 换人输出视频（ffprobe 读取失败）。")
+    w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
+    if f"{w}x{h}" != target_size:
+        raise RuntimeError(f"ROCm 换人输出尺寸不符：期望 {target_size}，实际 {w}x{h}。")
+    out_frames = int(meta.get("nb_frames") or 0)
+    if out_frames <= 0 and float(meta.get("duration") or 0.0) > 0:
+        out_frames = int(round(float(meta["duration"]) * 24.0))
+    if out_frames != frames:
+        raise RuntimeError(f"ROCm 换人输出帧数不符：期望 {frames} 帧，实际 {out_frames} 帧。")
+    if not meta.get("has_audio"):
+        raise RuntimeError("ROCm 换人输出缺少原声音轨，已拒绝标记完成。")
+    dur = float(meta.get("duration") or 0.0) or (out_frames / 24.0)
+    return meta, out_frames, dur
+
+
+def _worker_gen_swap_rocm(
+    req: SwapGenReq,
+    cfg: dict[str, Any],
+    doc: dict[str, Any],
+    requested_seed: int | None = None,
+) -> dict[str, Any]:
+    """ROCm remake-swap worker: Ref2VA classic swap, Viggle Swap or Viggle Edit with original audio.
+
+    The engine receives the delivered frame count N while its guide input is
+    tail-padded to the 5+17k ceiling G; the comparison clip stays at N frames.
+    """
+    doc = app_attr("_refresh_doc_if_queued_stale", _refresh_doc_if_queued_stale)(cfg, doc)
+    tasks = app_attr("TASKS", None)
+    engine = (req.swap_engine or "ref2va").strip().lower()
+    engine_spec = _rocm_swap_engine_spec(engine) or ROCM_SWAP_ENGINE_SPECS["ref2va"]
+    raw_req_seed = int(req.seed if req.seed is not None else -1)
+    orig_seed = raw_req_seed if requested_seed is None else int(requested_seed)
+    actual_seed = app_attr("_resolve_runtime_seed", _resolve_runtime_seed)(raw_req_seed)
+    run_req = req.model_copy(update={"seed": actual_seed}) if actual_seed != raw_req_seed else req
+
+    ffmpeg = app_attr("find_tool", find_tool)("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("未检测到 FFmpeg，请先在顶部『模型管家』一键配置 FFmpeg。")
+    if not app_attr("find_tool", find_tool)("ffprobe"):
+        raise RuntimeError("未检测到 ffprobe，请先在顶部『模型管家』一键配置 FFmpeg。")
+
+    role_raw = (req.role_image or "").strip()
+    if not role_raw:
+        role_err = {
+            "viggle_swap": "请上传完整单张角色设定图（ROCm Viggle 换人仅支持单张角色参考图）。",
+            "ref2va": "请上传角色参考图（ROCm Ref2VA 经典换人）。",
+            "viggle_edit": "请上传编辑参考图（ROCm Viggle Edit 关键帧图像）。",
+        }.get(engine, "请上传角色参考图。")
+        raise RuntimeError(role_err)
+    role_p = Path(role_raw)
+    if not role_p.is_file():
+        raise RuntimeError(f"找不到角色参考图：{role_raw}")
+    guide_raw = (req.guide_video or "").strip()
+    if not guide_raw:
+        raise RuntimeError("请上传包含原声的引导视频。")
+    guide_p = Path(guide_raw)
+    if not guide_p.is_file():
+        raise RuntimeError(f"找不到原动作视频：{guide_p}")
+
+    source_meta: dict[str, Any] | None = None
+    try:
+        probed_src = app_attr("probe_media_file", probe_media_file)(guide_p)
+        if probed_src.get("probed"):
+            source_meta = probed_src
+    except Exception:
+        source_meta = None
+
+    ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
+    stem = f"swap_rocm_{ts}_{_rocm_swap_frames(run_req, source_meta)}f"
+    swap_root = Path(app_attr("OUTPUT_DIR", OUTPUT_DIR)) / "swaps"
+    out_path = resolve_out_path(swap_root, req.out_name, f"{stem}.mp4", ".mp4")
+    out_rel = out_path.resolve().relative_to(swap_root.resolve()).as_posix()
+    out_url = outputs_url(out_path, Path(app_attr("OUTPUT_DIR", OUTPUT_DIR))) or f"/outputs/swaps/{out_rel}"
+    orig_ref_path = out_path.with_name(f"{out_path.stem}_orig_ref.mp4")
+    orig_url = outputs_url(orig_ref_path, Path(app_attr("OUTPUT_DIR", OUTPUT_DIR)))
+
+    final_prompt = _rocm_swap_prompt_text(req)
+    pfile = app_attr("_write_utf8_prompt_file", _write_utf8_prompt_file)("swap", final_prompt)
+    prompt_arg = f"@{pfile}"
+
+    try:
+        pre_plan = app_attr("compile_swap_plan", compile_swap_plan)(
+            run_req, cfg, doc,
+            guide_input_path_str=str(guide_p),
+            out_path_str=str(out_path),
+            prompt_arg=prompt_arg,
+            is_preview=False,
+        )
+        app_attr("_raise_if_plan_blocked", _raise_if_plan_blocked)(pre_plan)
+    except BaseException:
+        pfile.unlink(missing_ok=True)
+        raise
+    for msg in pre_plan.get("timing_logs") or []:
+        tasks.log(msg)
+    eff_pre = pre_plan["effective"]
+    target_size = str(eff_pre["size"])
+    frames = int(eff_pre["frames"])
+    grid_frames = int(eff_pre.get("grid_frames") or _calc_h3_tail_pad_frames(frames)[0])
+    pad_frames = max(0, grid_frames - frames)
+    start_s = max(0.0, float(eff_pre.get("start_sec") or 0.0))
+    duration_mode = str(eff_pre.get("duration_mode") or "preview_5s")
+    explicit_frames = bool(eff_pre.get("frames_explicit"))
+    tw, th = [int(x) for x in target_size.split("x")]
+
+    guide_input_path: Path | None = None
+    tela_out_path, is_staged = _prepare_render_out_path(out_path)
+    try:
+        crop_fit = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},setsar=1"
+        in_time_args = ["-ss", f"{start_s:.3f}"] if start_s > 0 else []
+        cap_t = f"{(frames - 0.01) / 24.0:.6f}"
+        tasks.log(
+            f"第 1/2 步：FFmpeg 取前 {frames} 帧对齐 24fps 并无变形居中裁切到 {target_size}（保留原声音轨）..."
+        )
+        rc_ff = tasks.run_cmd([
+            ffmpeg, "-y", *in_time_args, "-i", str(guide_p),
+            "-r", "24", "-vf", crop_fit,
+            "-t", cap_t,
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-af", "apad",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
+            str(orig_ref_path),
+        ])
+        if rc_ff != 0 or not orig_ref_path.is_file():
+            raise RuntimeError("FFmpeg 预处理原视频失败。")
+
+        prep_meta = app_attr("probe_media_file", probe_media_file)(orig_ref_path)
+        if not prep_meta.get("probed"):
+            raise RuntimeError("无法读取预处理后的引导视频（ffprobe 失败）。")
+        if not prep_meta.get("has_audio"):
+            raise RuntimeError("预处理后的引导视频丢失了原声音轨。")
+        pw, ph = int(prep_meta.get("width") or 0), int(prep_meta.get("height") or 0)
+        if f"{pw}x{ph}" != target_size:
+            raise RuntimeError(f"预处理引导视频尺寸不符：期望 {target_size}，实际 {pw}x{ph}。")
+        prep_frames = int(prep_meta.get("nb_frames") or 0)
+        if prep_frames <= 0 and float(prep_meta.get("duration") or 0.0) > 0:
+            prep_frames = int(round(float(prep_meta["duration"]) * 24.0))
+        if explicit_frames:
+            if prep_frames != frames:
+                raise RuntimeError(f"预处理引导视频帧数不符：期望 {frames} 帧，实际 {prep_frames} 帧。")
+        else:
+            if prep_frames < 1:
+                raise RuntimeError("FFmpeg 预处理原视频失败。")
+            if prep_frames != frames:
+                if prep_frames < ROCM_SWAP_MIN_FRAMES or prep_frames > _rocm_swap_max_output_frames():
+                    raise RuntimeError(
+                        f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{_rocm_swap_max_output_frames()} 帧之间（当前 {prep_frames}）。")
+                frames = prep_frames
+            grid_frames, pad_frames = _calc_h3_tail_pad_frames(frames)
+            if grid_frames > ROCM_SWAP_MAX_GRID_FRAMES:
+                raise RuntimeError(
+                    f"ROCm 换人输出帧数须在 {ROCM_SWAP_MIN_FRAMES}–{_rocm_swap_max_output_frames()} 帧之间（当前 {frames}）。")
+
+        clip_guide_path = orig_ref_path
+        if pad_frames > 0:
+            guide_input_path = app_attr("_safe_tela_io_dir", _safe_tela_io_dir)() / f"guide_{ts}_{uuid.uuid4().hex[:6]}_in.mp4"
+            tasks.log(
+                f"原片段 {frames} 帧 ({frames / 24.0:.2f}s) 不足 17k+5 网格，已临时尾帧补齐 +{pad_frames} 帧至 {grid_frames} 帧供引擎引导，成片仍按 {frames} 帧输出。"
+            )
+            cap_g = f"{(grid_frames - 0.01) / 24.0:.6f}"
+            rc_pad = tasks.run_cmd([
+                ffmpeg, "-y", "-i", str(orig_ref_path),
+                "-vf", f"tpad=stop_mode=clone:stop={pad_frames}",
+                "-t", cap_g,
+                "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-af", "apad",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
+                str(guide_input_path),
+            ])
+            if rc_pad != 0 or not guide_input_path.is_file():
+                raise RuntimeError("FFmpeg 尾帧补齐预处理原视频失败。")
+            guide_meta = app_attr("probe_media_file", probe_media_file)(guide_input_path)
+            if not guide_meta.get("probed"):
+                raise RuntimeError("无法读取预处理后的引导视频（ffprobe 失败）。")
+            if not guide_meta.get("has_audio"):
+                raise RuntimeError("预处理后的引导视频丢失了原声音轨。")
+            guide_frames = int(guide_meta.get("nb_frames") or 0)
+            if guide_frames <= 0 and float(guide_meta.get("duration") or 0.0) > 0:
+                guide_frames = int(round(float(guide_meta["duration"]) * 24.0))
+            if guide_frames != grid_frames:
+                raise RuntimeError(f"预处理引导视频帧数不符：期望 {grid_frames} 帧，实际 {guide_frames} 帧。")
+            clip_guide_path = guide_input_path
+
+        # The preprocessed guide already starts at offset 0; the engine gets
+        # the delivered frame count N and rounds up to G internally.
+        final_req = run_req.model_copy(update={"start_sec": 0, "frames": frames})
+        plan = app_attr("compile_swap_plan", compile_swap_plan)(
+            final_req, cfg, doc,
+            target_size=target_size,
+            clip_dur=frames / 24.0,
+            final_audio="forced",
+            guide_input_path_str=str(clip_guide_path),
+            out_path_str=str(tela_out_path),
+            prompt_arg=prompt_arg,
+            is_preview=False,
+        )
+        app_attr("_raise_if_plan_blocked", _raise_if_plan_blocked)(plan)
+        eff = plan["effective"]
+
+        route_log = {
+            "viggle_swap": "ROCm Viggle Remake Swap",
+            "ref2va": "ROCm Ref2VA 经典换人",
+            "viggle_edit": "ROCm Viggle Edit",
+        }.get(engine, "ROCm 换人")
+        tasks.log(
+            f"第 2/2 步：启动 {route_log}（{target_size}，{frames} 帧/{frames / 24.0:.2f}s，seed={actual_seed}，attn={eff['attn_quant']}）..."
+        )
+        tasks.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
+        runtime_env = app_attr("_tela_runtime_env", _tela_runtime_env)(cfg)
+        runtime_env.update(_rocm_swap_env())
+        rc = tasks.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True, cwd=Path(app_attr("ROOT_DIR", ROOT_DIR)))
+        if rc != 0 or not tela_out_path.is_file():
+            raise RuntimeError(f"ROCm 换人渲染失败：{tasks.last_tela_error() or '请点击上方日志查看详情'}")
+        _finalize_render_out_path(tela_out_path, out_path, is_staged)
+        _, out_frames, out_dur = _validate_rocm_swap_output(out_path, target_size, frames)
+    except BaseException:
+        orig_ref_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+        if is_staged:
+            tela_out_path.unlink(missing_ok=True)
+        raise
+    else:
+        if is_staged:
+            tela_out_path.unlink(missing_ok=True)
+    finally:
+        if guide_input_path is not None:
+            guide_input_path.unlink(missing_ok=True)
+        pfile.unlink(missing_ok=True)
+
+    _write_output_meta(out_path, {
+        "kind": "swap",
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "checkpoint": eff["checkpoint"],
+        "lora": eff.get("lora", "none"),
+        "swap_engine": engine,
+        "swap_cli": ROCM_SWAP_CLI,
+        "rocm_swap": True,
+        "rocm_workflow": eff.get("rocm_workflow", str(engine_spec["workflow"])),
+        "size": target_size,
+        "base_size": target_size,
+        "duration": round(out_dur, 2),
+        "frames": out_frames,
+        "grid_frames": grid_frames,
+        "duration_mode": duration_mode,
+        "start_sec": round(start_s, 3),
+        "frames_explicit": explicit_frames,
+        "fps": 24,
+        "seed": actual_seed,
+        "requested_seed": orig_seed,
+        "prompt": final_prompt,
+        "attn_quant": eff["attn_quant"],
+        "guide_mp": eff["guide_mp"],
+        "pins": eff.get("pins", ""),
+        "audio_mode": "forced",
+        "audio_verified": True,
+        "identity_verified": False,
+        "identity_note": "已验证有声成片输出、尺寸、帧数与原声音轨；人物身份一致性需人工目检，本界面不宣称身份验证通过。",
+        "params": {**req.model_dump(), "seed": orig_seed},
+    })
+    app_attr("_record_last_run", _record_last_run)(
+        "swap",
+        checkpoint=eff["checkpoint"],
+        lora=eff.get("lora", "none"),
+        size=target_size,
+        frames=out_frames,
+        duration=round(out_dur, 2),
+        quant=str(cfg.get("text_quant") or ""),
+        name=out_path.stem,
+    )
+    return {
+        "kind": "swap",
+        "path": str(out_path),
+        "url": out_url,
+        "orig_url": orig_url if orig_ref_path.is_file() else "",
+        "name": out_path.name,
+        "rel": out_rel,
+        "output_rel": out_rel,
+        "size": target_size,
+        "frames": out_frames,
+        "grid_frames": grid_frames,
+        "duration": round(out_dur, 2),
+        "duration_mode": duration_mode,
+        "start_sec": round(start_s, 3),
+        "seed": actual_seed,
+        "swap_engine": engine,
+        "rocm_workflow": eff.get("rocm_workflow", str(engine_spec["workflow"])),
+        "lora": eff.get("lora", "none"),
+        "rocm_swap": True,
+        "pins": eff.get("pins", ""),
+        "audio_verified": True,
+        "identity_verified": False,
+    }
+
 def _worker_gen_swap(
     req: SwapGenReq,
     cfg: dict[str, Any],
@@ -1120,6 +1550,9 @@ def _worker_gen_swap(
 ) -> dict[str, Any]:
     _enforce_worker_integrity()
     doc = app_attr("_refresh_doc_if_queued_stale", _refresh_doc_if_queued_stale)(cfg, doc)
+    if doc.get("backend") == "rocm":
+        rocm_worker_fn = app_attr("_worker_gen_swap_rocm", _worker_gen_swap_rocm)
+        return rocm_worker_fn(req, cfg, doc, requested_seed)
     run_req, actual_seed, orig_seed = _prepare_worker_seed(req, requested_seed)
 
     tasks = app_attr("TASKS", None)
@@ -1636,7 +2069,7 @@ def _get_doc_for_enqueue(cfg: dict[str, Any]) -> dict[str, Any]:
     return app_attr("run_tela_doctor", run_tela_doctor)(mdir)
 
 
-def _render_task_base_title(kind: str, req: Any, *, step_desc: str = "") -> str:
+def _render_task_base_title(kind: str, req: Any, doc: dict[str, Any] | None = None, *, step_desc: str = "") -> str:
     if kind == "image":
         if (getattr(req, "image_submode", "standard") or "standard").strip().lower() == "inpaint":
             return "局部重绘 / FaceFix 图像"
@@ -1661,6 +2094,19 @@ def _render_task_base_title(kind: str, req: Any, *, step_desc: str = "") -> str:
         return f"生成 {req.seconds:g} 秒 ({frames}帧{step_tag}) 有声视频"
     eng = (getattr(req, "swap_engine", "ref2va") or "ref2va").strip().lower()
     prefix = "Viggle 视频编辑" if eng == "viggle_edit" else ("Viggle 换人" if eng == "viggle_swap" else "视频换人")
+    if (doc or {}).get("backend") == "rocm":
+        gp = str(getattr(req, "guide_video", "") or "").strip()
+        meta = None
+        if gp and gp != "<guide_video>":
+            try:
+                if Path(gp).is_file():
+                    probed = app_attr("probe_media_file", probe_media_file)(Path(gp))
+                    meta = probed if probed.get("probed") else None
+            except Exception:
+                meta = None
+        timing_fn = app_attr("_rocm_swap_timing", _rocm_swap_timing)
+        timing = timing_fn(req, meta, fallback_frames=360)
+        return f"{prefix} (ROCm · {int(timing['frames'])} 帧 · 有声)"
     return f"{prefix} (5秒试片)" if getattr(req, "duration_mode", "preview_5s") == "preview_5s" else f"{prefix} (全长输出)"
 
 
@@ -1674,8 +2120,12 @@ def _enqueue_render_batch(
     app_attr("enforce_task_integrity_or_raise", enforce_task_integrity_or_raise)("task")
     spec = TASK_REGISTRY[kind]
     worker_fn = app_attr(spec.worker.__name__, spec.worker)
+    if source != "webui" and doc.get("backend") == "rocm" and kind != "image" and not (doc.get("capabilities") or {}).get(kind):
+        if kind == "swap":
+            raise HTTPException(status_code=400, detail="当前 ROCm 引擎不支持视频换人工作流（需要 Viggle Remake Swap / remake-swap）。")
+        raise HTTPException(status_code=400, detail=f"当前 ROCm 引擎不支持 {kind} 工作流。")
     preview_plan: dict[str, Any] | None = None
-    if source == "webui":
+    if source == "webui" or (kind in ("video", "swap") and doc.get("backend") == "rocm"):
         preview_fn = app_attr("_preview_render_plan", _preview_render_plan)
         preview_plan = preview_fn(PreviewCmdReq(task=kind, params=req.model_dump()), cfg, doc)
         readiness = preview_plan["readiness"]
@@ -1694,7 +2144,7 @@ def _enqueue_render_batch(
                 step_desc = f"{len(parts) - 1}步(Sigmas)"
         elif int(getattr(req, "steps", 0) or 0) > 0:
             step_desc = f"{int(req.steps)}步"
-    base_title = _render_task_base_title(kind, req, step_desc=step_desc)
+    base_title = _render_task_base_title(kind, req, doc, step_desc=step_desc)
     prompt_preview = (
         getattr(req, "prompt", "")
         or getattr(req, "custom_prompt", "")
@@ -1778,6 +2228,7 @@ def rerun_history_task(task_id: str) -> dict[str, Any]:
 
 __all__ = [
     "GenerationTaskSpec",
+    "IMAGE_SESSION",
     "TASK_REGISTRY",
     "_COMPLETE_PROMPT_RE",
     "_LAST_BROADCAST_COMP_SEQ",
@@ -1796,6 +2247,8 @@ __all__ = [
     "_refresh_doc_if_queued_stale",
     "_render_task_base_title",
     "_resolve_runtime_seed",
+    "_rocm_swap_prompt_text",
+    "_validate_rocm_swap_output",
     "_safe_tela_io_dir",
     "_stage_tela_audio_spec",
     "_stage_tela_cmd_for_windows",
@@ -1806,6 +2259,7 @@ __all__ = [
     "_unwrap_nested_swap_prompt",
     "_worker_gen_image",
     "_worker_gen_swap",
+    "_worker_gen_swap_rocm",
     "_worker_gen_upscale",
     "_worker_gen_video",
     "_write_utf8_prompt_file",

@@ -191,6 +191,7 @@ class SettingsReq(MigratedModel):
     vram_policy: str | None = None
     vram_budget_mode: str | None = None  # recommended | low | high | custom
     vram_budget_custom_gb: float | None = None
+    rocm_resident: bool | None = None
     ram_budget_mode: str | None = None  # auto | custom
     ram_budget_custom_gb: float | None = None
     spill_dir: str | None = None
@@ -341,6 +342,11 @@ class ImageGenReq(CommonGenMixin, PromptInpaintMixin):
 
 
 class VideoGenReq(VideoSwapSharedMixin, PromptInpaintMixin):
+    rocm_video_preset: str = ""
+    rocm_lightx_sol: bool = False
+    rocm_vae_ck: bool = False
+    rocm_lora_wmma: bool = False
+    step_cache_alpha: float | None = None
     lora: str = "auto"
     dwd_adapter: str = ""
     video_submode: str = "standard"  # standard | multiref | fl2va | inpaint | shots | dub | extend
@@ -400,6 +406,7 @@ class SwapGenReq(VideoSwapSharedMixin):
     steps: int = 0
     cfg: float = 1.0
     audio_mode: str = "auto"
+    frames: int | None = None  # ROCm Viggle Remake Swap explicit output frames (None = derive from duration/source)
 
 
 class UpscaleReq(MigratedModel):

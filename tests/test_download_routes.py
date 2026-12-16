@@ -16,8 +16,21 @@ class DownloadSourceRoutingTests(unittest.TestCase):
         sing = by_id["dit_singularity_int8"]
         self.assertEqual(sing["hf_repo"], "WarmBloodAban/Minimax-h3_Singularity")
         self.assertEqual(sing["hf_path"], "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors")
-        missing_hf = [m["id"] for m in model_registry.MODEL_CATALOG if not (m.get("hf_repo") and m.get("hf_path"))]
+        missing_hf = [
+            m["id"] for m in model_registry.MODEL_CATALOG
+            if m["id"] not in tela.LOCAL_IMAGE_DITS
+            and not (m.get("hf_repo") and m.get("hf_path"))
+        ]
         self.assertEqual(missing_hf, [])
+        # ROCm-only image DiTs are linked from a local directory and intentionally
+        # have no remote download source.
+        self.assertEqual({m["id"] for m in model_registry.MODEL_CATALOG if m["id"] in tela.LOCAL_IMAGE_DITS},
+                         tela.LOCAL_IMAGE_DITS)
+        for mid in tela.LOCAL_IMAGE_DITS:
+            entry = by_id[mid]
+            self.assertIsNone(entry["hf_repo"])
+            self.assertIsNone(entry["hf_path"])
+            self.assertEqual(entry["category"], "diffusion_models")
 
     def test_config_persists_model_download_source(self):
         with tempfile.TemporaryDirectory() as tmp:
