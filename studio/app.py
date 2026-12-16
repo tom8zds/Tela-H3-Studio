@@ -7246,7 +7246,44 @@ ROCM_SWAP_DEFAULT_FRAMES = 39
 ROCM_SWAP_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 ROCM_SWAP_CLI = "remake-swap"
 ROCM_SWAP_SUPPORTED_ATTENTION = ("bf16", "bf16-wmma", "int8", "ck-int8-tiled")
-# Per-child environment only for the experimental ROCm Viggle Remake Swap worker.
+ROCM_SWAP_ENGINE_ORDER = ("ref2va", "viggle_swap", "viggle_edit")
+# Per-mode ROCm contract. Only modes listed by doctor `swap_engines` and
+# backed by their own installed INT4 checkpoint are opened. `viggle_swap`
+# keeps the original W02 command line (no `--swap-engine` flag).
+ROCM_SWAP_ENGINE_SPECS: dict[str, dict[str, Any]] = {
+    "viggle_swap": {
+        "label": "Viggle 换人",
+        "workflow": "Viggle Remake Swap",
+        "checkpoints": ("viggle-remake-swap-int4.safetensors",),
+        "role": "remake_swap",
+        "explicit_flag": False,
+        "six_step_swap": True,
+        "allow_extra_refs": False,
+        "allow_pins": False,
+    },
+    "ref2va": {
+        "label": "Ref2VA 经典换人",
+        "workflow": "Ref2VA Classic Swap",
+        "checkpoints": ("minimax-h3-ref2va-int4.safetensors",
+                        "minimax-h3-ref2va-v1.3-int4.safetensors"),
+        "role": "ref2va",
+        "explicit_flag": True,
+        "six_step_swap": False,
+        "allow_extra_refs": True,
+        "allow_pins": False,
+    },
+    "viggle_edit": {
+        "label": "Viggle Edit",
+        "workflow": "Viggle Remake Edit",
+        "checkpoints": ("viggle-remake-edit-int4.safetensors",),
+        "role": "remake_edit",
+        "explicit_flag": True,
+        "six_step_swap": False,
+        "allow_extra_refs": True,
+        "allow_pins": True,
+    },
+}
+# Per-child environment only for the experimental ROCm remake-swap worker.
 # Never put these into _tela_runtime_env or os.environ: other workflows stay clean.
 _ROCM_SWAP_ENV = {
     'TELA_SWAP_MEMORY': 'compact+1536',
@@ -9523,12 +9560,35 @@ def _rocm_image_dits(scan: dict[str, Any], caps: dict[str, Any]) -> list[dict[st
             if d.get("role") == "image" and d.get("precision") == q and d.get("compatible", True)]
 
 
-def _rocm_swap_checkpoint_record(scan: dict[str, Any]) -> dict[str, Any] | None:
-    """The only DiT accepted by the ROCm Viggle Remake Swap recipe."""
-    want = ROCM_SWAP_CHECKPOINT.lower()
+def _rocm_swap_engine_spec(engine: str) -> dict[str, Any] | None:
+    return ROCM_SWAP_ENGINE_SPECS.get((engine or "").strip().lower())
+
+
+def _rocm_swap_declared_engines(caps: dict[str, Any]) -> list[str]:
+    if caps.get("swap") is not True or caps.get("swap_cli") != ROCM_SWAP_CLI:
+        return []
+    engines = caps.get("swap_engines")
+    if not isinstance(engines, list):
+        return []
+    return [e for e in ROCM_SWAP_ENGINE_ORDER if e in engines]
+
+
+def _rocm_swap_attention_modes(caps: dict[str, Any]) -> list[str]:
+    advertised = caps.get("swap_attention")
+    if not isinstance(advertised, list):
+        return []
+    return [v for v in advertised if isinstance(v, str) and v in ROCM_SWAP_SUPPORTED_ATTENTION]
+
+
+def _rocm_swap_checkpoint_record(scan: dict[str, Any], engine: str = "viggle_swap") -> dict[str, Any] | None:
+    """Return the installed INT4 checkpoint for one ROCm swap mode."""
+    spec = _rocm_swap_engine_spec(engine)
+    if not spec:
+        return None
+    names = {n.lower() for n in spec["checkpoints"]}
     for d in scan.get("available_dit", []) or []:
         name = Path(str(d.get("filename") or "").replace("\\", "/")).name.lower()
-        if (name == want and d.get("role") == "remake_swap"
+        if (name in names and d.get("role") == spec["role"]
                 and d.get("precision") == "int4" and d.get("compatible", True)):
             return d
     return None
@@ -9586,18 +9646,49 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
         scan['rocm_lightx2v'] = [item['filename'] for item in _rocm_lightx2v_files(scan)] if caps.get('video_lightx2v_fl2va_8step') else []
         scan["ready_for_video"] = bool(text and _rocm_video_dits(scan) and any(
             c.get("id") == "video_vae_int8" and c.get("installed") for c in scan.get("catalog", [])))
-    # ROCm Video Swap is the experimental six-step Viggle Remake Swap recipe only.
+    # ROCm Video Swap: open each mode only when doctor declares it and its
+    # own model stack is installed. Legacy Swap-only engines keep working.
     installed = {c.get("id") for c in scan.get("catalog", []) or [] if c.get("installed")}
-    swap_caps = (caps.get("swap") is True and caps.get("swap_cli") == ROCM_SWAP_CLI
-                 and isinstance(caps.get("swap_engines"), list) and "viggle_swap" in caps["swap_engines"]
-                 and isinstance(caps.get("swap_attention"), list) and bool(caps["swap_attention"]))
-    swap_models = bool(
-        _rocm_swap_checkpoint_record(scan) and text
-        and "video_vae_int8" in installed and "audio_vae_fp32" in installed
-        and scan.get("qwen_tokenizer_dir")
-    )
+    declared = _rocm_swap_declared_engines(caps)
+    attn_modes = _rocm_swap_attention_modes(caps)
     swap_device = (not gpu_arch) or str(gpu_arch).split(":")[0] == "gfx1100"
-    scan["ready_for_swap"] = bool(swap_caps and swap_models and swap_device)
+    common_missing: list[str] = []
+    if caps.get("swap") is not True:
+        common_missing.append("capabilities.swap")
+    if caps.get("swap_cli") != ROCM_SWAP_CLI:
+        common_missing.append("swap_cli")
+    if not attn_modes:
+        common_missing.append("swap_attention")
+    if not swap_device:
+        common_missing.append("gfx1100")
+    for req_id, token in (("video_vae_int8", "video_vae_int8"), ("audio_vae_fp32", "audio_vae_fp32")):
+        if req_id not in installed:
+            common_missing.append(token)
+    if not any(te.get("precision") == "int8" for te in scan.get("available_text_encoders", [])):
+        common_missing.append("text_encoder")
+    if not scan.get("qwen_tokenizer_dir"):
+        common_missing.append("qwen_tokenizer")
+    swap_status: dict[str, dict[str, Any]] = {}
+    ready_engines: list[str] = []
+    for engine in ROCM_SWAP_ENGINE_ORDER:
+        spec = ROCM_SWAP_ENGINE_SPECS[engine]
+        missing = list(common_missing)
+        if engine not in declared:
+            missing.append("swap_engines:" + engine)
+        if _rocm_swap_checkpoint_record(scan, engine) is None:
+            missing.append("checkpoint:" + spec["checkpoints"][0])
+        ready = not missing
+        swap_status[engine] = {
+            "declared": engine in declared,
+            "ready": ready,
+            "missing": missing,
+        }
+        if ready:
+            ready_engines.append(engine)
+    scan["swap_declared_engines"] = declared
+    scan["swap_ready_engines"] = ready_engines
+    scan["swap_engine_status"] = swap_status
+    scan["ready_for_swap"] = bool(ready_engines)
     for mode in ("video", "swap", "upscale"):
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
 
@@ -9626,12 +9717,14 @@ def _compile_rocm_swap(
     neg_prompt_arg: str = "",
     is_preview: bool = False,
 ) -> dict[str, Any]:
-    """Single compiler for ROCm Viggle Remake Swap (`remake-swap --stage check|render`).
+    """Single compiler for ROCm remake-swap routes (`--stage check|render`).
 
-    The native engine exposes a narrow six-step Euler CFG1 recipe: one full
-    character sheet plus one audio-bearing guide video, single INT4 Swap
-    checkpoint, INT8 ConvRot text encoder, video/audio VAEs and the Qwen2.5
-    tokenizer. CUDA-only options are rejected instead of silently dropped.
+    Modes are opened one by one from doctor `swap_engines` and their own
+    installed INT4 checkpoint: Viggle Remake Swap (W02 command line unchanged),
+    Ref2VA classic swap, and Viggle Edit (with keyframe `--pins` mapping).
+    Each mode keeps the narrow engine CLI contract; CUDA-only options and
+    unverified parameters are rejected instead of silently dropped or forced
+    onto the Swap six-step recipe.
     """
     conflicts: list[dict[str, Any]] = []
 
@@ -9641,24 +9734,32 @@ def _compile_rocm_swap(
 
     caps = doc.get("capabilities") or {}
     require(caps.get("swap") is True, "rocm_swap_missing",
-            "当前 ROCm 引擎不支持视频换人，请更新支持 Viggle Remake Swap 的 ROCm 引擎。")
+            "当前 ROCm 引擎不支持视频换人，请更新支持 Viggle Remake Swap / remake-swap 的 ROCm 引擎。")
     require(caps.get("swap_cli") == ROCM_SWAP_CLI, "rocm_swap_cli",
             f"当前 ROCm 引擎缺少 {ROCM_SWAP_CLI} 命令支持，请更新 ROCm 引擎。")
     engines = caps.get("swap_engines")
-    require(isinstance(engines, list) and "viggle_swap" in engines, "rocm_swap_engines",
-            "当前 ROCm 引擎未提供 viggle_swap 换人引擎，请更新 ROCm 引擎。")
+    if not isinstance(engines, list) or not engines:
+        require(False, "rocm_swap_engines",
+                "当前 ROCm 引擎未提供换人引擎列表（swap_engines），请更新 ROCm 引擎。")
+    swap_engine = (req.swap_engine or "ref2va").strip().lower()
+    engine_spec = _rocm_swap_engine_spec(swap_engine)
+    if isinstance(engines, list) and engines and (engine_spec is None or swap_engine not in engines):
+        declared_text = ", ".join(str(e) for e in engines if isinstance(e, str)) or "无"
+        if engine_spec is None:
+            require(False, "rocm_swap_engine",
+                    f"未知的 ROCm 换人引擎：{swap_engine}；已声明：{declared_text}。")
+        else:
+            require(False, "rocm_swap_engine",
+                    f"当前 ROCm 引擎未提供 {engine_spec['label']} 换人引擎（swap_engines={declared_text}），请更新 ROCm 引擎。")
+    if engine_spec is None:
+        engine_spec = ROCM_SWAP_ENGINE_SPECS["ref2va"]
     require(doc.get("hip_device_ok") is not False, "rocm_device_missing", "未找到所选 HIP 设备。")
     arch = str(doc.get("gpu_arch") or "").split(":")[0]
     require(arch == "gfx1100", "rocm_swap_device",
-            f"ROCm Viggle 换人仅支持 gfx1100（RX 7900 系列），当前设备：{arch or '未知'}。")
-
-    swap_engine = (req.swap_engine or "").strip().lower()
-    require(swap_engine == "viggle_swap", "rocm_swap_engine",
-            "ROCm 视频换人仅支持 Viggle 换人（viggle_swap，6 步）；Ref2VA 换人与 Viggle 视频编辑仅在 CUDA 版可用。")
+            f"ROCm 换人仅支持 gfx1100（RX 7900 系列），当前设备：{arch or '未知'}。")
 
     # Advertised attention modes (gfx1100 contract: bf16/bf16-wmma/int8/ck-int8-tiled).
-    adv_attn = caps.get("swap_attention")
-    attn_modes = [v for v in (adv_attn or []) if isinstance(v, str) and v in ROCM_SWAP_SUPPORTED_ATTENTION] if isinstance(adv_attn, list) else []
+    attn_modes = _rocm_swap_attention_modes(caps)
     require(bool(attn_modes), "rocm_swap_attention",
             "当前 ROCm 引擎未声明 swap_attention（需要 bf16/bf16-wmma/int8/ck-int8-tiled）。")
     requested_attn = (req.attn_quant or "auto").strip().lower()
@@ -9718,16 +9819,34 @@ def _compile_rocm_swap(
                 "ROCm 换人需要数值型引导精细度（默认 auto → 0.28，可填 0.05–4.0）；不支持 1:1/full。")
         guide_mp = guide_mp or "0.28"
 
-    # Media inputs: exactly one complete character sheet and one audio-bearing guide video.
+    # Media inputs: at least one image reference sheet/keyframe plus one audio-bearing guide video.
     role_raw = (req.role_image or "").strip()
     role_placeholder = role_raw in ("", "<role_image>")
-    require(not role_placeholder, "rocm_swap_role",
-            "请上传完整单张角色设定图（ROCm Viggle 换人仅支持单张角色参考图）。")
+    role_msg = ("请上传完整单张角色设定图（ROCm Viggle 换人仅支持单张角色参考图）。"
+                if swap_engine == "viggle_swap"
+                else ("请上传编辑参考图（Viggle Edit 关键帧图像）。"
+                      if swap_engine == "viggle_edit"
+                      else "请上传完整角色参考图（Ref2VA 经典换人）。"))
+    require(not role_placeholder, "rocm_swap_role", role_msg)
     if not role_placeholder:
         role_p = Path(role_raw)
         require(role_p.is_file(), "rocm_swap_role", f"找不到角色参考图：{role_raw}")
         require(role_p.suffix.lower() in _IMAGE_EXTS, "rocm_swap_role",
                 f"角色参考图须为图片文件：{role_p.name}")
+
+    extra_imgs: list[str] = []
+    if engine_spec["allow_extra_refs"]:
+        for raw_extra in (req.extra_ref_images or []):
+            raw_path = str(raw_extra or "").strip()
+            if not raw_path:
+                continue
+            extra_p = Path(raw_path)
+            require(len(extra_imgs) < 6, "rocm_swap_ref", "最多追加 6 张参考图。")
+            require(extra_p.is_file(), "rocm_swap_ref", f"找不到追加参考图：{raw_path}")
+            require(extra_p.suffix.lower() in _IMAGE_EXTS, "rocm_swap_ref",
+                    f"追加参考图须为图片文件：{extra_p.name}")
+            if len(extra_imgs) < 6:
+                extra_imgs.append(str(extra_p))
 
     guide_raw = (req.guide_video or "").strip()
     if (not guide_input_path_str or guide_input_path_str == "<guide_video>") and guide_raw and guide_raw != "<guide_video>":
@@ -9758,11 +9877,11 @@ def _compile_rocm_swap(
                 require(src_dur <= 0 or start_sec + need <= src_dur + 0.1, "rocm_swap_guide_duration",
                         f"引导视频可用时长不足：从 {start_sec:g}s 起需要 {frames} 帧（{need:.2f}s），当前约 {src_dur:.2f}s。")
 
-    # Narrow recipe only: reject LoRA, extra references, blur/pins/upscale/CUDA-only flags.
+    # Narrow per-mode recipe: reject LoRA, RefMod, blur/upscale/CUDA-only flags.
     audio_mode = (req.audio_mode or "auto").strip().lower()
     if audio_mode not in ("auto", "forced", ""):
         require(False, "rocm_swap_audio_forced",
-                "ROCm Viggle 换人强制保留原声（audio_mode=auto/forced），不支持静音或 AI 重新配音。")
+                "ROCm 换人强制保留原声（audio_mode=auto/forced），不支持静音或 AI 重新配音。")
     else:
         audio_mode = "forced"
 
@@ -9775,9 +9894,9 @@ def _compile_rocm_swap(
         unsupported.append("LoRA 注入模式")
     if req.refmods:
         unsupported.append("RefMod")
-    if req.extra_ref_images:
+    if req.extra_ref_images and not engine_spec["allow_extra_refs"]:
         unsupported.append("追加参考图")
-    if (req.pins or "").strip():
+    if (req.pins or "").strip() and not engine_spec["allow_pins"]:
         unsupported.append("关键帧锚定")
     if (req.blur_mode or "none").strip().lower() not in ("", "none"):
         unsupported.append("原片柔化")
@@ -9789,8 +9908,55 @@ def _compile_rocm_swap(
         unsupported.append("ControlNet")
     if req.dials:
         unsupported.append("Dial")
+    if (req.ref_mask or "").strip():
+        unsupported.append("参考掩码")
+    unsupported_prefix = {
+        "viggle_swap": "ROCm Viggle 换人仅支持单张角色图 + 有声引导视频，请关闭：",
+        "ref2va": "ROCm Ref2VA 经典换人仅支持角色参考图 + 有声引导视频，请关闭：",
+        "viggle_edit": "ROCm Viggle Edit 仅支持编辑关键帧参考图 + 有声原视频，请关闭：",
+    }.get(swap_engine, "ROCm 换人请关闭：")
     require(not unsupported, "rocm_swap_unsupported",
-            "ROCm Viggle 换人仅支持单张角色图 + 有声引导视频，请关闭：" + "、".join(unsupported) + "。")
+            unsupported_prefix + "、".join(unsupported) + "。")
+
+    # Viggle Edit keyframe mapping: --pins aligns one entry per reference
+    # image (role image first, then appended keyframes). Release threshold
+    # override stays disabled until the engine contract exposes it.
+    pins_csv = ""
+    if engine_spec["allow_pins"]:
+        pins_list, pins_err = parse_and_validate_pins(req.pins)
+        numeric_pins = [x for x in pins_list if isinstance(x, int)]
+        if pins_err:
+            require(False, "invalid_pins", pins_err)
+        elif pins_list and not numeric_pins:
+            require(False, "pins_all_none",
+                    "关键帧号不能全部为 none（至少 1 项需为数字帧号），否则没有任何参考图被锚定。")
+        elif pins_list:
+            ref_count = (0 if role_placeholder else 1) + len(extra_imgs)
+            if len(pins_list) != ref_count:
+                require(False, "pins_count_mismatch",
+                        f"关键帧号 (--pins {','.join(str(x) for x in pins_list)}) 共有 {len(pins_list)} 个，"
+                        f"但当前参考图共 {ref_count} 张；每张参考图需对应 1 项帧号或 none。")
+            elif numeric_pins and max(numeric_pins) >= frames:
+                require(False, "pins_out_of_range",
+                        f"关键帧号 {max(numeric_pins)} 超出当前输出帧数（约 {frames} 帧，"
+                        f"合法范围 0..{max(0, frames - 1)}）。")
+            else:
+                pins_csv = ",".join(str(x) for x in pins_list)
+        try:
+            ku_val = float(req.keyframe_until if req.keyframe_until is not None else 0.9)
+        except (TypeError, ValueError):
+            ku_val = 0.9
+        if not math.isfinite(ku_val) or abs(ku_val - 0.9) > 1e-6:
+            require(False, "rocm_swap_keyframe_until",
+                    "ROCm 换人的关键帧释放阈值由引擎固定，暂不支持覆盖 --keyframe-until。")
+    else:
+        try:
+            ku_val = float(req.keyframe_until if req.keyframe_until is not None else 0.9)
+        except (TypeError, ValueError):
+            ku_val = 0.9
+        if not math.isfinite(ku_val) or abs(ku_val - 0.9) > 1e-6:
+            require(False, "rocm_swap_keyframe_until",
+                    "ROCm 换人暂不支持覆盖 --keyframe-until。")
 
     cuda_bad: list[str] = []
     if int(req.steps or 0) != 0:
@@ -9821,10 +9987,15 @@ def _compile_rocm_swap(
         cuda_bad.append("CUDA Graph")
     if int(req.crf if req.crf is not None else 16) != 16 or (req.pix_fmt or "yuv420p") != "yuv420p":
         cuda_bad.append("CRF/色彩格式")
+    sampling_msg = {
+        "viggle_swap": "ROCm 六步 Euler CFG1 强制固定，不支持参数：",
+        "ref2va": "ROCm Ref2VA 经典换人使用引擎默认调度，不支持参数：",
+        "viggle_edit": "ROCm Viggle Edit 使用引擎专用调度，不支持参数：",
+    }.get(swap_engine, "ROCm 换人不支持参数：")
     require(not cuda_bad, "rocm_swap_cuda_args",
-            "ROCm 六步 Euler CFG1 强制固定，不支持参数：" + "、".join(cuda_bad) + "。")
+            sampling_msg + "、".join(cuda_bad) + "。")
     require(not (req.extra_args or "").strip(), "rocm_swap_extra_args",
-            "ROCm Viggle 换人请使用受支持的表单参数，不支持附加 CLI 参数。")
+            "ROCm 换人请使用受支持的表单参数，不支持附加 CLI 参数。")
 
     # Models and tools: resolve each path explicitly for the child process.
     models_dir = str(cfg.get("models_dir") or "")
@@ -9841,33 +10012,38 @@ def _compile_rocm_swap(
 
     requested_ckpt = (req.checkpoint or "auto").strip()
     ckpt_record: dict[str, Any] | None = None
-    want_ckpt = ROCM_SWAP_CHECKPOINT.lower()
-    exact_record = _rocm_swap_checkpoint_record(scan)
+    ckpt_names = tuple(engine_spec["checkpoints"])
+    want_names = {n.lower() for n in ckpt_names}
+    primary_ckpt = ckpt_names[0]
+    expected_role = str(engine_spec["role"])
+    exact_record = _rocm_swap_checkpoint_record(scan, swap_engine)
+    engine_label = str(engine_spec["label"])
     if requested_ckpt.lower() in ("", "auto"):
         ckpt_record = exact_record
         require(bool(ckpt_record), "rocm_swap_checkpoint",
-                f"缺少 ROCm Viggle 换人 INT4 主模型 {ROCM_SWAP_CHECKPOINT}。")
+                f"缺少 ROCm {engine_label} INT4 主模型 {primary_ckpt}。")
     else:
+        req_norm = requested_ckpt.replace("\\", "/").lower()
         req_base = Path(requested_ckpt.replace("\\", "/")).name.lower()
-        if req_base != want_ckpt:
+        if req_base not in want_names:
             require(False, "rocm_swap_checkpoint",
-                    f"ROCm Viggle 换人仅支持 {ROCM_SWAP_CHECKPOINT}（remake_swap INT4），不支持 {requested_ckpt}。")
+                    f"ROCm {engine_label} 仅支持 {' / '.join(ckpt_names)}（{expected_role} INT4），"
+                    f"不支持 {requested_ckpt}。")
         else:
-            req_norm = requested_ckpt.replace("\\", "/").lower()
             matches = [d for d in (scan.get("available_dit") or [])
                        if str(d.get("filename") or "").replace("\\", "/").lower() == req_norm
                        or str(d.get("abs_path") or "").replace("\\", "/").lower() == req_norm
-                       or Path(str(d.get("filename") or "").replace("\\", "/")).name.lower() == want_ckpt]
-            match = next((d for d in matches if d.get("role") == "remake_swap"
+                       or Path(str(d.get("filename") or "").replace("\\", "/")).name.lower() in want_names]
+            match = next((d for d in matches if d.get("role") == expected_role
                           and d.get("precision") == "int4" and d.get("compatible", True)), None)
             if matches and match is None:
                 require(False, "rocm_swap_checkpoint",
-                        f"指定主模型 {requested_ckpt} 不是可用的 remake_swap INT4 权重。")
+                        f"指定主模型 {requested_ckpt} 不是可用的 {expected_role} INT4 权重。")
             ckpt_record = match
             if not ckpt_record and not any(c["id"] == "rocm_swap_checkpoint" for c in conflicts):
                 require(False, "rocm_swap_checkpoint",
-                        f"找不到 ROCm Viggle 换人主模型 {requested_ckpt}（需要 {ROCM_SWAP_CHECKPOINT}）。")
-    ckpt_spec = spec(ckpt_record or {}, ROCM_SWAP_CHECKPOINT)
+                        f"找不到 ROCm {engine_label} 主模型 {requested_ckpt}（需要 {primary_ckpt}）。")
+    ckpt_spec = spec(ckpt_record or {}, primary_ckpt)
 
     tes = [t for t in (scan.get("available_text_encoders") or []) if t.get("precision") == "int8"]
     official_te = next((t for t in tes
@@ -9907,10 +10083,17 @@ def _compile_rocm_swap(
     require(bool(ffprobe), "rocm_swap_ffprobe", "需要 ffprobe 读取并核对引导/输出视频。")
 
     # Prompt: actual complete text is passed via @file (UTF-8, paths may contain spaces).
-    require(bool((prompt_arg or "").strip()), "rocm_swap_prompt", "请输入实际换人提示词。")
+    if swap_engine == "viggle_edit":
+        edit_prompt = _unwrap_nested_swap_prompt(req.custom_prompt).strip()
+        require(bool(edit_prompt), "rocm_swap_prompt",
+                "请输入视频编辑指令。")
+    else:
+        require(bool((prompt_arg or "").strip()), "rocm_swap_prompt", "请输入实际换人提示词。")
 
     stage = "check" if is_preview else "render"
     cmd: list[str] = [str(TELA_EXE), ROCM_SWAP_CLI, "--stage", stage, *_device_cli_flags(doc, cfg)]
+    if engine_spec["explicit_flag"]:
+        cmd += ["--swap-engine", swap_engine]
     if models_dir:
         cmd += ["--models", models_dir]
     cmd += [
@@ -9921,9 +10104,11 @@ def _compile_rocm_swap(
     ]
     if tokenizer:
         cmd += ["--tokenizer", tokenizer]
+    ref_paths = [str(role_raw or "<role_image>")] + extra_imgs
+    cmd += ["--guide", str(guide_path)]
+    for ref_path in ref_paths:
+        cmd += ["--ref", ref_path]
     cmd += [
-        "--guide", str(guide_path),
-        "--ref", str(role_raw or "<role_image>"),
         "--size", resolved_size,
         "--frames", str(frames),
         "--fit", "exact",
@@ -9931,23 +10116,31 @@ def _compile_rocm_swap(
         "--quant", f"attn={attention}",
         "--guide-mp", str(guide_mp),
     ]
+    if swap_engine == "viggle_edit" and pins_csv:
+        cmd += ["--pins", pins_csv]
     if ffmpeg:
         cmd += ["--ffmpeg", str(ffmpeg)]
     if ffprobe:
         cmd += ["--ffprobe", str(ffprobe)]
     cmd += ["--prompt", prompt_arg, "-o", out_path_str]
 
-    summary = (f"ROCm · Viggle Remake Swap · {frames} 帧 · {resolved_size} · 24 fps · "
-               f"Euler 6 步 · CFG 1 · attn {attention} · guide-mp {guide_mp} · 强制保留原声")
+    if engine_spec["six_step_swap"]:
+        summary = (f"ROCm · Viggle Remake Swap · {frames} 帧 · {resolved_size} · 24 fps · "
+                   f"Euler 6 步 · CFG 1 · attn {attention} · guide-mp {guide_mp} · 强制保留原声")
+    else:
+        workflow_label = "Ref2VA 经典换人" if swap_engine == "ref2va" else "Viggle Remake Edit"
+        pins_note = f" · pins {pins_csv}" if pins_csv else ""
+        summary = (f"ROCm · {workflow_label} · {frames} 帧 · {resolved_size} · 24 fps · "
+                   f"引擎默认调度{pins_note} · attn {attention} · guide-mp {guide_mp} · 强制保留原声")
     eff_attn = attention
     eff = {
         "checkpoint": str((ckpt_record or {}).get("filename") or ckpt_spec),
-        "ckpt_role": "remake_swap",
+        "ckpt_role": expected_role,
         "ckpt_precision": "int4",
         "lora": "none",
         "lora_family": "",
         "extra_loras": [],
-        "swap_engine": "viggle_swap",
+        "swap_engine": swap_engine,
         "swap_cli": ROCM_SWAP_CLI,
         "text_encoder": str((te_record or {}).get("filename") or te_spec),
         "video_vae": vae_spec,
@@ -9963,7 +10156,7 @@ def _compile_rocm_swap(
         "duration": round(frames / 24.0, 3),
         "cfg": 1.0,
         "steps": 0,
-        "sampler": "euler",
+        "sampler": "euler" if engine_spec["six_step_swap"] else "",
         "use_window": False,
         "window_frames": 0,
         "window_overlap": 0,
@@ -9978,7 +10171,8 @@ def _compile_rocm_swap(
         "ref_tokens": "full",
         "ref_cache": "off",
         "refmods": [],
-        "pins": "",
+        "ref_images": ref_paths,
+        "pins": pins_csv if swap_engine == "viggle_edit" else "",
         "keyframe_until": 0.0,
         "upscaler": "",
         "upscaler_family": "",
@@ -9990,7 +10184,7 @@ def _compile_rocm_swap(
         "gpu_limit": 0,
         "gpu_device": int(doc.get("gpu_device") or 0),
         "gpu_count": int(doc.get("gpu_count") or 1),
-        "rocm_workflow": "Viggle Remake Swap",
+        "rocm_workflow": str(engine_spec["workflow"]),
     }
     return {
         "ok": not conflicts,
@@ -11885,10 +12079,22 @@ def api_status() -> dict[str, Any]:
         if not ffmpeg_path or not ffprobe_path:
             scan["ready_for_video"] = False
             scan["ready_for_swap"] = False
+            scan["swap_ready_engines"] = []
+            for _st in (scan.get("swap_engine_status") or {}).values():
+                if _st.get("ready"):
+                    _st["ready"] = False
+                    if "ffmpeg" not in _st.get("missing", []):
+                        _st.setdefault("missing", []).append("ffmpeg")
         if doctor.get("hip_device_ok") is False:
             scan["ready_for_image"] = False
             scan["ready_for_video"] = False
             scan["ready_for_swap"] = False
+            scan["swap_ready_engines"] = []
+            for _st in (scan.get("swap_engine_status") or {}).values():
+                if _st.get("ready"):
+                    _st["ready"] = False
+                    if "hip_device" not in _st.get("missing", []):
+                        _st.setdefault("missing", []).append("hip_device")
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)
@@ -16724,11 +16930,17 @@ def _worker_gen_video(
 
 
 def _rocm_swap_prompt_text(req: SwapGenReq) -> str:
+    engine = (req.swap_engine or "ref2va").strip().lower()
     custom_prompt = _unwrap_nested_swap_prompt(req.custom_prompt)
     if custom_prompt.strip():
         return custom_prompt.strip()
+    if engine == "viggle_edit":
+        return (req.role_desc or req.target_desc or "").strip()
     if _is_complete_prompt(req.role_desc):
         return req.role_desc.strip()
+    extra_count = 0
+    if engine in ("ref2va", "viggle_edit"):
+        extra_count = min(6, sum(1 for p in (req.extra_ref_images or []) if str(p or "").strip()))
     return _build_swap_prompt(
         role_desc=req.role_desc,
         target_desc=req.target_desc,
@@ -16738,7 +16950,7 @@ def _rocm_swap_prompt_text(req: SwapGenReq) -> str:
         keep_bg=req.keep_bg,
         blur_mode="none",
         keep_audio=True,
-        extra_count=0,
+        extra_count=extra_count,
     )
 
 
@@ -16768,8 +16980,10 @@ def _worker_gen_swap_rocm(
     doc: dict[str, Any],
     requested_seed: int | None = None,
 ) -> dict[str, Any]:
-    """ROCm Viggle Remake Swap: 39-frame six-step Euler CFG1 with original audio."""
+    """ROCm remake-swap worker: Ref2VA classic swap, Viggle Swap or Viggle Edit with original audio."""
     doc = _refresh_doc_if_queued_stale(cfg, doc)
+    engine = (req.swap_engine or "ref2va").strip().lower()
+    engine_spec = _rocm_swap_engine_spec(engine) or ROCM_SWAP_ENGINE_SPECS["ref2va"]
     raw_req_seed = int(req.seed if req.seed is not None else -1)
     orig_seed = raw_req_seed if requested_seed is None else int(requested_seed)
     actual_seed = _resolve_runtime_seed(raw_req_seed)
@@ -16783,7 +16997,12 @@ def _worker_gen_swap_rocm(
 
     role_raw = (req.role_image or "").strip()
     if not role_raw:
-        raise RuntimeError("请上传完整单张角色参考图（ROCm Viggle 换人仅支持单张角色设定图）。")
+        role_err = {
+            "viggle_swap": "请上传完整单张角色设定图（ROCm Viggle 换人仅支持单张角色参考图）。",
+            "ref2va": "请上传角色参考图（ROCm Ref2VA 经典换人）。",
+            "viggle_edit": "请上传编辑参考图（ROCm Viggle Edit 关键帧图像）。",
+        }.get(engine, "请上传角色参考图。")
+        raise RuntimeError(role_err)
     role_p = Path(role_raw)
     if not role_p.is_file():
         raise RuntimeError(f"找不到角色参考图：{role_raw}")
@@ -16874,8 +17093,13 @@ def _worker_gen_swap_rocm(
         _raise_if_plan_blocked(plan)
         eff = plan["effective"]
 
+        route_log = {
+            "viggle_swap": "ROCm Viggle Remake Swap",
+            "ref2va": "ROCm Ref2VA 经典换人",
+            "viggle_edit": "ROCm Viggle Edit",
+        }.get(engine, "ROCm 换人")
         TASKS.log(
-            f"第 2/2 步：启动 ROCm Viggle Remake Swap（{target_size}，{frames} 帧/{frames / 24.0:.2f}s，seed={actual_seed}，attn={eff['attn_quant']}）..."
+            f"第 2/2 步：启动 {route_log}（{target_size}，{frames} 帧/{frames / 24.0:.2f}s，seed={actual_seed}，attn={eff['attn_quant']}）..."
         )
         TASKS.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
         runtime_env = _tela_runtime_env(cfg)
@@ -16902,9 +17126,10 @@ def _worker_gen_swap_rocm(
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "checkpoint": eff["checkpoint"],
         "lora": "none",
-        "swap_engine": "viggle_swap",
+        "swap_engine": engine,
         "swap_cli": ROCM_SWAP_CLI,
         "rocm_swap": True,
+        "rocm_workflow": eff.get("rocm_workflow", str(engine_spec["workflow"])),
         "size": target_size,
         "base_size": target_size,
         "duration": round(out_dur, 2),
@@ -16915,6 +17140,7 @@ def _worker_gen_swap_rocm(
         "prompt": final_prompt,
         "attn_quant": eff["attn_quant"],
         "guide_mp": eff["guide_mp"],
+        "pins": eff.get("pins", ""),
         "audio_mode": "forced",
         "audio_verified": True,
         "identity_verified": False,
@@ -16943,8 +17169,10 @@ def _worker_gen_swap_rocm(
         "frames": out_frames,
         "duration": round(out_dur, 2),
         "seed": actual_seed,
-        "swap_engine": "viggle_swap",
+        "swap_engine": engine,
+        "rocm_workflow": eff.get("rocm_workflow", str(engine_spec["workflow"])),
         "rocm_swap": True,
+        "pins": eff.get("pins", ""),
         "audio_verified": True,
         "identity_verified": False,
     }
