@@ -64,7 +64,11 @@ H3_SKILL_BUNDLE_FILES: frozenset[str] = frozenset({
 REQUIRED_CORE_FILES: frozenset[str] = frozenset({
     "run_tela.py",
     "studio/__init__.py",
+    "studio/STUDIO_LICENSE.txt",
     "studio/app.py",
+    "studio/core/integrity_guard.py",
+    "studio/integrity_manifest.json",
+    "studio/fast_hf_downloader.py",
     "studio/h3_prompt_skill.py",
     "studio/skills/h3-prompt-writing/SKILL.md",
     "studio/skills/h3-prompt-writing/references/base-en.txt",
@@ -75,7 +79,13 @@ REQUIRED_CORE_FILES: frozenset[str] = frozenset({
     "studio/task_queue.py",
     "studio/mcp_server.py",
     "studio/bootstrap.ps1",
+    "studio/services/auto_shutdown.py",
+    "studio/services/completion_notify.py",
     "studio/static/index.html",
+    "studio/static/js/modals/anti-resale.js",
+    "studio/static/assets/author_avatar.png",
+    "studio/static/favicon.svg",
+    "studio/static/video_done.wav",
     "studio/static/i18n.js",
     "studio/static/i18n.css",
     "studio/static/locales/zh-CN.json",
@@ -89,6 +99,7 @@ FORBIDDEN_DIR_PREFIXES: tuple[str, ...] = (
     "outputs/",
     "python_embeded/",
     ".git/",
+    ".keys/",
     "__pycache__/",
     "node_modules/",
 )
@@ -98,6 +109,7 @@ FORBIDDEN_TOP_FILES: frozenset[str] = frozenset({
     "studio_recipes.json",
     "studio_prompts.json",
     "studio_task_history.json",
+    "studio_gallery_stars.json",
 })
 
 EXCLUDED_SUFFIXES: frozenset[str] = frozenset({
@@ -213,6 +225,8 @@ def is_allowed_update_relpath(raw_name: str) -> bool:
     if any(p == "__pycache__" or p == ".git" for p in parts):
         return False
     if Path(rel).suffix.lower() in EXCLUDED_SUFFIXES:
+        return False
+    if rel.lower().endswith(".private.json"):
         return False
     if rel in FORBIDDEN_TOP_FILES:
         return False
@@ -361,7 +375,6 @@ def evaluate_tela_compatibility(
     *,
     min_tela_version: str,
     best_tela_version: str,
-    backend: str = "cuda",
 ) -> dict[str, Any]:
     min_v = (min_tela_version or "0.4.21").strip().lstrip("vV")
     best_v = (best_tela_version or min_v).strip().lstrip("vV")
@@ -371,28 +384,6 @@ def evaluate_tela_compatibility(
     local_parsed = parse_semver(local_v)
     min_parsed = parse_semver(min_v) or (0, 4, 21)
     best_parsed = parse_semver(best_v) or min_parsed
-
-    if backend == "rocm":
-        # The fork versions itself independently ("0.1.0-rocm"); upstream 0.5.x compatibility
-        # numbers mean nothing here, so report the local build as the target.
-        if not tela_exists:
-            status, summary = "missing", "未检测到 bin/tela.exe，请放入 ROCm 版 tela.exe。"
-        else:
-            status, summary = (
-                "rocm_local",
-                f"本机为自研 ROCm 引擎 tela v{local_v or '?'}（非上游 v0.5.x 版本线），"
-                "能力以引擎 `doctor --json` 报告为准，无需升级到上游版本。",
-            )
-        return {
-            "local_version": local_v,
-            "tela_exists": bool(tela_exists),
-            "min_version": "",
-            "best_version": "",
-            "backend": "rocm",
-            "releases_url": "",
-            "status": status,
-            "summary": summary,
-        }
 
     if not tela_exists:
         status = "missing"
@@ -415,7 +406,6 @@ def evaluate_tela_compatibility(
         "tela_exists": bool(tela_exists),
         "min_version": min_v,
         "best_version": best_v,
-        "backend": backend,
         "releases_url": TELA_RELEASES_URL,
         "status": status,
         "summary": summary,
@@ -965,6 +955,28 @@ def mark_last_result_seen(root_dir: Path) -> None:
         _write_last_result(root_dir, data)
 
 
+def _prune_empty_update_dirs(root_dir: Path) -> None:
+    """Remove empty subdirectories strictly under whitelisted update dirs (studio/, docs/)."""
+    root_resolved = root_dir.resolve()
+    for prefix in ALLOWED_DIR_PREFIXES:
+        base = root_dir / prefix.rstrip("/")
+        if not base.is_dir():
+            continue
+        base_resolved = base.resolve()
+        for dirpath, _dirnames, _filenames in os.walk(base, topdown=False):
+            cur = Path(dirpath)
+            cur_resolved = cur.resolve()
+            if cur_resolved == base_resolved:
+                continue
+            if not cur_resolved.is_relative_to(root_resolved):
+                continue
+            try:
+                if not any(cur.iterdir()):
+                    cur.rmdir()
+            except OSError:
+                pass
+
+
 def _restore_from_backup(root_dir: Path, backup_zip: Path, newly_created: list[Path]) -> None:
     for fp in newly_created:
         try:
@@ -973,6 +985,7 @@ def _restore_from_backup(root_dir: Path, backup_zip: Path, newly_created: list[P
         except OSError:
             pass
     if not backup_zip.is_file():
+        _prune_empty_update_dirs(root_dir)
         return
     root_resolved = root_dir.resolve()
     with zipfile.ZipFile(backup_zip, "r") as zf:
@@ -990,6 +1003,7 @@ def _restore_from_backup(root_dir: Path, backup_zip: Path, newly_created: list[P
             with zf.open(member, "r") as src, open(tmp, "wb") as out:
                 shutil.copyfileobj(src, out)
             os.replace(tmp, dst)
+    _prune_empty_update_dirs(root_dir)
 
 
 def _clear_pycache(root_dir: Path) -> None:
@@ -1066,8 +1080,10 @@ def apply_pending_update(
         pending_file.unlink(missing_ok=True)
         return {"ok": False, "error": "更新暂存目录为空，已取消应用。"}
 
+    existing_whitelisted = {rel for _, rel in collect_installed_whitelisted_files(root_dir)}
     root_resolved = root_dir.resolve()
     newly_created: list[Path] = []
+    removed_rels: list[str] = []
 
     try:
         for src_fp, rel in staged_files:
@@ -1081,6 +1097,19 @@ def apply_pending_update(
             os.replace(tmp_fp, dst_fp)
             if not existed:
                 newly_created.append(dst_fp)
+
+        staged_rels = {rel for _, rel in staged_files}
+        stale_rels = sorted(existing_whitelisted - staged_rels)
+        for rel in stale_rels:
+            if not is_allowed_update_relpath(rel):
+                continue
+            stale_fp = (root_dir / rel).resolve()
+            if not stale_fp.is_relative_to(root_resolved):
+                raise ValueError(f"目标路径越界：{rel}")
+            if stale_fp.is_file():
+                stale_fp.unlink()
+                removed_rels.append(rel)
+        _prune_empty_update_dirs(root_dir)
     except Exception as exc:
         _restore_from_backup(root_dir, backup_zip, newly_created)
         pending_file.unlink(missing_ok=True)
@@ -1099,6 +1128,7 @@ def apply_pending_update(
         return res
 
     _clear_pycache(root_dir)
+    _prune_empty_update_dirs(root_dir)
 
     pip_ok = True
     if req_changed and not skip_pip:
@@ -1115,6 +1145,7 @@ def apply_pending_update(
         "from_version": from_ver,
         "to_version": to_ver,
         "file_count": len(staged_files),
+        "removed_count": len(removed_rels),
         "requirements_changed": req_changed,
         "pip_ok": pip_ok,
         "applied_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1139,7 +1170,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply:
         res = apply_pending_update(args.root.resolve(), skip_pip=args.skip_pip)
         if res.get("ok"):
-            print(f"[Tela Updater] Applied {res.get('action')}: v{res.get('from_version')} -> v{res.get('to_version')} ({res.get('file_count')} files)")
+            removed = int(res.get("removed_count") or 0)
+            removed_note = f", pruned {removed} stale" if removed else ""
+            print(f"[Tela Updater] Applied {res.get('action')}: v{res.get('from_version')} -> v{res.get('to_version')} ({res.get('file_count')} files{removed_note})")
             return 0
         print(f"[Tela Updater] Failed: {res.get('error')}", file=sys.stderr)
         return 1

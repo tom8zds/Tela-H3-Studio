@@ -1,10 +1,10 @@
-# Tela Studio v0.4.14
+# Tela Studio v0.5.3
 
 > **ROCm 适配分支** — 使用 Rust/HIP 文生视频、常驻出图与编辑功能请先阅读 [AMD 配置与可用工作流](docs/ROCm.md)。下方 CUDA 安装说明适用于上游发行版。
 
 [![多语言支持 / Language Support: English · 简体中文 · 繁體中文](https://img.shields.io/badge/Language-EN%20%7C%20%E7%AE%80%E4%BD%93%20%7C%20%E7%B9%81%E9%AB%94-blue)](#多语言支持--language-support)
-[![Release: v0.4.14](https://img.shields.io/badge/Release-v0.4.14-2563EB)](https://github.com/panxxpan/Tela-H3-Studio/releases)
-[![最佳兼容引擎: tela v0.5.20 / main](https://img.shields.io/badge/Best%20Engine-tela%20v0.5.20%20%2F%20main-10B981)](https://github.com/sfumato-ai/tela/releases)
+[![Release: v0.5.3](https://img.shields.io/badge/Release-v0.5.3-2563EB)](https://github.com/panxxpan/Tela-H3-Studio/releases)
+[![最佳兼容引擎: tela v0.5.22 / main](https://img.shields.io/badge/Best%20Engine-tela%20v0.5.22%20%2F%20main-10B981)](https://github.com/sfumato-ai/tela/releases)
 
 [English](./README.md) | **简体中文** | [完整更新日志](./CHANGELOG.zh-CN.md)
 
@@ -25,7 +25,69 @@ Tela Studio 的**新手模式**和**专业模式**均支持简体中文、繁體
 - 语言切换仅影响界面显示，模型标识、用户提示词、CLI 参数和推理载荷保持完全一致。
 - 了解本地化架构、上游更新后的翻译审计流程及添加新语言的方法，请参阅[本地化文档](./docs/I18N.md)。
 
-## 最新更新（v0.4.14）
+## 最新更新（v0.5.3）
+
+- **提示词 `@` 自动补全全面修复与灯箱层级加固**：
+  - 修复聚焦态选中 `<Picture N>` 无法写入的 Bug，提升 `.ref-pop`（`z-index: 115`）与灯箱（`z-index: 125`）层级，补齐「放大编写」弹窗与故事板逐镜卡片 `@` 补全，并支持中文全角 `＠` 触发及 `inpaint` / `extend` / `dub` / 换人场景说明。
+- **长 LoRA 名称 Flex 溢出修复与全站布局加固**：
+  - 修复附加/主 LoRA 选中超长文件名时挤压强度框与删除按钮出界的问题，并全局加固 `.ss-wrap` 与 `.g2/.g3/.g4` 栅格防溢出。
+- **生图全档位 `1MP–16MP` 分辨率阶梯 + 「原图比例 / 原图像素」跟随参考图（[PR #56](https://github.com/panxxpan/Tela-H3-Studio/pull/56)，感谢 [@fivemz](https://github.com/fivemz)）**：
+  - 新增 `1mp` / `2mp` / `4mp` / `6mp` / `8mp` / `12mp` / `16mp`（42 档 32px 对齐）及 `source` 跟随参考图原比例/原像素精确回缩输出。
+- **混合底座与 `ref2v_turbo` 加速 LoRA 识别 & 内置 Turbo 模型 6 步直跑（[PR #63](https://github.com/panxxpan/Tela-H3-Studio/pull/63) / [Issue #61](https://github.com/panxxpan/Tela-H3-Studio/issues/61)、[Issue #64](https://github.com/panxxpan/Tela-H3-Studio/issues/64)，感谢 [@jqiris](https://github.com/jqiris)、[@kumo-31](https://github.com/kumo-31)）**：
+  - 修复 `hybrid (fl2va+ref2va)` 底座 `lora=auto` 退回 25 步及 `ref2v_turbo_8step/4step` 识别，并放行自带 Turbo/6step/4step/distill 蒸馏底座无 LoRA 低步数直跑。
+- **超分原素材/成片对比与灯箱缩放、台词格式提示高亮、图生词语言对齐、步数耗时透显及模型管家高亮定位（[PR #54](https://github.com/panxxpan/Tela-H3-Studio/pull/54)、[#55](https://github.com/panxxpan/Tela-H3-Studio/pull/55)、[#57](https://github.com/panxxpan/Tela-H3-Studio/pull/57)、[#58](https://github.com/panxxpan/Tela-H3-Studio/pull/58)、[#59](https://github.com/panxxpan/Tela-H3-Studio/pull/59)，感谢 [@fivemz](https://github.com/fivemz)）**：
+  - 超分舞台支持原素材与超分成片并排/卷帘/透视对比及灯箱滚轮缩放拖拽，视频提示词支持 `+ 台词` 与 `(S1) says: <d>` 高亮及语法提示，H3-Image AI 写词自动对齐界面语言，渲染信息栏透显步数与耗时，点击缺失依赖芯片一键高亮定位模型管家条目。
+
+### v0.5.2 更新要点
+
+- **全量适配 `sfumato-ai/tela v0.5.22` 引擎（`BEST_TELA_VERSION = "0.5.22"`）**：
+  - 新增原生 FP16 视频 VAE 解码（`--quant vae-video-dec=fp16`）及独立 FP16 VAE 模型条目与就绪校验。
+  - 新增 `TAEH3` 9.9 MB INT8 神经网络实时预览解码器目录（`vae_approx/`）与统一 `--preview` 模式（`auto` / `taeh3_12` / `taeh3_24` / `linear` / `off`），选择 `auto` 时优先检测本地 `TAEH3` 权重以防国内联网卡顿。
+  - 新增 `--quant text=int4` 预编译 W4A8 护栏与 `--quant text=w4a16` CPU 重打包选项，并适配 `tela quantize` v2 混合精度参数（`--av-lambda`、`--keep-int8-blocks`）。
+- **RSA-2048 + SHA-256 双层官方正版完整性与防倒卖保护**：
+  - 引入 `studio/core/integrity_guard.py` 与 `Source-Available Community License v1.1` 严格禁止商业倒卖条款，新增启动原作者及防骗仅退款声明弹窗（顶栏「免费正版 · panxxpan」徽章）、逐任务校验拦截门禁以及断网/篡改不可关闭锁定告警弹窗。
+
+### v0.5.1 更新要点
+
+- **启动可靠性与浏览器兼容性加固**：
+  - 覆盖 Windows 注册表 `.js` `text/plain` 异常 MIME 映射，补充 `studio/app.py` 直接启动 `sys.path` 保护、旧版 Chromium `Object.hasOwn`/`at`/`replaceAll` Polyfill、静态资源 `?v=0.5.1` 防缓存、弹性弹窗打开容错及 8 秒启动诊断看门狗。
+- **轻量缩略图缓存与舞台解码显存释放（[PR #50](https://github.com/panxxpan/Tela-H3-Studio/pull/50)，感谢 [@pokedo0](https://github.com/pokedo0)）**：
+  - 新增 `/api/thumb` JPEG 缩略图缓存（画廊 `<img loading="lazy">` 零视频解码占用），并支持保护画中画的舞台 `<video>` 解码显存释放与 DOM 复用。
+- **自动关机、统一通知、0.1 MP 试片、画廊收藏与舞台参数面板（[PR #52](https://github.com/panxxpan/Tela-H3-Studio/pull/52)、[PR #51](https://github.com/panxxpan/Tela-H3-Studio/pull/51)，感谢 [@pokedo0](https://github.com/pokedo0)、[@chenyufei434-glitch](https://github.com/chenyufei434-glitch)）**：
+  - 新增队列完成后自动关机及顶部实时倒计时取消横幅、Windows 原生 WinRT Toast 通知 + 三音符提示音（`video_done.wav` + `<audio silent="true"/>` 防重叠）、`0.1 MP` 极速试片预设、画廊星标收藏（「★ 仅看收藏」）及可折叠舞台「生成参数」面板。
+- **Kohya LoRA 识别、扁平附加目录与可搜索 LoRA 下拉（[PR #47](https://github.com/panxxpan/Tela-H3-Studio/pull/47)、[PR #48](https://github.com/panxxpan/Tela-H3-Studio/pull/48)、[PR #49](https://github.com/panxxpan/Tela-H3-Studio/pull/49)，感谢 [@MarsSovereign](https://github.com/MarsSovereign)）**：
+  - 支持 Kohya 格式 H3 LoRA 识别、ComfyUI 分组 `w4/w6`（`weight_s_rel`）TE 提示、附加目录扁平 `.safetensors` 发现、可搜索 LoRA 下拉菜单以及小数输入修复。
+- **视频换人 `<Picture 2..7>` 拖拽多图与写词输入管理（[Issue #53](https://github.com/panxxpan/Tela-H3-Studio/issues/53)，感谢 [@Jimmy9511](https://github.com/Jimmy9511)）**：
+  - 新增视频换人 `<Picture 2..7>` 拖拽多图上传、逐图用途标签与 AI 写词输入项管理面板。
+
+### v0.5.0 更新要点
+
+- **全量适配 `sfumato-ai/tela v0.5.21` 内核（`BEST_TELA_VERSION = "0.5.21"`）**：
+  - 视频工作区新增无损 `-c:v copy` 视频配音（`--dub`）与多帧音画无缝续写（`--extend [:frames][:at=idx][:no-audio][:soft]`）子模式；
+  - 支持基础 H3 组合引导（`--guidance` 与 `--slg`）、精炼器主机内存驻留（`--refiner-residency host`，LoRA 推理约省 1.5 GiB 显存）及可复现成片元数据策略（`--metadata embed|sidecar|none`）；
+  - 通过加载期 rank-8 AdaLN 投影直接兼容未剪枝 Comfy-Org 原版 H3 权重（`minimax_h3_{fl2va,ref2va}_{bf16,int8_convrot}`），接入 `tela doctor --json` CUDA kernel-image 自检（`kernel_image_ok`），并为 `--dub`/`--extend`/`--from` 补齐 Windows 非 ASCII 安全路径中转。
+- **全栈清晰分层架构重构（v0.5.0 Full-Stack Clean Architecture Refactoring）**：
+  - **后端严格单向分层拆解**：将原 16,668 行单文件后端拆解为严格单向依赖的分层架构（`studio/core`、`studio/catalog`、`studio/schemas`、`studio/runtime`、`studio/compilers`、`studio/services`、`studio/routes`），保留 199 行向后兼容的 `studio/app.py` 门面层，并引入可组合 Pydantic Mixin、`DEPRECATED_FIELD_ALIASES` 旧字段迁移器与 `TASK_REGISTRY` 任务注册表。
+  - **前端零构建原生 ES Modules 模块化**：将原 14,065 行单文件 HTML 拆解为 3,450 行 HTML 外壳 + 3 个模块化 CSS 样式表 + 11 个零构建原生 ES 模块（`core`、`components`、`workspaces`、`modals`），引入 `StudioStore` 事务批处理、3 重防抖闭环 `BindingEngine`、按键分域 `AbortController` 预览取消、`<script type="importmap">` 映射以及 `/static/` `Cache-Control: no-cache` 响应头。
+  - **自更新器原子级孤儿清理**：增强自更新器的原子级白名单清理能力，在版本升级与回滚流程中安全清理遗留孤儿文件与空目录。
+
+### v0.4.15 更新要点
+
+- **4 路模型下载源智能路由与并发分片加速（[PR #42](https://github.com/panxxpan/Tela-H3-Studio/pull/42)，感谢 [@pokedo0](https://github.com/pokedo0)）**：
+  - 新增下载源选择（自动智能 / HF-Mirror / HuggingFace 官方 / ModelScope 魔搭），模型管家与全局设置实时联动持久化，内置 HTTP Range 8 并发断点续传下载器（`studio/fast_hf_downloader.py`）与同源单线程平滑回退，并补充 Singularity 官方 HuggingFace 源。
+- **作品画廊翻页、舞台一键「清除预览」与品牌图标（[Issue #40](https://github.com/panxxpan/Tela-H3-Studio/issues/40)、[#38](https://github.com/panxxpan/Tela-H3-Studio/issues/38)，感谢 [@YN-WeiWei](https://github.com/YN-WeiWei)、[@34262315716](https://github.com/34262315716)）**：
+  - 移除 `/api/gallery` 的 24 条硬截断上限并支持分页查询，前端画廊每页 12 项自由翻页；四大舞台新增「清除预览」（仅重置预览区，不删磁盘原片）；补充 SVG 网站图标及 `/favicon.ico`。
+- **扩展扫描 `models/unet` 与 `checkpoints`、补齐 Pillow 依赖与可见显存策略（[Issue #37](https://github.com/panxxpan/Tela-H3-Studio/issues/37)、[#35](https://github.com/panxxpan/Tela-H3-Studio/issues/35)、[#39](https://github.com/panxxpan/Tela-H3-Studio/issues/39)，感谢 [@34262315716](https://github.com/34262315716)、[@MarsSovereign](https://github.com/MarsSovereign)）**：
+  - 自动扫描 `models/unet/` 与 `models/checkpoints/` 兼容 H3 底模（去重解析），并对非 `diffusion_models` 目录模型自动传绝对路径；补齐 `requirements.txt` 与 `studio/bootstrap.ps1` 的 `pillow>=10.0.0` 依赖以支撑图像色调迁移。
+  - 在新手/专业显存状态条内直接显示生效的 `--vram-budget`、`--qkv-chunk`、`--preload-codecs`、`--gpu-limit` 与自动按阶段流式卸载策略，不再隐藏于折叠日志。
+- **故事板支持原始参考图、潜空间二采 Refine 提示与内置流派保留画布（[Issue #44](https://github.com/panxxpan/Tela-H3-Studio/issues/44)、[#41](https://github.com/panxxpan/Tela-H3-Studio/issues/41)、[#43](https://github.com/panxxpan/Tela-H3-Studio/issues/43)，感谢 [@MarsSovereign](https://github.com/MarsSovereign)、[@wanshengvip-svg](https://github.com/wanshengvip-svg)、[@pokedo0](https://github.com/pokedo0)）**：
+  - 故事板支持上传全局及单镜原始参考图（`--ref` / `sh.ref`），支持在 `v0.5.13+` 上与首尾帧及承接上一镜混用；解除 `v0.5.20+` 故事板与 `--latent-upscaler` 限制，增加 `split` 与滑窗 L3 互斥提示及 `refine` 二段实时步数估算。
+  - 点击专业模式内置流派卡默认保留用户已选画幅/像素/时长，自定义保存配方仍完整恢复画布。
+- **设置弹窗关闭自动保存、工作区参数持久化与提示词放大弹窗**：
+  - 修改「全局设置」后点 `×` / 遮罩 / `Esc` 自动保存并生效（提供显式「放弃更改」按钮）；自动记忆画幅/时长/二采/超分/流派等常用参数并在下次打开恢复（支持一键「恢复默认参数」，绝不误存临时素材路径）。
+  - 所有正向/负向与故事板逐镜提示词框新增 `⤢ 放大` 独立编辑弹窗，支持实时字数/`||` 段数统计、`Ctrl+Enter` 确认与 `@` 引用联想。
+
+### v0.4.14 更新要点
 
 - **彻底修复「参考视频 5 秒，生成变 4 秒」截短问题**：
   - 将换人新手/专业模式及后端/MCP 默认「试片起始秒」由 `4.0` 改为 **`0`**（上传 ≤ 5.5s 参考视频自动归零，更长视频自动前移防剩余不足 5s）；`preview_5s` 改用精确 `-frames:v 124 -t 5.18`（5.17s），避免 `-t 5.1`（122–123 帧）被 `17k + 5` 网格向下取整到 `107 帧 (4.46s)`。
@@ -130,11 +192,11 @@ Tela Studio 的**新手模式**和**专业模式**均支持简体中文、繁體
 - **磁盘空间**：预留 40GB 以上空间放模型（4-bit Qwen3-VL 与 Viggle INT4 体积均减半，且支持只读复用 ComfyUI 目录已有模型）。
 - **系统内存**：物理内存不超过 32GB 的电脑，建议把 Windows 虚拟内存设为 45GB–65GB（放在固态硬盘上），界面会自动读取本机真实可用提交内存给出防爆提醒。
 - **Python**：Python 3.9 以上。没装也没关系，首次启动会自动下载免安装版 Python 3.12。
-- **Tela 引擎**：到 [tela Releases](https://github.com/sfumato-ai/tela/releases) 下载 `tela-windows-x86_64-cu134.zip`（CUDA 13+ 驱动）或 `tela-windows-x86_64-cu128.zip` 并解压（若使用原生 **RelayVSR / SeedVR2** 超分，需使用最新 `tela main` 构建版）。最佳兼容 **tela v0.5.20 / main**（通过严格 L0 版本门禁向后兼容 `v0.5.1+`）。
+- **Tela 引擎**：到 [tela Releases](https://github.com/sfumato-ai/tela/releases) 下载 `tela-windows-x86_64-cu134.zip`（CUDA 13+ 驱动）或 `tela-windows-x86_64-cu128.zip` 并解压（若使用原生 **RelayVSR / SeedVR2** 超分，需使用最新 `tela main` 构建版）。最佳兼容 **tela v0.5.22 / main**（通过严格 L0 版本门禁向后兼容 `v0.5.1+`）。
 
 ## 安装
 
-1. 前往 [Releases](https://github.com/panxxpan/Tela-H3-Studio/releases) 下载 `Tela-H3-Studio-v0.4.14.zip`（或点 Code → Download ZIP）并解压。
+1. 前往 [Releases](https://github.com/panxxpan/Tela-H3-Studio/releases) 下载 `Tela-H3-Studio-v0.5.3.zip`（或点 Code → Download ZIP）并解压。
 2. 把 `studio/` 文件夹、`run_tela.py` 和 `启动Tela创作中台.bat` 放进 `tela` 解压目录，与 `bin` 同级：
 
    ```text
@@ -170,6 +232,10 @@ Tela Studio 的**新手模式**和**专业模式**均支持简体中文、繁體
 ## 致谢
 
 感谢社区伙伴与上游项目对 Tela Studio 的贡献与支持：
+
+- **[@fivemz](https://github.com/fivemz)** — 贡献生图全档位 `1MP–16MP` 与原图比例/像素跟随、超分对比与灯箱缩放、台词格式高亮、图生词语言对齐、步数耗时透显及模型管家高亮定位等多项改进，合入 `v0.5.3`（[PR #54](https://github.com/panxxpan/Tela-H3-Studio/pull/54)–[#59](https://github.com/panxxpan/Tela-H3-Studio/pull/59)）。
+- **[@jqiris](https://github.com/jqiris)** — 贡献 `hybrid (fl2va+ref2va)` 混合底座与 `ref2v_turbo_8step/4step` 加速 LoRA 识别修复，合入 `v0.5.3`（[PR #63](https://github.com/panxxpan/Tela-H3-Studio/pull/63) / [Issue #61](https://github.com/panxxpan/Tela-H3-Studio/issues/61)）。
+- **[@kumo-31](https://github.com/kumo-31)** — 反馈内置 Turbo/蒸馏底座无 LoRA 6 步直跑被 L3 拦截问题，推动 `v0.5.3` 放行支持（[Issue #64](https://github.com/panxxpan/Tela-H3-Studio/issues/64)）。
 
 - **[@98jinshanshan](https://github.com/98jinshanshan)** — 贡献模型管家校准/扫描操作拆分与运行按钮上方模式就绪状态条，合入 `v0.4.12`（[PR #31](https://github.com/panxxpan/Tela-H3-Studio/pull/31)、[PR #32](https://github.com/panxxpan/Tela-H3-Studio/pull/32)）。
 - **[@wangqianreally](https://github.com/wangqianreally)** — 贡献换人舞台「洋葱皮叠加对比（Onion Skin）」功能及三语本地化，合入 `v0.4.12`（[PR #33](https://github.com/panxxpan/Tela-H3-Studio/pull/33)）。

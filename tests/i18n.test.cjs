@@ -5,6 +5,59 @@ const path = require('node:path');
 const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
+const listFilesSorted = (relDir, ext) => {
+  const absDir = path.join(root, relDir);
+  if (!fs.existsSync(absDir)) return [];
+  const out = [];
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith(ext)) {
+        out.push(path.relative(root, full).replace(/\\/g, '/'));
+      }
+    }
+  };
+  walk(absDir);
+  return out.sort();
+};
+const readFrontendCorpus = () => {
+  const parts = [read('studio/static/index.html')];
+  for (const rel of listFilesSorted('studio/static/css', '.css')) parts.push(read(rel));
+  for (const rel of listFilesSorted('studio/static/js', '.js')) parts.push(read(rel));
+  return parts.join('\n');
+};
+const stripEsmForVm = src => src
+  .replace(/^[ \t]*import[ \t]+['"][^'"]+['"][ \t]*;?(?:[ \t]*\/\/[^\n]*)?[ \t]*$/gm, '')
+  .replace(/^[ \t]*import[ \t]+(?:[^;'"()=\n]+|,\s*\{[^}]*\}|\{[^}]*\})*?\bfrom[ \t]+['"][^'"]+['"][ \t]*;?(?:[ \t]*\/\/[^\n]*)?[ \t]*$/gm, '')
+  .replace(/^[ \t]*export[ \t]+\*[^;\n]*;?(?:[ \t]*\/\/[^\n]*)?[ \t]*$/gm, '')
+  .replace(/^[ \t]*export[ \t]*\{[^}]*\}(?:[ \t]*from[ \t]+['"][^'"]+['"])?[ \t]*;?(?:[ \t]*\/\/[^\n]*)?[ \t]*$/gm, '')
+  .replace(/^[ \t]*export[ \t]+async[ \t]+function\b/gm, 'async function')
+  .replace(/^[ \t]*export[ \t]+function\b/gm, 'function')
+  .replace(/^[ \t]*export[ \t]+const\b/gm, 'const')
+  .replace(/^[ \t]*export[ \t]+let\b/gm, 'let')
+  .replace(/^[ \t]*export[ \t]+var\b/gm, 'var')
+  .replace(/^[ \t]*export[ \t]+class\b/gm, 'class')
+  .replace(/^[ \t]*export[ \t]+default[ \t]+/gm, '');
+const readFrontendScript = () => {
+  const orderAbs = path.join(root, 'studio/static/js/module_order.json');
+  const html = read('studio/static/index.html');
+  if (!fs.existsSync(orderAbs)) {
+    return html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  }
+  const order = JSON.parse(fs.readFileSync(orderAbs, 'utf8'));
+  const chunks = order.map(rel => {
+    const norm = rel.startsWith('studio/static/') ? rel : `studio/static/${rel.replace(/^\/+/, '')}`;
+    return stripEsmForVm(read(norm));
+  });
+  for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = m[1] || '';
+    if (/\bsrc\s*=/i.test(attrs) || /\bdata-theme-init\b/i.test(attrs)) continue;
+    if (/\btype\s*=\s*['"]?(?:importmap|module)\b/i.test(attrs)) continue;
+    if (m[2] && m[2].trim()) chunks.push(m[2]);
+  }
+  return chunks.join('\n');
+};
 
 // A small DOM fixture exercises the actual localization runtime without browser dependencies.
 class TextNode {
@@ -117,20 +170,8 @@ test('English covers Chinese keys and complete source phrases',()=>{
     assert.match(key, /[\u3400-\u9fff]/, key);
   }
   for(const [key,value] of Object.entries(en)) {assert.ok(value.trim(),key);assert.ok(!/[\u3400-\u9fff]/.test(value),key);}
-  const html=read('studio/static/index.html').replace(/<div class="language-switch"[\s\S]*?<\/div>/,'');
+  const html=readFrontendCorpus().replace(/<div class="language-switch"[\s\S]*?<\/div>/,'');
   for(const phrase of html.match(/[\u3400-\u9fff]+/g)||[]) assert.ok(Object.hasOwn(en,phrase),phrase);
-});
-test('ROCm swap labels, complete hints and audio toast use localized copy',async()=>{
-  const f=await fixture('en');
-  assert.equal(f.i18n.text('输出帧数'),'Output frames');
-  assert.equal(f.i18n.text('注意力精度'),'Attention precision');
-  assert.equal(f.i18n.text('自动'),'Auto');
-  assert.equal(f.i18n.text('原动作视频不含音轨'),'Source motion video has no audio track');
-  assert.equal(f.i18n.text('当前引擎不支持换人，请更新引擎。'),
-    "This engine doesn’t support character swapping. Please update the engine.");
-  const en=JSON.parse(read('studio/static/locales/en.json'));
-  assert.equal(Object.hasOwn(en,'需要'),false);
-  assert.equal(Object.hasOwn(en,'请上传包含音轨的有声视频'),false);
 });
 test('generation payloads stay identical across languages for all tasks and modes',async()=>{
   const f=await fixture(); const forms=new Map();
@@ -138,7 +179,7 @@ test('generation payloads stay identical across languages for all tasks and mode
     if(!forms.has(id)) forms.set(id,{value:'auto',checked:true});return forms.get(id);
   };
   f.context.window.addEventListener=()=>{};
-  const script=read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1];
+  const script=readFrontendScript();
   f.context.I18n=f.i18n; vm.runInContext(script,f.context);
   vm.runInContext("state.video.prompt='视频生成：猫';state.image.prompt='生图：猫';state.swap.customPrompt='换人：猫';state.swap.roleDesc='角色：猫'",f.context);
   for(const mode of ['beginner','pro']) for(const task of ['image','video','swap','upscale']) {
@@ -178,7 +219,7 @@ test('Beginner swap blur_mode syncs and drag-drop prevents navigation while uplo
     if(url==='/api/upload'){uploaded.push(opts);return{ok:true,json:async()=>({path:'/up/r.png',url:'/outputs/uploads/r.png',orig_name:'r.png',media_type:'image',meta:{}})};}
     return{ok:true,json:async()=>({})};
   };
-  const script=read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1];
+  const script=readFrontendScript();
   f.context.I18n=f.i18n; vm.runInContext(script,f.context);
 
   // 1. Beginner blur_mode sync & payload parity
@@ -209,8 +250,8 @@ test('Beginner swap blur_mode syncs and drag-drop prevents navigation while uplo
 });
 
 test('Storyboard Dual-Mode cleanly separates Frame+Text cuts and RefMod Pack mode plus v0.4.5 UI controls',async()=>{
-  const html=read('studio/static/index.html');
-  assert.ok(html.includes('<title>Tela Studio v0.4.14</title>'));
+  const html=readFrontendCorpus();
+  assert.ok(html.includes('<title>Tela Studio v0.5.3</title>'));
   assert.ok(html.includes('id="bShotFirstDrop"')&&html.includes('id="bShotLastDrop"'));
   assert.ok(html.includes('id="pShotFirstDrop"')&&html.includes('id="pShotLastDrop"'));
   assert.ok(html.includes('id="bShotsModeSeg"')&&html.includes('id="pShotsModeSeg"'));
@@ -231,7 +272,7 @@ test('Storyboard Dual-Mode cleanly separates Frame+Text cuts and RefMod Pack mod
   f.context.FormData=class{};
   f.context.fetch=async()=>({ok:true,json:async()=>({})});
   f.context.I18n=f.i18n;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
+  vm.runInContext(readFrontendScript(),f.context);
 
   // Mode 1: Start/End Frames + Text Cuts (hides per-shot & global RefMod clutter)
   vm.runInContext("appStatus={models:{available_refmods:[{name:'alice',concept:'character'}]}};setVidSubmode('shots');setShotsMode('frames');",f.context);
@@ -271,7 +312,6 @@ test('Storyboard Dual-Mode cleanly separates Frame+Text cuts and RefMod Pack mod
 });
 
 test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod management, and Model Manager sorting',async()=>{
-  const html=read('studio/static/index.html');
   const f=await fixture(); const forms=new Map();
   const makeCls=()=>({set:new Set(),toggle(c,force){const on=force===undefined?!this.set.has(c):!!force;if(on)this.set.add(c);else this.set.delete(c);return on;},add(...cs){cs.forEach(c=>this.set.add(c));},remove(...cs){cs.forEach(c=>this.set.delete(c));},contains(c){return this.set.has(c);}});
   const getEl=id=>{
@@ -287,7 +327,7 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   const calls=[];
   f.context.fetch=async(url,opts)=>{calls.push({url,method:opts?.method||'GET'});return {ok:true,json:async()=>({ok:true,models:{available_refmods:[]},env:{doctor:{}}})};};
   f.context.I18n=f.i18n;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
+  vm.runInContext(readFrontendScript(),f.context);
 
   // 1. Multi-ref mouse drag-to-reorder + <Picture N> renumbering across all 4 lists
   vm.runInContext(`
@@ -350,39 +390,9 @@ test('v0.4.5 multi-ref drag-reorder, Pika follow-shot-1 preservation, RefMod man
   const catHtml=forms.get('mgrCatalogList').innerHTML;
   assert.ok(catHtml.includes('cat-row cat-req'));
   assert.ok(catHtml.indexOf('Video VAE')<catHtml.indexOf('Optional'));
-  vm.runInContext(`
-    appStatus.env.doctor={backend:'rocm',gpu_arch:'gfx1100',cc_supported:true,vram_total_gb:16,
-      capabilities:{dit_quant:['w4a8','int8']}};
-    appStatus.env.cublas_ok=false;
-    appStatus.env.driver={driver_ok:false};
-    appStatus.models.catalog.push(
-      {id:'dit_image_w4a8',name:'Local Image',filename:'image.safetensors',installed:false,size_gb:11.7},
-      {id:'image_vae_2d',name:'Image VAE',installed:true,size_gb:1},
-      {id:'qwen3vl_int8',name:'Qwen INT8',installed:false,size_gb:27.1});
-    renderModelManager();
-  `,f.context);
-  assert.equal(vm.runInContext('imageReferenceLimit()',f.context),4);
-  assert.match(forms.get('mgrHwTitle').textContent,/ROCm gfx1100/);
-  assert.doesNotMatch(forms.get('mgrHwTitle').textContent,/CUDA|sm_/);
-  assert.match(forms.get('mgrPrecSeg').innerHTML,/W4A8/);
-  assert.doesNotMatch(forms.get('mgrPrecSeg').innerHTML,/INT4/);
-  assert.ok(forms.get('mgrQuantTools').classList.contains('hidden'));
-  assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
-  vm.runInContext(`appStatus.env.driver.backend='rocm'; renderModelManager();`,f.context);
-  assert.ok(!forms.get('mgrEnvWarn').classList.contains('hidden'));
-  vm.runInContext(`appStatus.env.driver.driver_ok=true; renderModelManager();`,f.context);
-  assert.ok(forms.get('mgrEnvWarn').classList.contains('hidden'));
-  assert.match(forms.get('mgrPkgGrid').innerHTML,/H3 Image/);
-  assert.doesNotMatch(forms.get('mgrPkgGrid').innerHTML,/Ref2VA|Pika/);
-  assert.equal(forms.get('mgrDlTotal').textContent,'27.1 GB');
-  const amdHtml=forms.get('mgrCatalogList').innerHTML;
-  assert.match(amdHtml,/Local Image/);
-  assert.doesNotMatch(amdHtml,/Video VAE|downloadSingleModel\('dit_image_w4a8'\)/);
-  assert.match(amdHtml,/downloadSingleModel\('qwen3vl_int8'\)/);
 });
 
 test('multi-item queue refreshes gallery on every intermediate completion and handles trailing failure cleanly',async()=>{
-  const html=read('studio/static/index.html');
   const f=await fixture(); const forms=new Map();
   const makeCls=()=>({set:new Set(),toggle(c,force){const on=force===undefined?!this.set.has(c):!!force;if(on)this.set.add(c);else this.set.delete(c);return on;},add(...cs){cs.forEach(c=>this.set.add(c));},remove(...cs){cs.forEach(c=>this.set.delete(c));},contains(c){return this.set.has(c);}});
   const getEl=id=>{
@@ -409,7 +419,7 @@ test('multi-item queue refreshes gallery on every intermediate completion and ha
     return {ok:true,json:async()=>({ok:true})};
   };
   f.context.I18n=f.i18n;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
+  vm.runInContext(readFrontendScript(),f.context);
 
   // Boot at completion_seq=0 on video tab, then Item 1 finishes while Item 2 is ALREADY active
   vm.runInContext("task='video'; lastSeenCompletionSeq=0;",f.context);
@@ -445,7 +455,7 @@ test('multi-item queue refreshes gallery on every intermediate completion and ha
 });
 
 test('v0.4.7 upscale workspace, res_2s, RAM budget UI, object-fit:contain refs, and submode payload isolation',async()=>{
-  const html=read('studio/static/index.html');
+  const html=readFrontendCorpus();
   for(const tok of [
     'id="tab-upscale"','id="b-upscale"','id="p-upscale"','id="st-upscale"',
     'id="cfgRamBudgetMode"','id="cfgRamCustomGb"','id="cfgSpillDir"',
@@ -470,7 +480,7 @@ test('v0.4.7 upscale workspace, res_2s, RAM budget UI, object-fit:contain refs, 
   f.context.FormData=class{};
   f.context.fetch=async()=>({ok:true,json:async()=>({})});
   f.context.I18n=f.i18n;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
+  vm.runInContext(readFrontendScript(),f.context);
 
   // Submode isolation: leaving inpaint to standard must strip mask_path
   vm.runInContext("task='video';mode='pro';setVidSubmode('inpaint');state.video.maskPath='/tmp/m.png';setVidSubmode('standard');",f.context);
@@ -614,7 +624,7 @@ test('v0.4.11 log auto-scroll, scheduler presets, multi-LoRA, storyboard split, 
   f.context.setTimeout=()=>1;
   f.context.clearTimeout=()=>{};
 
-  const script=read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1];
+  const script=readFrontendScript();
   f.context.I18n=f.i18n;
   vm.runInContext(script,f.context);
 
@@ -763,7 +773,7 @@ test('PR #31-#33 audit, extra model dirs, storage dedup, and custom resolution U
     return{ok:true,json:async()=>({ok:true})};
   };
   f.context.I18n=f.i18n;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
+  vm.runInContext(readFrontendScript(),f.context);
   f.context.loadGallery=()=>{galleryLoaded++;};
 
   // 1. PR #31: separate FFmpeg calibrate vs force update, and read-only scan
@@ -842,6 +852,7 @@ test('PR #31-#33 audit, extra model dirs, storage dedup, and custom resolution U
 test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-detect, prompt guide modal, and color match',async()=>{
   const i18nCss=read('studio/static/i18n.css');
   const html=read('studio/static/index.html');
+  const corpus=readFrontendCorpus();
 
   // CSS & HTML structure contracts (Plan 1A, A1, A2, B1, B2 + Right-Docked HW Monitor, Centered Tabs, Scroll-Free Rail, Active Header)
   assert.doesNotMatch(i18nCss,/@media \(max-width: 1200px\)\s*\{\s*html\[lang="en"\] \.topbar/);
@@ -858,10 +869,10 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
     'data-pg-topic="image"','id="psFillTplBtn"','overflow: hidden; flex-shrink: 0;',
     'id="bImgColorMatch"','id="piColorMatch"'
   ]){
-    assert.ok(html.includes(tok),`missing HTML/CSS contract: ${tok}`);
+    assert.ok(corpus.includes(tok),`missing HTML/CSS contract: ${tok}`);
   }
-  assert.equal(html.split('async function aiWatchSwapPrompt(').length,2,'duplicate aiWatchSwapPrompt definitions must be removed');
-  assert.ok(!html.includes('overflow-x: auto') || !html.slice(html.indexOf('.p-rail {'),html.indexOf('.rail-cap')).includes('overflow-x: auto'),'.p-rail must not show a horizontal scrollbar');
+  assert.equal(corpus.split('async function aiWatchSwapPrompt(').length,2,'duplicate aiWatchSwapPrompt definitions must be removed');
+  assert.ok(!corpus.includes('overflow-x: auto') || !corpus.slice(corpus.indexOf('.p-rail {'),corpus.indexOf('.rail-cap')).includes('overflow-x: auto'),'.p-rail must not show a horizontal scrollbar');
   // B1 must NOT have preset-fill buttons inside promptGuideModal
   const guideSlice=html.slice(html.indexOf('id="promptGuideModal"'),html.indexOf('<!-- Fullscreen Restart Overlay -->'));
   assert.ok(!guideSlice.includes('fillPrompt')&&!guideSlice.includes('saveCurrentPrompt'),'promptGuideModal must remain reference-only without preset injection');
@@ -900,7 +911,7 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
     return{ok:true,json:async()=>({ok:true})};
   };
   f.context.I18n=f.i18n;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],f.context);
+  vm.runInContext(readFrontendScript(),f.context);
 
   // Plan 1A: syncLayoutStickyOffsets reads topbar & proRail heights with hwbar-h fixed 0px
   vm.runInContext("mode='pro';syncLayoutStickyOffsets();",f.context);
@@ -927,27 +938,6 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
   vm.runInContext("toggleHwDock();",f.context);
   assert.ok(!getEl('hwDock').classList.contains('collapsed'));
   assert.equal(getEl('hwDockArrow').textContent,'›');
-
-  const savedFetch=f.context.fetch;
-  const amd={ok:true,vendor:'amd',name:'Radeon',util:null,mem_used_gb:null,mem_total_gb:16,mem_shared_gb:null};
-  f.context.fetch=async()=>({ok:true,json:async()=>({ok:true,gpu:amd})});
-  await vm.runInContext('refreshHw()',f.context);
-  assert.equal(getEl('hwGpu').textContent,'--');
-  assert.equal(getEl('hwDockMini').textContent,'--');
-  assert.equal(getEl('hwVram').textContent,'--/16.0G');
-  assert.equal(getEl('hwSharedRow').hidden,false);
-  assert.equal(getEl('hwShared').textContent,'--');
-  Object.assign(amd,{util:0,mem_used_gb:0,mem_shared_gb:0.25});
-  await vm.runInContext('refreshHw()',f.context);
-  assert.equal(getEl('hwGpu').textContent,'0%');
-  assert.equal(getEl('hwVram').textContent,'0.0/16.0G');
-  assert.equal(getEl('hwShared').textContent,'0.25G');
-  amd.mem_used_gb=12;
-  await vm.runInContext('refreshHw()',f.context);
-  assert.equal(getEl('hwVramBar').style.width,'75.0%');
-  f.context.fetch=savedFetch;
-  await vm.runInContext('refreshHw()',f.context);
-  assert.equal(getEl('hwSharedRow').hidden,true);
 
   // A2: logPanel auto-collapses on non-error completion
   getEl('logPanel').classList.remove('hidden');
@@ -1066,369 +1056,368 @@ test('Phase 2 UI layout framework, hwbar, log auto-collapse, watch-prompt, cut-d
   assert.equal(vm.runInContext("state.swap.startSec",f.context),4.5);
 });
 
-test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match settings',async()=>{
-  const f=await fixture(); const forms=new Map(); const buttons=[{},{}];
-  const get=id=>{
-    if(!forms.has(id)) forms.set(id,{value:'auto',checked:true,style:{},classList:{toggle(){}}});
-    return forms.get(id);
-  };
-  f.context.document.getElementById=get;
-  f.context.document.querySelectorAll=s=>s.includes('data-val="inpaint"')?buttons:[];
-  f.context.window.addEventListener=()=>{};
-  f.context.I18n=f.i18n;
-  const run=s=>vm.runInContext(s,f.context);
-  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
-  run(`task='image'; schedulePreview=()=>{};
-    appStatus={env:{doctor:{backend:'rocm',capabilities:{inpaint:true,dit_quant:['int8']}}},
-      models:{available_dit:[{role:'image',precision:'int8'},{role:'image',precision:'w4a8'},{role:'ref2va',precision:'int8'}]}};
-    Object.assign(state.image,{submode:'inpaint',canvasPath:'底图.png',maskPath:'遮罩.png',maskGrow:4,
-      maskFeather:8,maskInvert:true,diffDiffusion:'on',denoise:0.75,facefix:true,colorMatch:'reinhard',lora:'none'});
-    updateImgEngineBadge(); syncInpaintField('image','facefix',true);`);
-  assert.equal(run('rocmImageModels().length'),1);
-  assert.ok(buttons.every(b=>!b.disabled && !b.textContent.includes('FaceFix')));
-  for(const prefix of ['b','p']) {
-    assert.match(get(prefix+'ImgEngineBadge').textContent,/H3 Image/);
-    assert.equal(get(prefix+'iFacefix').checked,false);
-    assert.equal(get(prefix+'iFacefix').disabled,true);
-  }
-  for(const id of ['bImgColorMatch','piColorMatch']) {
-    assert.equal(get(id).value,'off'); assert.equal(get(id).disabled,true);
-  }
-  for(const ui of ['beginner','pro']) {
-    const p=run(`mode='${ui}'; buildTaskPayload(true)`);
-    assert.equal(p.facefix,false); assert.equal(p.color_match,'off'); assert.equal(p.lora,'none');
-    assert.equal(p.canvas_path,'底图.png'); assert.equal(p.mask_path,'遮罩.png');
-    assert.equal(p.mask_invert,true); assert.equal(p.mask_grow,4); assert.equal(p.mask_feather,8);
-    assert.equal(p.diff_diffusion,'on'); assert.equal(p.denoise,0.75);
-  }
-  run(`state.image.submode='standard'; updateImgEngineBadge()`);
-  assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
-  assert.equal(run('buildTaskPayload(true).mask_path'),'');
-  assert.equal(get('piColorMatch').disabled,false);
-  run(`state.image.submode='inpaint'; delete appStatus.env.doctor.capabilities.inpaint; updateImgEngineBadge()`);
-  assert.ok(buttons.every(b=>b.disabled));
-  assert.doesNotMatch(get('bImgEngineBadge').textContent,/Pika/);
-  run(`appStatus.env.doctor.backend='cuda'; updateImgEngineBadge(); syncInpaintField('image','facefix',true)`);
-  assert.match(get('pImgEngineBadge').textContent,/Ref2VA/);
-  assert.equal(get('piFacefix').disabled,false);
-  assert.equal(run('buildTaskPayload(true).facefix'),true);
-  assert.equal(run('buildTaskPayload(true).color_match'),'reinhard');
-});
-
-test('ROCm swap restores duration and start controls without implicit 39 frames',async()=>{
-  const f=await fixture(), forms=new Map(); const vm=require('vm');
-  const html=read('studio/static/index.html');
-  const makeCls=()=>{const set=new Set();return{set,toggle(c,force){const on=force===undefined?!set.has(c):!!force;if(on)set.add(c);else set.delete(c);return on;},add(...cs){cs.forEach(c=>set.add(c));},remove(...cs){cs.forEach(c=>set.delete(c));},contains(c){return set.has(c);}};};
-  const get=id=>{
-    if(!forms.has(id)) forms.set(id,{id,value:'',checked:false,textContent:'',innerHTML:'',placeholder:'',options:[],selectedOptions:[],dataset:{},style:{},classList:makeCls(),
-      querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},getAttribute:()=>'',setAttribute(){}});
-    return forms.get(id);
-  };
-  f.context.document.getElementById=get;
-  f.context.document.documentElement={classList:makeCls()};
-  f.context.document.querySelector=()=>({after(){},classList:makeCls(),dataset:{}});
-  f.context.document.querySelectorAll=()=>[];
-  f.context.window.addEventListener=()=>{};
-  f.context.setTimeout=()=>1; f.context.clearTimeout=()=>{};
-  f.context.I18n=f.i18n;
-  const run=s=>vm.runInContext(s,f.context);
-  run(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
-  run(`task='swap';
-    ['renderSwapDrops','renderSwapExtraList','refreshCompatibilitySelects','renderExtraLoras','renderRefmodLists','syncLatentUpscale','syncSparkReblockReuse','syncChainedUpscale','syncControlField','renderDialList','schedulePreview','updateSwapPinsHint','updateSwapCustomPreview','_refreshChainedUpscaleUi','refreshOom','updateCli','setSwapCharType'].forEach(n=>{ globalThis[n]=()=>{}; });
-    appStatus={env:{doctor:{backend:'rocm',capabilities:{swap:true,swap_engines:['viggle_swap'],swap_cli:'remake-swap',swap_attention:['ck-int8-tiled']}}}};
-    setRocmSwapControls(true);`);
-
-  // Restored original controls are no longer hidden/forced to 39 by ROCm CSS/markup.
-  assert.ok(!html.includes('.rocm-swap #bSwapDurWrap'));
-  assert.ok(!html.includes('.rocm-swap #pSwapDurWrap'));
-  assert.ok(!html.includes('.rocm-swap #psExtraWrap'));
-  assert.ok(!html.includes('id="bSwapFrames" value="39"'));
-  assert.ok(!html.includes('id="psSwapFrames" value="39"'));
-  assert.ok(html.includes('<option value="preview_5s">先试 5 秒（推荐）</option>'));
-  assert.ok(html.includes('<option value="full">完整原视频（不限时长）</option>'));
-  assert.ok(html.includes('id="bSwapFrames" value="" placeholder="自动"'));
-  assert.ok(html.includes('id="psSwapFrames" value="" placeholder="自动"'));
-
-  // Normal default is auto (null), never the legacy implicit 39.
-  assert.equal(run('state.swap.frames'), null);
-  assert.equal(get('bSwapFrames').value, '');
-  assert.equal(get('psSwapFrames').value, '');
-  assert.equal(run('state.swap.durMode'), 'preview_5s');
-  assert.equal(run('state.swap.startSec'), 0);
-  for(const ui of ['beginner','pro']) {
-    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.frames,null,ui);
-    assert.equal(p.duration_mode,'preview_5s',ui);
-    assert.equal(p.start_sec,0,ui);
-  }
-
-  // Duration and start sync both panels and hide/show the start row together.
-  run("syncSwapField('dur','full')");
-  assert.equal(get('bSwapDur').value,'full');
-  assert.equal(get('pSwapDur').value,'full');
-  assert.equal(get('bSwapStartWrap').classList.contains('hidden'),true);
-  assert.equal(get('pSwapStartWrap').classList.contains('hidden'),true);
-  run("syncSwapField('dur','preview_5s');syncSwapField('start',2.5)");
-  assert.equal(get('bSwapStartWrap').classList.contains('hidden'),false);
-  assert.equal(get('pSwapStartWrap').classList.contains('hidden'),false);
-  assert.equal(get('bSwapStart').value,2.5);
-  assert.equal(get('pSwapStart').value,2.5);
-  const moved=run("task='swap';buildTaskPayload(true)");
-  assert.equal(moved.duration_mode,'preview_5s');
-  assert.equal(moved.start_sec,2.5);
-
-  // Manual frames are explicit; clearing returns to auto; old API value 39 stays valid.
-  run("syncSwapField('frames','39')");
-  assert.equal(get('bSwapFrames').value,'39');
-  assert.equal(get('psSwapFrames').value,'39');
-  for(const ui of ['beginner','pro']) {
-    const p=run(`mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.frames,39,ui);
-    assert.equal(p.start_sec,2.5,ui);
-  }
-  run("syncSwapField('frames','120')");
-  assert.equal(run("buildTaskPayload(true).frames"),120);
-  run("syncSwapField('frames','')");
-  assert.equal(run('state.swap.frames'),null);
-  assert.equal(get('bSwapFrames').value,'');
-  assert.equal(get('psSwapFrames').value,'');
-  assert.equal(run("buildTaskPayload(true).frames"),null);
-
-  // ROCm upload uses the same start-second boundary rules as the original page.
-  run("syncSwapField('start',4.0);applyUploadedFile('swapVid',{path:'/v5.mp4',url:'/u/v5.mp4',orig_name:'v5.mp4',meta:{duration:5.0}});");
-  assert.equal(run('state.swap.startSec'),0);
-  run("syncSwapField('start',8.0);applyUploadedFile('swapVid',{path:'/v10.mp4',url:'/u/v10.mp4',orig_name:'v10.mp4',meta:{duration:10.0}});");
-  assert.equal(run('state.swap.startSec'),4.5);
-
-  // History restore keeps duration/start and clears auto frames instead of forcing 39.
-  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'full',start_sec:3.5,frames:null});");
-  assert.equal(run('state.swap.durMode'),'full');
-  assert.equal(run('state.swap.startSec'),3.5);
-  assert.equal(run('state.swap.frames'),null);
-  assert.equal(get('bSwapFrames').value,'');
-  run("applyMetaParamsToWorkspace('swap',{swap_engine:'viggle_swap',role_image:'/r.png',guide_video:'/v.mp4',duration_mode:'preview_5s',start_sec:1.0,frames:39});");
-  assert.equal(run('state.swap.durMode'),'preview_5s');
-  assert.equal(run('state.swap.startSec'),1);
-  assert.equal(run('state.swap.frames'),39);
-  assert.equal(get('bSwapFrames').value,'39');
-  assert.equal(get('psSwapFrames').value,'39');
-
-  // Multi-route ROCm limits: Ref2VA 1..9 refs (8 extra), Edit 1..16 (15 extra),
-  // Viggle Swap stays single-reference; all share duration/start/frame payload.
-  run("appStatus.env.doctor.capabilities.swap_engines=['ref2va','viggle_swap','viggle_edit'];");
-  run("syncSwapField('dur','preview_5s');syncSwapField('start',2);syncSwapField('frames','');");
-  assert.equal(run("setSwapEngine('ref2va',{preserveMp:true,preserveCkpt:true,silent:true});swapExtraRefLimit()"),8);
-  assert.equal(get('psExtraWrap').classList.contains('hidden'),false);
-  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),false);
-  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),true);
-  assert.equal(get('psPinsRow').classList.contains('hidden'),true);
-  run("state.swap.extraRefs=[];for(let i=0;i<10;i++)applyUploadedFile('swapExtra',{path:'/r'+(i+2)+'.png',url:'/u'+(i+2),name:'r'+(i+2)+'.png',orig_name:'r'+(i+2)+'.png'});");
-  assert.equal(run('state.swap.extraRefs.length'),8);
-  for(const ui of ['beginner','pro']) {
-    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.swap_engine,'ref2va',ui);
-    assert.equal(p.extra_ref_images.length,8,ui);
-    assert.equal(p.pins,'',ui);
-    assert.equal(p.frames,null,ui);
-    assert.equal(p.duration_mode,'preview_5s',ui);
-    assert.equal(p.start_sec,2,ui);
-  }
-  run("setSwapEngine('viggle_edit',{preserveMp:true,preserveCkpt:true,silent:true});syncSwapField('pins','0,1');");
-  assert.equal(run('swapExtraRefLimit()'),15);
-  assert.equal(get('psExtraWrap').classList.contains('hidden'),false);
-  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),false);
-  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),false);
-  assert.equal(get('psPinsRow').classList.contains('hidden'),false);
-  run("state.swap.extraRefs=[];for(let i=0;i<17;i++)applyUploadedFile('swapExtra',{path:'/e'+(i+2)+'.png',url:'/ue'+(i+2),name:'e'+(i+2)+'.png',orig_name:'e'+(i+2)+'.png'});state.swap.customPrompt='Edit the clip.';");
-  assert.equal(run('state.swap.extraRefs.length'),15);
-  for(const ui of ['beginner','pro']) {
-    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.swap_engine,'viggle_edit',ui);
-    assert.equal(p.extra_ref_images.length,15,ui);
-    assert.equal(p.pins,'0,1',ui);
-    assert.equal(p.frames,null,ui);
-    assert.equal(p.duration_mode,'preview_5s',ui);
-    assert.equal(p.start_sec,2,ui);
-  }
-  run("setSwapEngine('viggle_swap',{preserveMp:true,preserveCkpt:true,silent:true});");
-  assert.equal(run('swapExtraRefLimit()'),0);
-  assert.equal(get('psExtraWrap').classList.contains('hidden'),true);
-  assert.equal(get('bSwapExtraWrap').classList.contains('hidden'),true);
-  assert.equal(get('bSwapPinsRow').classList.contains('hidden'),true);
-  assert.equal(get('psPinsRow').classList.contains('hidden'),true);
-  run("state.swap.extraRefs=[];applyUploadedFile('swapExtra',{path:'/s.png',url:'/us.png',name:'s.png',orig_name:'s.png'});");
-  assert.equal(run('state.swap.extraRefs.length'),0);
-  for(const ui of ['beginner','pro']) {
-    const p=run(`task='swap';mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.swap_engine,'viggle_swap',ui);
-    assert.equal(p.extra_ref_images.length,0,ui);
-    assert.equal(p.pins,'',ui);
-    assert.equal(p.frames,null,ui);
-  }
-});
-
-test('ROCm video acceleration shares both forms and keeps Turbo separate from TeaCache',async()=>{
-  const f=await fixture(), forms=new Map();
-  const get=id=>{
-    if(!forms.has(id)) forms.set(id,{value:'',style:{},classList:{toggle(_name,hidden){this.hidden=hidden;}}});
-    return forms.get(id);
-  };
-  f.context.document.getElementById=get;
-  f.context.document.querySelectorAll=()=>[];
-  f.context.window.addEventListener=()=>{};
-  f.context.I18n=f.i18n;
-  const run=s=>vm.runInContext(s,f.context);
-  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
-  const file='nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors';
-  get('pvCkpt').value='auto'; get('pvSteps').value='25'; get('pvShift').value='6/3';
-  get('pvCfg').value='2'; get('pvNeg').value='fog';
-  run(`task='video'; schedulePreview=()=>{}; state.video.submode='standard';
-       appStatus={env:{doctor:{backend:'rocm',capabilities:{video:true,text_to_video:true}}},models:{rocm_lightx2v:['${file}']}};
-       syncRocmAcceleration()`);
-  assert.ok(get('pvRocmAccelBox').classList.hidden);
-  run(`Object.assign(appStatus.env.doctor.capabilities,{video_step_cache:['off','tea'],video_lightx2v_fl2va_8step:true});syncRocmAcceleration()`);
-  assert.match(get('bvRocmAccel').innerHTML,/768p/);
-  assert.equal(run('buildTaskPayload(true).lora'),'none');
-  run(`selectRocmAcceleration('${file}')`);
-  assert.equal(get('pvSteps').value,'8'); assert.equal(get('pvSteps').disabled,true);
-  get('bvRocmValue').value='0.8';run(`tuneRocmAcceleration(document.getElementById('bvRocmValue'))`);
-  assert.equal(get('pvRocmValue').value,'0.8');
-  for(const ui of ['pro','beginner']) {
-    const p=run(`mode='${ui}'; buildTaskPayload(true)`);
-    assert.equal(p.lora,file);assert.equal(p.lora_mode,'branch');assert.equal(p.lora_strength,0.8);
-    assert.equal(p.steps,8);assert.equal(p.step_cache,'off');assert.equal(p.step_cache_thresh,null);
-    assert.equal(p.prompt_neg,'');assert.equal(p.shift,'6/3');assert.equal(p.cfg,1);
-  }
-  assert.doesNotMatch(get('bvRocmAccel').innerHTML,/sol:/);
-  run(`Object.assign(appStatus.env.doctor,{gpu_arch:'gfx1100',tela_caps:{rocm_ck_sol_tiled:true}});syncRocmAcceleration()`);
-  assert.match(get('pvRocmAccel').innerHTML,/sol:/);
-  run(`selectRocmAcceleration('sol:${file}')`);
-  assert.equal(get('pvRocmAccel').value,'sol:'+file);
-  for (const ui of ['pro','beginner']) {
-    const p=run(`mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.rocm_lightx_sol,true);assert.equal(p.attn_quant,'auto');
-  }
-  run(`selectRocmAcceleration('${file}')`);
-  assert.equal(run('buildTaskPayload(true).rocm_lightx_sol'),undefined);
-  run(`restoreRocmAcceleration({lora:'${file}',rocm_lightx_sol:true})`);
-  assert.equal(get('bvRocmAccel').value,'sol:'+file);
-  run(`selectRocmAcceleration('tea')`);
-  assert.equal(run('buildTaskPayload(true).rocm_lightx_sol'),undefined);
-  assert.equal(get('pvSteps').value,'25');assert.equal(get('pvNeg').value,'fog');assert.equal(get('pvCfg').value,'2');
-  assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.15);
-  get('pvRocmValue').value='0.12';run(`tuneRocmAcceleration(document.getElementById('pvRocmValue'))`);
-  assert.equal(run('buildTaskPayload(true).step_cache_thresh'),0.12);
-  assert.equal(run('buildTaskPayload(true).lora'),'none');
-  run(`selectRocmAcceleration('${file}');state.video.submode='multiref';syncRocmAcceleration()`);
-  assert.equal(get('pvRocmAccel').value,'off');assert.equal(get('pvSteps').value,'25');
-  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/768p/);
-  const pika='nested/pika_h3_flex_ref2va_v1_bf16.safetensors';
-  run(`appStatus.models.rocm_pika=['${pika}']; syncRocmAcceleration()`);
-  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/Pika/);
-  run(`appStatus.env.doctor.capabilities.video_pika_ref2va_6step=true;syncRocmAcceleration()`);
-  assert.match(get('pvRocmAccel').innerHTML,/Pika Flex/);
-  run(`selectRocmAcceleration('${pika}')`);
-  assert.equal(get('pvSteps').value,'6');assert.equal(get('pvSampler').value,'lcm');
-  for(const ui of ['pro','beginner']) {
-    const p=run(`mode='${ui}';buildTaskPayload(true)`);
-    assert.equal(p.lora,pika);assert.equal(p.steps,6);assert.equal(p.sampler,'lcm');
-    assert.equal(p.cfg,1);assert.equal(p.shift,'12/3');assert.equal(p.step_cache,'off');
-  }
-  run(`state.video.submode='standard';syncRocmAcceleration()`);
-  assert.equal(get('pvSteps').value,'25');assert.equal(get('pvRocmAccel').value,'off');
-  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/Pika/);
-  run(`state.video.submode='multiref';restoreRocmAcceleration({lora:'auto_pika',lora_strength:0.9})`);
-  assert.equal(run('buildTaskPayload(true).lora'),pika);
-  run(`selectRocmAcceleration('off')`);
-  assert.equal(get('pvSampler').value,'euler');assert.equal(get('pvShift').value,'6/3');
-  run(`state.video.submode='standard';appStatus.models.rocm_lightx2v=[];restoreRocmAcceleration({lora:'${file}',steps:8})`);
-  assert.equal(run('buildTaskPayload(true).lora'),file);
-  run(`selectRocmAcceleration('off');appStatus.env.doctor.backend='cuda'`);
-  assert.equal(run('Object.keys(rocmSamplingParams()).length'),0);
-});
-
-test('video history separates requested SOL and engine metrics without replaying them',async()=>{
+test('model download source route selector persists via /api/settings and syncs download modals',async()=>{
   const f=await fixture();
-  f.context.window.addEventListener=()=>{};
-  f.context.I18n=f.i18n;
-  const run=s=>vm.runInContext(s,f.context);
-  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
-  const old=run(`_historyParamsTableHtml({rocm_lightx_sol:true,attn_quant:'auto',shift:'6/3'})`);
-  assert.match(old,/rocm_lightx_sol/);assert.match(old,/attn_quant/);assert.match(old,/6\/3/);
-  assert.doesNotMatch(old,/ck-sol-tiled/);
-  const html=run(`_historyParamsTableHtml({steps:8},{attention:'ck-sol-tiled',vae_ck_int8:false,step_s:[52,53],total_s:612.6,prompt:'private',gemm:'<b>'})`);
-  assert.match(html,/ROCm · attention/);assert.match(html,/ck-sol-tiled/);assert.match(html,/vae_ck_int8/);
-  assert.doesNotMatch(run(`_historyParamsTableHtml({steps:8},{sample_mean_lora_ms:23450})`),/23450/);
-  assert.doesNotMatch(run(`_historyParamsTableHtml({steps:8},{gpu_samples_verified:true,sample_mean_lora_ms:78.5})`),/78\.5/);
-  assert.match(run(`_historyParamsTableHtml({steps:8},{gpu_event_capture:false})`),/gpu_event_capture.*false/);
-  const slot=run(`_historyParamsTableHtml({steps:8},{resident_limit:41,preloaded:42,stream_slot:true,block_loads:71})`);
-  assert.match(slot,/resident_limit.*41.*preloaded.*42.*stream_slot.*true.*block_loads.*71/);
-  assert.doesNotMatch(old,/stream_slot/);
-  assert.match(html,/52, 53/);assert.match(html,/612\.6/);assert.doesNotMatch(html,/private|<b>/);
-});
-
-test('ROCm single route configures accelerated LightX, CZX and Taylor without kernel controls',async()=>{
-  const f=await fixture(),forms=new Map();
-  const get=id=>{
-    if(!forms.has(id)) forms.set(id,{value:'',style:{},classList:{toggle(_name,hidden){this.hidden=hidden;}}});
+  const html=read('studio/static/index.html');
+  for(const tok of [
+    'id="mgrDownloadSource"',
+    'id="cfgDownloadSource"',
+    'value="auto"',
+    'value="hf_mirror"',
+    'value="huggingface"',
+    'value="modelscope"',
+  ]){
+    assert.ok(html.includes(tok),`missing download route control: ${tok}`);
+  }
+  const forms=new Map();
+  const getEl=id=>{
+    if(!forms.has(id)) forms.set(id,{
+      value:'auto',checked:false,textContent:'',innerHTML:'',dataset:{},
+      classList:{toggle(){},add(){},remove(){},contains:()=>false},
+      querySelector:()=>({before(){}}),querySelectorAll:()=>[],
+    });
     return forms.get(id);
   };
-  f.context.document.getElementById=get;
+  const calls=[];
+  f.context.document.getElementById=getEl;
   f.context.document.querySelectorAll=()=>[];
+  f.context.document.querySelector=()=>({after(){}});
   f.context.window.addEventListener=()=>{};
+  f.context.setTimeout=()=>{}; f.context.clearTimeout=()=>{};
+  f.context.fetch=async(url,opts)=>{
+    const body=opts?.body?JSON.parse(opts.body):null;
+    calls.push({url,body});
+    if(url==='/api/settings') return{ok:true,json:async()=>({ok:true,config:{model_download_source:body.model_download_source}})};
+    if(url==='/api/download-models') return{ok:true,json:async()=>({ok:true,download_source:body.download_source})};
+    if(url==='/api/download-bundle') return{ok:true,json:async()=>({ok:true,queued_models:1,download_source:body.download_source})};
+    return{ok:true,json:async()=>({ok:true})};
+  };
+  const script=readFrontendScript();
   f.context.I18n=f.i18n;
-  const run=s=>vm.runInContext(s,f.context);
-  run(read('studio/static/index.html').match(/<script>([\s\S]*?)<\/script>/)[1]);
-  const file='minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors';
-  get('pvCkpt').value='auto'; get('pvSteps').value='25';get('pvCfg').value='1';
-  run(`task='video';schedulePreview=()=>{};state.video.submode='standard';
-    appStatus={env:{doctor:{backend:'rocm',gpu_arch:'gfx1100',tela_caps:{rocm_ck_sol_tiled:true},
-    capabilities:{video:true,text_to_video:true,video_lightx2v_fl2va_8step:true,video_step_cache:['off','tea','taylor'],
-    video_czx15:true,video_lightx_fast:true}}},models:{rocm_lightx2v:['${file}']}};
-    syncRocmAcceleration()`);
-  assert.doesNotMatch(read('studio/static/index.html'),/Rocm(?:Vae|Wmma|Sol|Alpha)Box/);
-  assert.match(get('pvRocmAccel').innerHTML,/fast:/);
-  assert.match(get('bvRocmAccel').innerHTML,/czx15/);
-  const pika='pika_h3_flex_ref2va_v1_bf16.safetensors';
-  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:czx15/);
-  run(`appStatus.models.rocm_pika=['${pika}'];Object.assign(appStatus.env.doctor.capabilities,{
-    video_czx15_fast:true,video_pika_ref2va_6step:true,video_pika_fast:true,
-    video_attention:['ck-sol-tiled','ck-int8-tiled'],reference_to_video:true});syncRocmAcceleration()`);
-  assert.match(get('bvRocmAccel').innerHTML,/fast:czx15/);
-  for(const ui of ['pro','beginner']){
-    run(`mode='${ui}';selectRocmAcceleration('fast:${file}')`);
-    let p=run(`buildTaskPayload(true)`);
-    assert.equal(p.rocm_video_preset,'lightx-fast');assert.equal(p.lora,file);
-    assert.equal(p.rocm_lora_wmma,undefined);assert.equal(p.rocm_vae_ck,undefined);
-    assert.equal(p.step_cache,'off');assert.equal(p.steps,8);assert.equal(p.shift,'6/3');
-    run(`selectRocmAcceleration('czx15')`);
-    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'czx15');
-    assert.equal(p.steps,15);assert.equal(p.lora,'none');assert.equal(p.shift,'12/3');
-    assert.equal(p.rocm_lightx_sol,undefined);assert.equal(p.cfg,1);assert.equal(p.step_cache,'off');
-    run(`selectRocmAcceleration('fast:czx15')`);
-    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'czx15-fast');
-    assert.equal(p.steps,15);assert.equal(p.sampler,'euler');assert.equal(p.lora,'none');assert.equal(p.attn_quant,'auto');
-    run(`restoreRocmAcceleration({rocm_video_preset:'czx15-fast',lora:'none'})`);
-    assert.equal(get('pvRocmAccel').value,'fast:czx15');
-    run(`state.video.submode='multiref';syncRocmAcceleration()`);
-    assert.match(get('bvRocmAccel').innerHTML,/fast:pika_h3/);
-    run(`selectRocmAcceleration('fast:${pika}')`);
-    p=run('buildTaskPayload(true)');assert.equal(p.rocm_video_preset,'pika-fast');
-    assert.equal(p.steps,6);assert.equal(p.sampler,'lcm');assert.equal(p.shift,'12/3');assert.equal(p.lora,pika);
-    run(`restoreRocmAcceleration({rocm_video_preset:'pika-fast',lora:'auto_pika'})`);
-    assert.equal(get('bvRocmAccel').value,'fast:'+pika);
-    run(`state.video.submode='standard';syncRocmAcceleration()`);
-    assert.equal(get('pvRocmAccel').value,'off');
-    run(`selectRocmAcceleration('taylor')`);
-    p=run('buildTaskPayload(true)');assert.equal(p.step_cache,'taylor');assert.equal(p.step_cache_alpha,-0.15);
-    assert.equal(p.rocm_video_preset,undefined);assert.equal(p.lora,'none');assert.equal(get('pvSteps').value,'25');
+  vm.runInContext(script,f.context);
+  vm.runInContext("appStatus={config:{models_dir:'D:/Models',model_download_source:'auto'},env:{}};startTaskWatch=()=>{};",f.context);
+
+  await vm.runInContext("onModelDownloadSourceChange('huggingface')",f.context);
+  assert.equal(getEl('mgrDownloadSource').value,'huggingface');
+  assert.equal(getEl('cfgDownloadSource').value,'huggingface');
+  assert.equal(vm.runInContext("appStatus.config.model_download_source",f.context),'huggingface');
+  assert.deepEqual(calls[0],{url:'/api/settings',body:{model_download_source:'huggingface'}});
+
+  await vm.runInContext("downloadSingleModel('dit_singularity_int8')",f.context);
+  assert.deepEqual(calls[1],{url:'/api/download-models',body:{model_ids:['dit_singularity_int8'],download_source:'huggingface'}});
+
+  getEl('mgrDirInput').value='D:/Models';
+  getEl('mgrDownloadSource').value='hf_mirror';
+  await vm.runInContext("downloadSelectedBundle()",f.context);
+  assert.equal(calls[2].url,'/api/download-bundle');
+  assert.equal(calls[2].body.download_source,'hf_mirror');
+  assert.equal(getEl('cfgDownloadSource').value,'hf_mirror');
+});
+
+test('v0.4.15 features: gallery paging, clear preview, built-in recipe canvas preservation, refine hint, shots refs, settings auto-save, workspace prefs & prompt expand',async()=>{
+  const f=await fixture();
+  const html=read('studio/static/index.html');
+  assert.ok(html.includes('href="/static/favicon.svg"'));
+  assert.ok(html.includes('id="promptExpandModal"'));
+  assert.ok(html.includes('id="galPager"'));
+
+  const forms=new Map();
+  const makeEl=id=>({
+    id,value:'',checked:false,textContent:'',innerHTML:'',href:'',src:'',disabled:false,dataset:{},options:[],selectedOptions:[],
+    type:id.includes('Auto')||id==='cfgComfyFallback'||id==='cfgAutoCheckUpdate'||id==='cfgLlmAuto'||id==='bShotsFollowFirst'||id==='bShotsSplitExport'||id==='pShotsFollowFirst'||id==='pShotsSplitExport'||id==='pvKeepRaw'||id==='piKeepRaw'||id==='psKeepBg'?'checkbox':'text',
+    tagName:'DIV',
+    style:{},
+    _classes:new Set(),
+    classList:{
+      toggle(c,force){if(force===undefined){this._s.has(c)?this._s.delete(c):this._s.add(c);}else if(force){this._s.add(c);}else{this._s.delete(c);}},
+      add(c){this._s.add(c);},remove(c){this._s.delete(c);},contains(c){return this._s.has(c);},
+    },
+    getAttribute(){return null;},querySelector:()=>null,querySelectorAll:()=>[],
+    removeAttribute(){},load(){},focus(){},setSelectionRange(){},dispatchEvent(){},
+  });
+  const getEl=id=>{
+    if(!forms.has(id)){
+      const el=makeEl(id);
+      el.classList._s=el._classes;
+      forms.set(id,el);
+    }
+    return forms.get(id);
+  };
+  const savedSettingsBodies=[];
+  f.context.document.documentElement={classList:{add(){},remove(){},toggle(){},contains:()=>false},setAttribute(){},removeAttribute(){},getAttribute:()=>'light'};
+  f.context.document.getElementById=getEl;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.document.querySelector=()=>({after(){}});
+  f.context.document.activeElement=null;
+  f.context.window.addEventListener=()=>{};
+  f.context.requestAnimationFrame=fn=>{try{fn();}catch{}};
+  f.context.setTimeout=fn=>1; f.context.clearTimeout=()=>{};
+  f.context.fetch=async(url,opts)=>{
+    if(url==='/api/settings'){savedSettingsBodies.push(JSON.parse(opts.body));return{ok:true,json:async()=>({ok:true,config:{}})};}
+    return{ok:true,json:async()=>({ok:true,items:[]})};
+  };
+  const script=readFrontendScript();
+  f.context.I18n=f.i18n;
+  vm.runInContext(script,f.context);
+  vm.runInContext("appStatus={version:'0.4.15',config:{models_dir:'D:/M',vram_policy:'auto',comfyui_fallback:true,llm_auto_analyze:true,auto_check_update:true,model_download_source:'auto'},env:{vram_presets:{min_custom_gb:3,max_custom_gb:96},ram_total_gb:64},models:{available_dit:[{filename:'minimax_h3_fl2va_pruned_int8_convrot.safetensors',role:'fl2va',precision:'int8'}],available_loras:[],available_refmods:[]}};",f.context);
+
+  // 1. Gallery pagination (30 items -> 8 per page -> 4 pages) + clearActiveStage()
+  vm.runInContext(`task='video';galleryItems=Array.from({length:30},(_,i)=>({kind:'video',name:'v'+i+'.mp4',rel:'v'+i+'.mp4',url:'/outputs/videos/v'+i+'.mp4',orientation:'landscape',meta:{size:'1312x736',seconds:5},size_mb:1.2}));renderGallery();`,f.context);
+  assert.equal(getEl('galPager').classList.contains('hidden'),false);
+  assert.equal(getEl('galPageInfo').textContent,'1 / 4 · 共 30 项');
+  assert.equal(getEl('galPrevBtn').disabled,true);
+  assert.equal(getEl('galNextBtn').disabled,false);
+  vm.runInContext("setGalPage(1,true);",f.context);
+  assert.equal(getEl('galPageInfo').textContent,'2 / 4 · 共 30 项');
+  assert.equal(getEl('galPrevBtn').disabled,false);
+  vm.runInContext("selectGalleryItem(galleryItems[0]);",f.context);
+  assert.equal(getEl('stVidClear').classList.contains('hidden'),false);
+  vm.runInContext("clearActiveStage();",f.context);
+  assert.equal(vm.runInContext("activeStageItem",f.context),null);
+  assert.equal(getEl('stVidClear').classList.contains('hidden'),true);
+  assert.equal(getEl('stVidEmpty').classList.contains('hidden'),false);
+
+  // 2. Built-in recipe preserves user canvas; custom recipe restores saved canvas
+  vm.runInContext(`recipes=[{id:'b1',builtin:true,name:'B',params:{aspect:'16:9',mp:'0.98',seconds:10}},{id:'c1',builtin:false,name:'C',params:{aspect:'9:16',mp:'0.5',seconds:3}}];state.video.aspect='21:9';state.video.mp='0.7';state.video.seconds=15;applyRecipe('b1');`,f.context);
+  assert.equal(vm.runInContext("state.video.aspect",f.context),'21:9');
+  assert.equal(vm.runInContext("state.video.seconds",f.context),15);
+  vm.runInContext("applyRecipe('c1');",f.context);
+  assert.equal(vm.runInContext("state.video.aspect",f.context),'9:16');
+  assert.equal(vm.runInContext("state.video.seconds",f.context),3);
+
+  // 3. VRAM policy bar + refine steps hint
+  vm.runInContext("mode='pro';task='video';getElSteps=20;renderConflictsAndVram({vram_plan:{level:'ok',summary:'OK',active_policy_summary:'生效显存策略：--vram-budget 12gb · --qkv-chunk auto · 自动按阶段流式卸载'},latent_upscaler_meta:{refine_base_steps:20,refine_stage2_steps:9},conflicts:[]});",f.context);
+  assert.equal(getEl('pOomPolicy').classList.contains('hidden'),false);
+  assert.ok(getEl('pOomPolicy').textContent.includes('--vram-budget 12gb'));
+  assert.ok(getEl('pvLuRefineStepsHint').textContent.includes('约 9 步'));
+
+  // 4. Storyboard raw global + per-shot references
+  vm.runInContext("setVidSubmode('shots');applyUploadedFile('shotsGlobalRef',{path:'/ref_g.png',url:'/u/ref_g.png',orig_name:'hero.png',media_type:'image'});applyUploadedFile('shotRef:0',{path:'/ref_s0.png',url:'/u/ref_s0.png',orig_name:'prop.png',media_type:'image'});",f.context);
+  assert.equal(vm.runInContext("inferVideoTargetRoleJs()",f.context),'ref2va');
+  const shotPay=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(true))",f.context));
+  assert.deepEqual(shotPay.ref_items,['/ref_g.png']);
+  assert.deepEqual(shotPay.shots[0].ref,['/ref_s0.png']);
+
+  // 5. Prompt expand modal 2-way sync (static + dynamic shot card)
+  vm.runInContext("task='video';setVidSubmode('standard');openPromptExpand('bVidPrompt','视频分镜提示词');",f.context);
+  getEl('promptExpandTextarea').value='A sweeping aerial shot || second beat';
+  vm.runInContext("onPromptExpandInput();",f.context);
+  assert.equal(vm.runInContext("state.video.prompt",f.context),'A sweeping aerial shot || second beat');
+  assert.ok(getEl('promptExpandStats').textContent.includes('2 段 ||'));
+  vm.runInContext("closeModal('promptExpandModal');setVidSubmode('shots');openPromptExpand({value:''},'Shot 1',{shotIdx:0,noCut:true});",f.context);
+  getEl('promptExpandTextarea').value='Close-up portrait';
+  vm.runInContext("onPromptExpandInput();",f.context);
+  assert.equal(vm.runInContext("state.video.shots[0].prompt",f.context),'Close-up portrait');
+
+  // 6. Settings auto-save on dirty close + skip when discarded
+  vm.runInContext("openModal('settingsModal');",f.context);
+  getEl('cfgModelsDir').value='E:/NewModels';
+  await vm.runInContext("closeModal('settingsModal');",f.context);
+  assert.equal(savedSettingsBodies.length,1);
+  assert.equal(savedSettingsBodies[0].models_dir,'E:/NewModels');
+  vm.runInContext("openModal('settingsModal');",f.context);
+  getEl('cfgModelsDir').value='E:/Discarded';
+  vm.runInContext("closeModal('settingsModal',{discard:true});",f.context);
+  assert.equal(savedSettingsBodies.length,1);
+
+  // 7. Workspace prefs persist reusable tuning (and never file paths) across restore
+  vm.runInContext("_workspacePrefsReady=true;state.video.submode='standard';state.video.singlePath='/secret/local.png';syncVidField('aspect','21:9');syncVidField('seconds',15);saveWorkspacePrefs(true);",f.context);
+  const rawWs=f.storage.get('tela.ui.workspace_prefs.v1');
+  assert.ok(rawWs && !rawWs.includes('/secret/local.png'));
+  vm.runInContext("state.video.aspect='16:9';state.video.seconds=5;restoreWorkspacePrefs();",f.context);
+  assert.equal(vm.runInContext("state.video.aspect",f.context),'21:9');
+  assert.equal(vm.runInContext("state.video.seconds",f.context),15);
+  vm.runInContext("resetWorkspacePrefs();",f.context);
+  const clearedWs=f.storage.get('tela.ui.workspace_prefs.v1');
+  assert.ok(clearedWs===undefined||clearedWs==='');
+});
+
+test('v0.5.21 extend/dub submodes, guidance/slg/residency/metadata Pro/Beginner isolation, fixPatch, and prefs',async()=>{
+  const f=await fixture();
+  const corpus=readFrontendCorpus();
+  for(const tok of [
+    '#bVidSubSeg, #pVidSubSeg { flex-wrap: wrap;',
+    'data-val="extend"','data-val="dub"',
+    'id="bv-ext-box"','id="pv-ext-box"','id="bv-dub-box"','id="pv-dub-box"',
+    'id="bVidExtendDrop"','id="pVidExtendDrop"','id="bVidDubDrop"','id="pVidDubDrop"',
+    'id="h3GuidancePresets"',
+    'id="pvGuidance"','id="psGuidance"','id="piGuidance"',
+    'id="pvSlg"','id="psSlg"','id="piSlg"',
+    'id="pvRefinerRes"','id="psRefinerRes"','id="piRefinerRes"',
+    'id="pvMetaMode"','id="psMetaMode"','id="piMetaMode"',
+  ]){
+    assert.ok(corpus.includes(tok),`missing v0.5.21 UI token: ${tok}`);
   }
-  run(`restoreRocmAcceleration({lora:'${file}',rocm_video_preset:'lightx-fast'})`);
-  assert.equal(get('pvRocmAccel').value,'fast:'+file);
-  run(`restoreRocmAcceleration({lora:'none',rocm_video_preset:'czx15'})`);
-  assert.equal(get('bvRocmAccel').value,'czx15');
-  run(`state.video.submode='multiref';syncRocmAcceleration()`);
-  assert.equal(get('pvRocmAccel').value,'off');assert.doesNotMatch(get('pvRocmAccel').innerHTML,/czx15|fast:minimax/);
-  run(`state.video.submode='standard';appStatus.env.doctor.gpu_arch='gfx1030';syncRocmAcceleration()`);
-  assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:|sol:/);
+
+  const forms=new Map();
+  const makeCls=()=>({set:new Set(),toggle(c,force){const on=force===undefined?!this.set.has(c):!!force;if(on)this.set.add(c);else this.set.delete(c);return on;},add(...cs){cs.forEach(c=>this.set.add(c));},remove(...cs){cs.forEach(c=>this.set.delete(c));},contains(c){return this.set.has(c);}});
+  const defaultVal=id=>{
+    if(id.endsWith('RefinerRes')) return 'auto';
+    if(id.endsWith('MetaMode')) return 'embed';
+    if(id==='pvGuidance'||id==='psGuidance'||id==='piGuidance'||id==='pvSlg'||id==='psSlg'||id==='piSlg'||id==='pvExtAt'||id==='pvExtra'||id==='psExtra'||id==='piExtra'||id==='pvKnots'||id==='pvShift'||id==='pvDwd'||id==='pvLora2'||id==='pvTau'||id==='pvWarm'||id==='pvMinRows') return '';
+    if(id==='pvCfg'||id==='piCfg') return '1.0';
+    if(id==='pvSteps'||id==='psSteps'||id==='piSteps'||id==='bvExtFrames'||id==='pvExtFrames') return '0';
+    return 'auto';
+  };
+  const makeEl=id=>{
+    const isSelect=id.endsWith('RefinerRes')||id.endsWith('MetaMode');
+    const opts=id.endsWith('RefinerRes')?[{value:'auto'},{value:'host'}]:(id.endsWith('MetaMode')?[{value:'embed'},{value:'sidecar'},{value:'none'}]:[]);
+    return {
+      id,tagName:isSelect?'SELECT':'INPUT',type:(id.includes('NoAudio')||id.includes('Soft'))?'checkbox':'text',
+      value:defaultVal(id),checked:false,open:false,innerHTML:'',textContent:'',options:opts,selectedOptions:[],
+      dataset:{},style:{},classList:makeCls(),
+      querySelector:()=>null,querySelectorAll:()=>[],appendChild(){},addEventListener(){},getAttribute:()=>''
+    };
+  };
+  const getEl=id=>{if(!forms.has(id)) forms.set(id,makeEl(id)); return forms.get(id);};
+  f.context.document.getElementById=getEl;
+  f.context.document.querySelectorAll=()=>[];
+  f.context.document.querySelector=()=>({after(){}});
+  f.context.window.addEventListener=()=>{};
+  f.context.setTimeout=()=>{}; f.context.clearTimeout=()=>{};
+  f.context.FormData=class{};
+  f.context.fetch=async()=>({ok:true,json:async()=>({ok:true})});
+  f.context.I18n=f.i18n;
+  vm.runInContext(readFrontendScript(),f.context);
+
+  // 1. Extend submode: syncExtendField + preview placeholder + isolation from other submodes
+  vm.runInContext(`
+    task='video'; mode='pro';
+    state.video.singlePath='/stale/s.png';
+    state.video.firstPath='/stale/f.png';
+    state.video.lastPath='/stale/l.png';
+    state.video.canvasPath='/stale/c.mp4';
+    state.video.maskPath='/stale/m.png';
+    state.video.multiItems=[{path:'/stale/mu.png',media_type:'image'}];
+    state.video.dubPath='/stale/d.mp4';
+    state.video.prompt='Continue smoothly into twilight';
+    setVidSubmode('extend');
+    syncExtendField('frames', 39);
+    syncExtendField('at', -22);
+    syncExtendField('noAudio', true);
+    syncExtendField('soft', true);
+  `,f.context);
+  assert.equal(getEl('bvExtFrames').value,'39');
+  assert.equal(getEl('pvExtFrames').value,'39');
+  assert.equal(getEl('pvExtAt').value,'-22');
+  assert.equal(getEl('bvExtNoAudio').checked,true);
+  assert.equal(getEl('pvExtNoAudio').checked,true);
+  assert.equal(getEl('bvExtSoft').checked,true);
+  assert.equal(getEl('pvExtSoft').checked,true);
+  assert.ok(!getEl('bVidRefmodWrap').classList.contains('hidden'));
+
+  const extPrev=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(false))",f.context));
+  assert.equal(extPrev.video_submode,'extend');
+  assert.equal(extPrev.extend_clip,'<extend_clip>');
+  assert.equal(extPrev.extend_frames,39);
+  assert.equal(extPrev.extend_at,-22);
+  assert.equal(extPrev.extend_no_audio,true);
+  assert.equal(extPrev.extend_soft,true);
+  assert.equal(extPrev.dub_video,'');
+  assert.equal(extPrev.ref_image,'');
+  assert.equal(extPrev.first_frame,'');
+  assert.equal(extPrev.last_frame,'');
+  assert.equal(extPrev.canvas_path,'');
+  assert.equal(extPrev.mask_path,'');
+  assert.deepEqual(extPrev.ref_items,[]);
+
+  // Beginner mode must isolate Pro-only extend_at
+  vm.runInContext("mode='beginner';",f.context);
+  const extBeg=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(false))",f.context));
+  assert.equal(extBeg.extend_at,null);
+  assert.equal(extBeg.extend_frames,39);
+  assert.equal(extBeg.extend_soft,true);
+
+  // Upload + clear for vidExtend
+  vm.runInContext("applyUploadedFile('vidExtend',{path:'/up/ext.mp4',url:'/outputs/uploads/ext.mp4',orig_name:'ext.mp4',media_type:'video',meta:{probed:true,width:1280,height:720,duration:4.0,suggested_aspect:'16:9'}});",f.context);
+  assert.equal(JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(true))",f.context)).extend_clip,'/up/ext.mp4');
+  assert.ok(getEl('bVidExtendDrop').innerHTML.includes('ext.mp4'));
+  vm.runInContext("clearVidExtend();",f.context);
+  assert.equal(vm.runInContext("state.video.extendPath",f.context),'');
+
+  // 2. Dub submode: <dub_video> placeholder, RefMod hidden, inferVideoTargetRoleJs, isolation
+  vm.runInContext(`
+    mode='pro';
+    state.video.dubPath='';
+    state.video.refmods=[{name:'hero',strength:1.0,copies:1}];
+    setVidSubmode('dub');
+  `,f.context);
+  assert.equal(vm.runInContext("inferVideoTargetRoleJs()",f.context),'any');
+  assert.ok(getEl('bVidRefmodWrap').classList.contains('hidden'));
+  assert.ok(getEl('pVidRefmodWrap').classList.contains('hidden'));
+  const dubPrev=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(false))",f.context));
+  assert.equal(dubPrev.video_submode,'dub');
+  assert.equal(dubPrev.dub_video,'<dub_video>');
+  assert.equal(dubPrev.extend_clip,'');
+  assert.deepEqual(dubPrev.refmods,[]);
+  assert.deepEqual(dubPrev.ref_items,[]);
+  vm.runInContext("applyUploadedFile('vidDub',{path:'/up/dub.mp4',url:'/outputs/uploads/dub.mp4',orig_name:'dub.mp4',media_type:'video',meta:{width:1280,height:720,duration:5.0}});",f.context);
+  assert.equal(JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(true))",f.context)).dub_video,'/up/dub.mp4');
+  vm.runInContext("clearVidDub();",f.context);
+  assert.equal(vm.runInContext("state.video.dubPath",f.context),'');
+
+  // 3. Strict Pro vs Beginner scope isolation for guidance/slg/refiner_residency/metadata_mode across video/swap/image
+  vm.runInContext(`
+    getEl=id=>document.getElementById(id);
+    getEl('pvGuidance').value='zero-star,tcfg,norm=1.0'; getEl('pvSlg').value='7,8,9:scale=2.5'; getEl('pvRefinerRes').value='host'; getEl('pvMetaMode').value='sidecar';
+    getEl('psGuidance').value='apg'; getEl('psSlg').value='8,9'; getEl('psRefinerRes').value='host'; getEl('psMetaMode').value='none';
+    getEl('piGuidance').value='zero-star:zero-init'; getEl('piSlg').value='10,11'; getEl('piRefinerRes').value='host'; getEl('piMetaMode').value='sidecar';
+  `,f.context);
+  for(const [t,g,s,r,m] of [
+    ['video','zero-star,tcfg,norm=1.0','7,8,9:scale=2.5','host','sidecar'],
+    ['swap','apg','8,9','host','none'],
+    ['image','zero-star:zero-init','10,11','host','sidecar'],
+  ]){
+    vm.runInContext(`mode='pro';task='${t}';`,f.context);
+    const proPay=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(false))",f.context));
+    assert.equal(proPay.guidance,g,t+' pro guidance');
+    assert.equal(proPay.slg,s,t+' pro slg');
+    assert.equal(proPay.refiner_residency,r,t+' pro residency');
+    assert.equal(proPay.metadata_mode,m,t+' pro metadata');
+
+    vm.runInContext(`mode='beginner';`,f.context);
+    const begPay=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(false))",f.context));
+    assert.equal(begPay.guidance,'',t+' beginner guidance must not leak');
+    assert.equal(begPay.slg,'',t+' beginner slg must not leak');
+    assert.equal(begPay.refiner_residency,'auto',t+' beginner residency must stay auto');
+    assert.equal(begPay.metadata_mode,'embed',t+' beginner metadata must stay embed');
+  }
+
+  // 4. applyFixPatch + meta replay + workspace prefs never persisting dubPath/extendPath
+  vm.runInContext("mode='pro';task='video';setVidSubmode('extend');syncExtendField('soft',false);",f.context);
+  await vm.runInContext("applyFixPatch({extend_soft:true,guidance:'off',slg:'',refiner_residency:'auto',metadata_mode:'embed'})",f.context);
+  const fixedPay=JSON.parse(vm.runInContext("JSON.stringify(buildTaskPayload(true))",f.context));
+  assert.equal(fixedPay.extend_soft,true);
+  assert.equal(fixedPay.guidance,'');
+  assert.equal(fixedPay.slg,'');
+  assert.equal(fixedPay.refiner_residency,'auto');
+  assert.equal(fixedPay.metadata_mode,'embed');
+
+  vm.runInContext(`
+    applyMetaParamsToWorkspace('video',{
+      video_submode:'extend',extend_clip:'/up/replayed.mp4',extend_frames:22,extend_at:-39,
+      extend_no_audio:true,extend_soft:true,guidance:'zero-star',slg:'7,8',
+      refiner_residency:'host',metadata_mode:'sidecar',prompt:'replay prompt'
+    });
+  `,f.context);
+  assert.equal(vm.runInContext("state.video.submode",f.context),'extend');
+  assert.equal(vm.runInContext("state.video.extendPath",f.context),'/up/replayed.mp4');
+  assert.equal(vm.runInContext("state.video.extendFrames",f.context),22);
+  assert.equal(getEl('pvGuidance').value,'zero-star');
+  assert.equal(getEl('pvRefinerRes').value,'host');
+  assert.equal(getEl('pvMetaMode').value,'sidecar');
+
+  vm.runInContext(`
+    _workspacePrefsReady=true;
+    state.video.dubPath='/secret/dub_local.mp4';
+    state.video.extendPath='/secret/ext_local.mp4';
+    saveWorkspacePrefs(true);
+  `,f.context);
+  const wsRaw=f.storage.get('tela.ui.workspace_prefs.v1');
+  assert.ok(wsRaw && !wsRaw.includes('/secret/dub_local.mp4') && !wsRaw.includes('/secret/ext_local.mp4'));
+  vm.runInContext("state.video.extendFrames=0;state.video.extendSoft=false;getEl('pvGuidance').value='';getEl('pvRefinerRes').value='auto';restoreWorkspacePrefs();",f.context);
+  assert.equal(vm.runInContext("state.video.extendFrames",f.context),22);
+  assert.equal(vm.runInContext("state.video.extendSoft",f.context),true);
+  assert.equal(getEl('pvGuidance').value,'zero-star');
+  assert.equal(getEl('pvRefinerRes').value,'host');
 });
