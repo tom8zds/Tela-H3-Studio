@@ -1414,6 +1414,16 @@ if (!CHROME) {
       await h.screenshot(path.join(evidenceDir, evidencePrefix + name));
     };
     try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 150))');
+      }
       // Preseed invalid SeedVR2-only state, then boot status: ROCm controls must coerce and sanitize.
       await h.eval(`(() => {
         setTask('upscale'); setMode('beginner', false);
