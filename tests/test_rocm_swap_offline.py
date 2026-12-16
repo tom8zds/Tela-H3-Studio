@@ -333,8 +333,13 @@ class RocmSwapOfflineStudioTests(unittest.TestCase):
             # Page/static check: the same server serves the updated ROCm swap UI.
             page = self.session.get(self.base + "/", timeout=5)
             self.assertEqual(page.status_code, 200)
-            for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', 'id="stSwapRocmNote"', "remake-swap"):
+            for needle in ('id="bSwapFrames"', 'id="bSwapRocmHint"', "remake-swap",
+                           '新角色照片', '正面全身 / 半身', '原动作视频',
+                           '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV'):
                 self.assertIn(needle, page.text)
+            for forbidden in ('stSwapRocmNote', '有声驱动视频', '完整单张角色设定图',
+                              '界面不宣称身份验证通过', 'ROCm 实验性'):
+                self.assertNotIn(forbidden, page.text)
 
             submit = self.session.post(self.base + "/api/generate/swap", json=payload, timeout=10)
             self.assertEqual(submit.status_code, 200, submit.text)

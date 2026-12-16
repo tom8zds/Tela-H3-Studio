@@ -4829,5 +4829,10 @@
   "引导视频可用时长不足": "Guide video is too short",
   "起需要": "requires at least",
   "当前约": "current length about",
-  "不是可用的": "is not a usable"
+  "不是可用的": "is not a usable",
+  "输出帧数": "Output frames",
+  "引擎换人能力不完整": "The engine's swap capability is incomplete",
+  "需要": "requires",
+  "无音轨": "no audio track",
+  "请上传包含音轨的有声视频": "Upload an audio-bearing video with an audio track"
 }

@@ -3610,7 +3610,6 @@
           <a class="btn btn-sm btn-blue hidden" id="stSwapDl" download>下载</a>
         </div>
       </div>
-      <div id="stSwapRocmNote" class="sub hidden" style="margin-bottom:8px;"></div>
       <div id="stSwapEmpty" class="empty-stage">
         <div style="font-weight:700;color:var(--ink-2);">上传角色图与原视频，开始无变形锁帧换人</div>
         <div class="sub">成片支持原片/换人双屏同步播放与拖拽卷帘对比</div>
@@ -5484,7 +5483,7 @@ function setRocmSwapControls(initial) {
   const caps = appStatus?.env?.doctor?.capabilities || {};
   const supported = rocmSwapActive();
   const hint = !active ? '' : supported
-    ? 'ROCm 实验性 · Viggle 换人（6 步 Euler CFG1，默认 39 帧 / 736×1312 / ck-int8-tiled）· 强制保留原声。仅支持完整单张角色设定图 + 有声驱动视频；成片生成后请人工核对人物身份，界面不宣称身份验证通过。'
+    ? ''
     : (caps?.swap === true
         ? '当前 ROCm 引擎换人能力不完整（需要 remake-swap / viggle_swap / swap_attention），请更新 ROCm 引擎；CUDA 版换人不受影响。'
         : '当前 ROCm 引擎不支持视频换人（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。');
@@ -5492,7 +5491,7 @@ function setRocmSwapControls(initial) {
     const el = document.getElementById(id);
     if (!el) continue;
     el.textContent = I18n.text(hint);
-    el.classList.toggle('hidden', !active);
+    el.classList.toggle('hidden', !active || !hint);
   }
   for (const id of ['bSwapRocmFields', 'psRocmSwapFields']) {
     document.getElementById(id)?.classList.toggle('hidden', !active);
@@ -5775,7 +5774,7 @@ function populateModelSelectors() {
 
   // L1 hard rule: Video & Image exclude Viggle Remake checkpoints; Video & Swap exclude image-only checkpoints
   fillKeep('pvCkpt', optDit(videoDits, '自动选择最佳视频底座'), 'auto');
-  fillKeep('psCkpt', optDit(swapDits, rocmImageEngine() ? '自动 · viggle-remake-swap-int4 (INT4)' : '自动匹配当前换人/编辑底座'), 'auto');
+  fillKeep('psCkpt', optDit(swapDits, '自动匹配当前换人/编辑底座'), 'auto');
   fillKeep('piCkpt', optDit(imgDits, rocmImageEngine() ? 'ROCm · H3 Image (W4A8 / INT8)' : '自动（默认优先 H3-Image，未装时自动降级视频底座）'), 'auto');
 
   const teOptions = items => `<option value="">默认 Qwen3-VL 32B INT8</option>` +
@@ -8513,16 +8512,12 @@ function renderSwapDrops() {
     ? `<img class="drop-thumb" ${thumbAttrs(state.swap.roleUrl, state.swap.roleName)} /><span class="drop-replace" onclick="event.stopPropagation();pickFile('swapRole')">更换</span><div style="display:flex;align-items:center;gap:6px;width:100%;justify-content:space-between;"><span style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-skip>${esc(state.swap.roleName)}</span><button type="button" class="btn btn-sm" onclick="event.stopPropagation();clearSwapRole()">清除</button></div>`
     : (isEdit
         ? `<div class="swatch" style="background:#2563EB;">关键帧</div><div style="font-size:13px;font-weight:600;">编辑参考图 #1${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '修图后的关键帧'}</div>`
-        : (isRocmSwap
-            ? `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">完整单张角色设定图</div><div class="sub">整张完整设定图，不裁切 · 仅 1 张</div>`
-            : `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">新角色照片${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '正面全身 / 半身'}</div>`));
+        : `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">新角色照片${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '正面全身 / 半身'}</div>`);
   const audioWarn = isRocmSwap && state.swap.vidMeta && state.swap.vidMeta.has_audio === false ? ' · ⚠ 无音轨' : '';
   const durStr = state.swap.vidMeta?.duration ? `${state.swap.vidMeta.width}×${state.swap.vidMeta.height} · ${state.swap.vidMeta.duration}s${audioWarn}` : 'MP4 / MOV';
   const vHtml = state.swap.vidUrl
     ? `<video class="drop-thumb" src="${esc(state.swap.vidUrl)}" muted style="cursor:pointer;"></video><span class="drop-replace" onclick="event.stopPropagation();pickFile('swapVid')">更换</span><div style="font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-skip>${esc(state.swap.vidName)}</div><div class="sub mono">${durStr}</div>`
-    : (isRocmSwap
-        ? `<div class="swatch" style="background:#0EA5E9;">视频</div><div style="font-size:13px;font-weight:600;">有声驱动视频</div><div class="sub">必须包含原声音轨 · MP4 / MOV</div>`
-        : `<div class="swatch" style="background:#0EA5E9;">视频</div><div style="font-size:13px;font-weight:600;">${isEdit ? '待编辑原视频' : '原动作视频'}</div><div class="sub">MP4 / MOV</div>`);
+    : `<div class="swatch" style="background:#0EA5E9;">视频</div><div style="font-size:13px;font-weight:600;">${isEdit ? '待编辑原视频' : '原动作视频'}</div><div class="sub">MP4 / MOV</div>`;
   ['bSwapRoleDrop', 'pSwapRoleDrop'].forEach(id => { const el = document.getElementById(id); if (el) { el.innerHTML = rHtml; el.classList.toggle('filled', !!state.swap.roleUrl); } });
   ['bSwapVidDrop', 'pSwapVidDrop'].forEach(id => { const el = document.getElementById(id); if (el) { el.innerHTML = vHtml; el.classList.toggle('filled', !!state.swap.vidUrl); } });
   updateStepSummaries();
@@ -11439,13 +11434,7 @@ function renderActiveStage() {
       const seedTag = (it.meta?.seed != null && Number(it.meta.seed) >= 0) ? `seed=${it.meta.seed}` : '';
       const durTag = it.meta?.duration ? `${it.meta.duration}s` : '';
       const framesTag = it.meta?.frames ? `${it.meta.frames}帧` : '';
-      const isRocmSwap = !!it.meta?.rocm_swap || it.meta?.swap_cli === 'remake-swap' || it.meta?.identity_verified === false;
       document.getElementById('stSwapMeta').textContent = [it.meta?.size || '', durTag, framesTag, seedTag, it.time_str || ''].filter(Boolean).join(' · ');
-      const rocmNote = document.getElementById('stSwapRocmNote');
-      if (rocmNote) {
-        rocmNote.classList.toggle('hidden', !isRocmSwap);
-        rocmNote.textContent = isRocmSwap ? I18n.text('ROCm 实验性六步换人：已核对有声成片输出（尺寸 / 帧数 / 原声音轨）；人物身份一致性请人工目检，界面不宣称身份验证通过。') : '';
-      }
       document.getElementById('stSwapDl').href = it.url;
       document.getElementById('vidSwapOut').src = it.url;
       document.getElementById('vidCurtOut').src = it.url;
@@ -11456,8 +11445,6 @@ function renderActiveStage() {
       const vxOrig = document.getElementById('vidXrayOrig');
       if (vxOrig) vxOrig.src = it.orig_url || it.url;
       pauseAllStageVideos();
-    } else {
-      document.getElementById('stSwapRocmNote')?.classList.add('hidden');
     }
   } else if (task === 'video') {
     const has = it && it.kind === 'video';

@@ -545,16 +545,27 @@ class RocmSwapTests(unittest.TestCase):
             self.assertEqual(canceled["status"], "canceled")
             self.assertEqual(canceled["error"], "任务已手动取消")
 
-    def test_frontend_has_rocm_swap_controls_playback_and_identity_note(self):
+    def test_frontend_has_rocm_swap_controls_playback_and_original_copy(self):
         html = (Path(__file__).resolve().parents[1] / "studio" / "static" / "index.html").read_text(encoding="utf-8")
         for needle in [
             'id="bSwapRocmHint"', 'id="pSwapRocmHint"', 'id="bSwapFrames"', 'id="psSwapFrames"',
-            'id="bSwapAttnQuant"', 'id="stSwapRocmNote"', "function setRocmSwapControls",
-            "rocmSwapActive()", "frames: rocmSwapMode", "identity_verified === false",
+            'id="bSwapAttnQuant"', "function setRocmSwapControls",
+            "rocmSwapActive()", "frames: rocmSwapMode",
             "document.getElementById('vidSwapOut').src = it.url",
             '<video id="vidSwapOut" controls loop playsinline></video>',
+            # Original swap copy/placeholders stay intact for ROCm as well as CUDA.
+            '新角色照片', '正面全身 / 半身', '原动作视频', '待编辑原视频',
+            '编辑参考图 #1', '修图后的关键帧', 'MP4 / MOV',
         ]:
             self.assertIn(needle, html)
+        # Adaptation-only labels, resident experimental/acceptance banners are removed.
+        for forbidden in [
+            '有声驱动视频', '完整单张角色设定图', '整张完整设定图，不裁切',
+            '必须包含原声音轨 · MP4 / MOV', '待编辑有声原视频',
+            'ROCm 实验性', '界面不宣称身份验证通过', '已核对有声成片输出',
+            'stSwapRocmNote', 'identity_verified === false',
+        ]:
+            self.assertNotIn(forbidden, html)
         self.assertNotIn('<video id="vidSwapOut" controls muted', html)
 
     def test_generic_child_process_env_does_not_inherit_swap_overrides(self):
