@@ -58,6 +58,7 @@ from studio.h3_prompt_skill import (
 
 from studio.model_registry import (
     MODEL_CATALOG,
+    ROCM_SWAP_CHECKPOINT,
     _read_safetensors_header,
     build_bundle_model_ids,
     flatten_subfolders_with_hardlinks,
@@ -2306,7 +2307,7 @@ class TelaHudParser:
 
 
 _HUD_MILESTONE_RE = re.compile(
-    r"\b(step\s+\d+/\d+|done\s+\d+/\d+|encode|decode|calibrate|loading)\b",
+    r"\b(step\s+\d+/\d+|swap\s+\d+/\d+|block\s+\d+/\d+|done\s+\d+/\d+|encode|decode|calibrate|loading)\b",
     re.IGNORECASE,
 )
 
@@ -7241,6 +7242,23 @@ def _rocm_lightx2v_files(scan: dict[str, Any]) -> list[dict[str, Any]]:
 # The measured gfx1100 LightX2V recipe is opt-in and scoped to one child.
 # Never set process-wide variables or apply this approximate attention to
 # other workflows. An empty value removes an inherited override in run_cmd.
+ROCM_SWAP_DEFAULT_FRAMES = 39
+ROCM_SWAP_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+ROCM_SWAP_CLI = "remake-swap"
+ROCM_SWAP_SUPPORTED_ATTENTION = ("bf16", "bf16-wmma", "int8", "ck-int8-tiled")
+# Per-child environment only for the experimental ROCm Viggle Remake Swap worker.
+# Never put these into _tela_runtime_env or os.environ: other workflows stay clean.
+_ROCM_SWAP_ENV = {
+    'TELA_SWAP_MEMORY': 'compact+1536',
+    'TELA_VIDEO_CHUNK': 'auto',
+    'TELA_VIDEO_GEMM': 'rank4x4',
+}
+
+
+def _rocm_swap_env() -> dict[str, str]:
+    return dict(_ROCM_SWAP_ENV)
+
+
 _ROCM_LIGHTX_SOL_ENV = {
     'TELA_VIDEO_GEMM':'panels-qs', 'TELA_VIDEO_CHUNK':'4096', 'TELA_VIDEO_CK_COMPACT':'3',
     'TELA_VIDEO_REUSE_V':'1', 'TELA_VIDEO_PINNED':'1', 'TELA_VIDEO_LORA_GEMM':'vector128',
@@ -8623,6 +8641,13 @@ def compile_swap_plan(
     is_preview: bool = False,
 ) -> dict[str, Any]:
     """Single source of truth for Video Swap (L0 -> L6 priority compiler + preview + execution)."""
+    if doc.get("backend") == "rocm":
+        return _compile_rocm_swap(
+            req, cfg, doc, target_size=target_size, clip_dur=clip_dur,
+            final_audio=final_audio, guide_input_path_str=guide_input_path_str,
+            out_path_str=out_path_str, prompt_arg=prompt_arg,
+            neg_prompt_arg=neg_prompt_arg, is_preview=is_preview,
+        )
     models_dir = cfg.get("models_dir", "")
     extra_roots = _fallback_model_roots(cfg, doc)
     gpu_cc = int(doc.get("gpu_cc") or 0)
@@ -9498,7 +9523,57 @@ def _rocm_image_dits(scan: dict[str, Any], caps: dict[str, Any]) -> list[dict[st
             if d.get("role") == "image" and d.get("precision") == q and d.get("compatible", True)]
 
 
-def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any]) -> None:
+def _rocm_swap_checkpoint_record(scan: dict[str, Any]) -> dict[str, Any] | None:
+    """The only DiT accepted by the ROCm Viggle Remake Swap recipe."""
+    want = ROCM_SWAP_CHECKPOINT.lower()
+    for d in scan.get("available_dit", []) or []:
+        name = Path(str(d.get("filename") or "").replace("\\", "/")).name.lower()
+        if (name == want and d.get("role") == "remake_swap"
+                and d.get("precision") == "int4" and d.get("compatible", True)):
+            return d
+    return None
+
+
+def _rocm_swap_catalog_spec(scan: dict[str, Any], cid: str) -> tuple[dict[str, Any], str]:
+    entry = next((c for c in scan.get("catalog", []) or [] if c.get("id") == cid), {}) or {}
+    fallback = next((c.get("filename", "") for c in MODEL_CATALOG if c.get("id") == cid), "")
+    spec = str(entry.get("abs_path") or entry.get("matched_file") or entry.get("filename") or fallback or "auto")
+    return entry, spec
+
+
+def _resolve_rocm_tokenizer(models_dir: str, scan: dict[str, Any],
+                            extra_roots: list[Path] | None = None) -> str:
+    """Resolve the Qwen2.5 BPE tokenizer directory (vocab.json + merges.txt)."""
+    scanned = str(scan.get("qwen_tokenizer_dir") or "").strip()
+    if scanned:
+        return scanned
+    candidates: list[Path] = []
+    env_tok = os.environ.get("TELA_TOKENIZER", "").strip()
+    if env_tok:
+        candidates.append(Path(env_tok))
+    roots: list[Path] = []
+    if models_dir:
+        roots.append(Path(models_dir))
+    for ep in extra_roots or []:
+        try:
+            roots.append(Path(ep))
+        except (TypeError, ValueError):
+            continue
+    for root in roots:
+        candidates.extend([
+            root / "text_encoders" / "qwen25_tokenizer",
+            root.parent / "comfy" / "text_encoders" / "qwen25_tokenizer",
+        ])
+    for tok_dir in candidates:
+        try:
+            if (tok_dir / "vocab.json").is_file() and (tok_dir / "merges.txt").is_file():
+                return str(tok_dir)
+        except OSError:
+            continue
+    return ""
+
+
+def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: str = "") -> None:
     # Keep the complete inventory visible, including files for other engines.
     # Only a supported image DiT, INT8 Qwen and the 2D VAE determine readiness.
     dits = _rocm_image_dits(scan, caps)
@@ -9511,8 +9586,424 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any]) -> None:
         scan['rocm_lightx2v'] = [item['filename'] for item in _rocm_lightx2v_files(scan)] if caps.get('video_lightx2v_fl2va_8step') else []
         scan["ready_for_video"] = bool(text and _rocm_video_dits(scan) and any(
             c.get("id") == "video_vae_int8" and c.get("installed") for c in scan.get("catalog", [])))
+    # ROCm Video Swap is the experimental six-step Viggle Remake Swap recipe only.
+    installed = {c.get("id") for c in scan.get("catalog", []) or [] if c.get("installed")}
+    swap_caps = (caps.get("swap") is True and caps.get("swap_cli") == ROCM_SWAP_CLI
+                 and isinstance(caps.get("swap_engines"), list) and "viggle_swap" in caps["swap_engines"]
+                 and isinstance(caps.get("swap_attention"), list) and bool(caps["swap_attention"]))
+    swap_models = bool(
+        _rocm_swap_checkpoint_record(scan) and text
+        and "video_vae_int8" in installed and "audio_vae_fp32" in installed
+        and scan.get("qwen_tokenizer_dir")
+    )
+    swap_device = (not gpu_arch) or str(gpu_arch).split(":")[0] == "gfx1100"
+    scan["ready_for_swap"] = bool(swap_caps and swap_models and swap_device)
     for mode in ("video", "swap", "upscale"):
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
+
+
+def _rocm_swap_frames(req: "SwapGenReq") -> int:
+    raw = getattr(req, "frames", ROCM_SWAP_DEFAULT_FRAMES)
+    if raw in (None, 0, ""):
+        return ROCM_SWAP_DEFAULT_FRAMES
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _compile_rocm_swap(
+    req: "SwapGenReq",
+    cfg: dict[str, Any],
+    doc: dict[str, Any],
+    *,
+    target_size: str = "",
+    clip_dur: float = 0.0,
+    final_audio: str = "",
+    guide_input_path_str: str = "<guide_video>",
+    out_path_str: str = "outputs/swaps/preview.mp4",
+    prompt_arg: str = "@prompt.txt",
+    neg_prompt_arg: str = "",
+    is_preview: bool = False,
+) -> dict[str, Any]:
+    """Single compiler for ROCm Viggle Remake Swap (`remake-swap --stage check|render`).
+
+    The native engine exposes a narrow six-step Euler CFG1 recipe: one full
+    character sheet plus one audio-bearing guide video, single INT4 Swap
+    checkpoint, INT8 ConvRot text encoder, video/audio VAEs and the Qwen2.5
+    tokenizer. CUDA-only options are rejected instead of silently dropped.
+    """
+    conflicts: list[dict[str, Any]] = []
+
+    def require(ok: Any, cid: str, detail: str) -> None:
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer="L0", severity="error", hard=True, message=detail)
+
+    caps = doc.get("capabilities") or {}
+    require(caps.get("swap") is True, "rocm_swap_missing",
+            "当前 ROCm 引擎不支持视频换人，请更新支持 Viggle Remake Swap 的 ROCm 引擎。")
+    require(caps.get("swap_cli") == ROCM_SWAP_CLI, "rocm_swap_cli",
+            f"当前 ROCm 引擎缺少 {ROCM_SWAP_CLI} 命令支持，请更新 ROCm 引擎。")
+    engines = caps.get("swap_engines")
+    require(isinstance(engines, list) and "viggle_swap" in engines, "rocm_swap_engines",
+            "当前 ROCm 引擎未提供 viggle_swap 换人引擎，请更新 ROCm 引擎。")
+    require(doc.get("hip_device_ok") is not False, "rocm_device_missing", "未找到所选 HIP 设备。")
+    arch = str(doc.get("gpu_arch") or "").split(":")[0]
+    require(arch == "gfx1100", "rocm_swap_device",
+            f"ROCm Viggle 换人仅支持 gfx1100（RX 7900 系列），当前设备：{arch or '未知'}。")
+
+    swap_engine = (req.swap_engine or "").strip().lower()
+    require(swap_engine == "viggle_swap", "rocm_swap_engine",
+            "ROCm 视频换人仅支持 Viggle 换人（viggle_swap，6 步）；Ref2VA 换人与 Viggle 视频编辑仅在 CUDA 版可用。")
+
+    # Advertised attention modes (gfx1100 contract: bf16/bf16-wmma/int8/ck-int8-tiled).
+    adv_attn = caps.get("swap_attention")
+    attn_modes = [v for v in (adv_attn or []) if isinstance(v, str) and v in ROCM_SWAP_SUPPORTED_ATTENTION] if isinstance(adv_attn, list) else []
+    require(bool(attn_modes), "rocm_swap_attention",
+            "当前 ROCm 引擎未声明 swap_attention（需要 bf16/bf16-wmma/int8/ck-int8-tiled）。")
+    requested_attn = (req.attn_quant or "auto").strip().lower()
+    if requested_attn in ("", "auto"):
+        attention = "ck-int8-tiled" if "ck-int8-tiled" in attn_modes else (attn_modes[0] if attn_modes else "ck-int8-tiled")
+    else:
+        attention = requested_attn
+        require(attention in attn_modes, "rocm_swap_attention",
+                f"当前引擎不支持换人注意力模式 {attention}；可用：{', '.join(attn_modes) or '无'}。")
+
+    # Frame count must sit on the 5+17k grid used by the engine (default 39 frames).
+    frames = _rocm_swap_frames(req)
+    require(frames >= 5 and frames <= 1024 and (frames - 5) % 17 == 0, "rocm_swap_frames",
+            "ROCm 换人帧数须为 5+17k（例如 39 帧），且不超过 1024。")
+    if frames < 5 or frames > 1024 or (frames - 5) % 17 != 0:
+        frames = ROCM_SWAP_DEFAULT_FRAMES
+
+    # Output size: default 9:16 @ 0.98MP = 736x1312; guide_mp is an internal
+    # guidance resolution, never the delivered video size.
+    asp_raw = (req.aspect or "").strip().lower()
+    mp_raw = (req.mp or "").strip().lower().replace("mp", "")
+    explicit_size = (req.size or "").strip()
+    if target_size:
+        resolved_size = target_size
+        if not _parse_custom_size(resolved_size, min_side=256, max_side=2560):
+            require(False, "rocm_swap_size", f"输出尺寸无效：{resolved_size}。")
+    else:
+        if asp_raw == "custom" or mp_raw == "custom":
+            resolved_size = _parse_custom_size(explicit_size, min_side=256, max_side=2560)
+            require(bool(resolved_size), "rocm_swap_size", "自定义尺寸需填写宽和高（256–2560，32px 对齐）。")
+        elif explicit_size and explicit_size.lower() != "auto":
+            resolved_size = _parse_custom_size(explicit_size, min_side=256, max_side=2560)
+            require(bool(resolved_size), "rocm_swap_size", "自定义尺寸需填写宽和高（256–2560，32px 对齐）。")
+        else:
+            asp = (req.aspect or "").strip()
+            if not asp or asp_raw == "auto":
+                asp = "9:16"
+            mp = mp_raw or "0.98"
+            require(asp in VIDEO_SIZE_MAP["0.98"], "rocm_swap_size", "请选择受支持的输出比例。")
+            require(mp in VIDEO_SIZE_MAP, "rocm_swap_size", "请选择受支持的像素档位。")
+            resolved_size = resolve_video_size(asp, mp, "")
+    if not resolved_size:
+        resolved_size = "736x1312"
+    tw, th = [int(x) for x in resolved_size.split("x")]
+    require(tw % 32 == 0 and th % 32 == 0, "rocm_swap_size", "输出宽高须为 32 的倍数。")
+
+    # Guide megapixels (internal guidance size): auto resolves to 0.28 for 736x1312.
+    out_mp = round((tw * th) / 1_000_000.0, 2)
+    try:
+        guide_mp = _resolve_guide_mp(req.guide_mp, req.char_type, is_remake=True,
+                                     has_pins=False, output_mp=out_mp)
+    except ValueError as exc:
+        guide_mp = ""
+        require(False, "rocm_swap_guide_mp", str(exc))
+    if not guide_mp or not str(guide_mp).replace(".", "", 1).isdigit():
+        require(False, "rocm_swap_guide_mp",
+                "ROCm 换人需要数值型引导精细度（默认 auto → 0.28，可填 0.05–4.0）；不支持 1:1/full。")
+        guide_mp = guide_mp or "0.28"
+
+    # Media inputs: exactly one complete character sheet and one audio-bearing guide video.
+    role_raw = (req.role_image or "").strip()
+    role_placeholder = role_raw in ("", "<role_image>")
+    require(not role_placeholder, "rocm_swap_role",
+            "请上传完整单张角色设定图（ROCm Viggle 换人仅支持单张角色参考图）。")
+    if not role_placeholder:
+        role_p = Path(role_raw)
+        require(role_p.is_file(), "rocm_swap_role", f"找不到角色参考图：{role_raw}")
+        require(role_p.suffix.lower() in _IMAGE_EXTS, "rocm_swap_role",
+                f"角色参考图须为图片文件：{role_p.name}")
+
+    guide_raw = (req.guide_video or "").strip()
+    if (not guide_input_path_str or guide_input_path_str == "<guide_video>") and guide_raw and guide_raw != "<guide_video>":
+        guide_path = guide_raw
+    else:
+        guide_path = (guide_input_path_str or "").strip()
+    guide_placeholder = guide_path in ("", "<guide_video>")
+    require(not guide_placeholder, "rocm_swap_guide",
+            "请上传包含原声的引导视频（MP4/MOV）。")
+    start_sec = float(req.start_sec or 0.0)
+    require(math.isfinite(start_sec) and start_sec >= 0, "rocm_swap_start", "试片起始秒必须是不小于 0 的数字。")
+    if not guide_placeholder:
+        guide_p = Path(guide_path)
+        require(guide_p.is_file(), "rocm_swap_guide", f"找不到引导视频：{guide_path}")
+        require(guide_p.suffix.lower() in _VIDEO_EXTS, "rocm_swap_guide",
+                f"引导视频须为视频文件：{guide_p.name}")
+        if guide_p.is_file() and guide_p.suffix.lower() in _VIDEO_EXTS:
+            gm = probe_media_file(guide_p)
+            require(bool(gm.get("probed")), "rocm_swap_guide",
+                    "无法读取引导视频信息，请确认文件完整且 ffprobe 可用。")
+            if gm.get("probed"):
+                require(bool(gm.get("has_audio")), "rocm_swap_audio_missing",
+                        "ROCm 换人强制保留原声，请选择包含音轨的有声引导视频。")
+                src_dur = float(gm.get("duration") or 0.0)
+                if src_dur <= 0 and int(gm.get("nb_frames") or 0) > 0:
+                    src_dur = int(gm["nb_frames"]) / float(gm.get("fps") or 24.0)
+                need = frames / 24.0
+                require(src_dur <= 0 or start_sec + need <= src_dur + 0.1, "rocm_swap_guide_duration",
+                        f"引导视频可用时长不足：从 {start_sec:g}s 起需要 {frames} 帧（{need:.2f}s），当前约 {src_dur:.2f}s。")
+
+    # Narrow recipe only: reject LoRA, extra references, blur/pins/upscale/CUDA-only flags.
+    audio_mode = (req.audio_mode or "auto").strip().lower()
+    if audio_mode not in ("auto", "forced", ""):
+        require(False, "rocm_swap_audio_forced",
+                "ROCm Viggle 换人强制保留原声（audio_mode=auto/forced），不支持静音或 AI 重新配音。")
+    else:
+        audio_mode = "forced"
+
+    unsupported: list[str] = []
+    if (req.lora or "").strip().lower() not in ("", "auto", "none"):
+        unsupported.append("LoRA")
+    if (req.lora2 or "").strip().lower() not in ("", "none") or req.extra_loras:
+        unsupported.append("附加 LoRA")
+    if (req.lora_mode or "").strip().lower() not in ("", "auto", "none"):
+        unsupported.append("LoRA 注入模式")
+    if req.refmods:
+        unsupported.append("RefMod")
+    if req.extra_ref_images:
+        unsupported.append("追加参考图")
+    if (req.pins or "").strip():
+        unsupported.append("关键帧锚定")
+    if (req.blur_mode or "none").strip().lower() not in ("", "none"):
+        unsupported.append("原片柔化")
+    if (req.upscaler or "off").strip().lower() not in ("", "off", "none"):
+        unsupported.append("像素超分")
+    if (req.latent_upscaler or "off").strip().lower() not in ("", "off", "none"):
+        unsupported.append("潜空间二采")
+    if (req.controlnet or "off").strip().lower() not in ("", "off", "none") or (req.control_media or "").strip():
+        unsupported.append("ControlNet")
+    if req.dials:
+        unsupported.append("Dial")
+    require(not unsupported, "rocm_swap_unsupported",
+            "ROCm Viggle 换人仅支持单张角色图 + 有声引导视频，请关闭：" + "、".join(unsupported) + "。")
+
+    cuda_bad: list[str] = []
+    if int(req.steps or 0) != 0:
+        cuda_bad.append("自定义步数 (--steps)")
+    if abs(float(req.cfg if req.cfg is not None else 1.0) - 1.0) > 1e-6:
+        cuda_bad.append("CFG ≠ 1")
+    if (req.prompt_neg or "").strip():
+        cuda_bad.append("负向提示词")
+    if (req.knots or "").strip() or (req.shift or "").strip():
+        cuda_bad.append("自定义 Sigmas/Shift")
+    if (req.sampler or "").strip().lower() not in ("", "auto", "euler"):
+        cuda_bad.append("自定义采样器")
+    if (req.step_cache or "off").strip().lower() not in ("", "off"):
+        cuda_bad.append("步间缓存")
+    if ((req.spark_mode or "auto").strip().lower() not in ("", "auto", "off")
+            or req.spark_tau is not None or req.spark_warmup is not None or req.spark_min_rows is not None):
+        cuda_bad.append("Spark 稀疏注意力")
+    if ((req.window_mode or "auto").strip().lower() not in ("", "auto", "off")
+            or int(req.window_frames or 0) not in (0, 141) or int(req.window_overlap or 0) not in (0, 39)):
+        cuda_bad.append("长视频分窗")
+    if (req.ref_cache or "off").strip().lower() not in ("", "off") or req.use_codecopsd or (req.ref_tokens or "full").strip().lower() not in ("", "full"):
+        cuda_bad.append("参考 Token 裁剪/缓存")
+    if (req.dit_quant or "auto").strip().lower() not in ("", "auto", "int4"):
+        cuda_bad.append("DiT 精度覆盖")
+    if (req.vae_dec_quant or "auto").strip().lower() not in ("", "auto", "int8"):
+        cuda_bad.append("VAE 解码精度覆盖")
+    if (req.cuda_graph or "auto").strip().lower() not in ("", "auto", "off"):
+        cuda_bad.append("CUDA Graph")
+    if int(req.crf if req.crf is not None else 16) != 16 or (req.pix_fmt or "yuv420p") != "yuv420p":
+        cuda_bad.append("CRF/色彩格式")
+    require(not cuda_bad, "rocm_swap_cuda_args",
+            "ROCm 六步 Euler CFG1 强制固定，不支持参数：" + "、".join(cuda_bad) + "。")
+    require(not (req.extra_args or "").strip(), "rocm_swap_extra_args",
+            "ROCm Viggle 换人请使用受支持的表单参数，不支持附加 CLI 参数。")
+
+    # Models and tools: resolve each path explicitly for the child process.
+    models_dir = str(cfg.get("models_dir") or "")
+    extra_roots = _fallback_model_roots(cfg, doc)
+    scan = scan_models_directory(
+        Path(models_dir) if models_dir else None,
+        gpu_cc=0,
+        extra_roots=extra_roots,
+        tela_version=str(doc.get("tela_version") or ""),
+    )
+
+    def spec(item: dict[str, Any], fallback: str = "auto") -> str:
+        return str(item.get("abs_path") or item.get("matched_file") or item.get("filename") or fallback)
+
+    requested_ckpt = (req.checkpoint or "auto").strip()
+    ckpt_record: dict[str, Any] | None = None
+    want_ckpt = ROCM_SWAP_CHECKPOINT.lower()
+    exact_record = _rocm_swap_checkpoint_record(scan)
+    if requested_ckpt.lower() in ("", "auto"):
+        ckpt_record = exact_record
+        require(bool(ckpt_record), "rocm_swap_checkpoint",
+                f"缺少 ROCm Viggle 换人 INT4 主模型 {ROCM_SWAP_CHECKPOINT}。")
+    else:
+        req_base = Path(requested_ckpt.replace("\\", "/")).name.lower()
+        if req_base != want_ckpt:
+            require(False, "rocm_swap_checkpoint",
+                    f"ROCm Viggle 换人仅支持 {ROCM_SWAP_CHECKPOINT}（remake_swap INT4），不支持 {requested_ckpt}。")
+        else:
+            req_norm = requested_ckpt.replace("\\", "/").lower()
+            matches = [d for d in (scan.get("available_dit") or [])
+                       if str(d.get("filename") or "").replace("\\", "/").lower() == req_norm
+                       or str(d.get("abs_path") or "").replace("\\", "/").lower() == req_norm
+                       or Path(str(d.get("filename") or "").replace("\\", "/")).name.lower() == want_ckpt]
+            match = next((d for d in matches if d.get("role") == "remake_swap"
+                          and d.get("precision") == "int4" and d.get("compatible", True)), None)
+            if matches and match is None:
+                require(False, "rocm_swap_checkpoint",
+                        f"指定主模型 {requested_ckpt} 不是可用的 remake_swap INT4 权重。")
+            ckpt_record = match
+            if not ckpt_record and not any(c["id"] == "rocm_swap_checkpoint" for c in conflicts):
+                require(False, "rocm_swap_checkpoint",
+                        f"找不到 ROCm Viggle 换人主模型 {requested_ckpt}（需要 {ROCM_SWAP_CHECKPOINT}）。")
+    ckpt_spec = spec(ckpt_record or {}, ROCM_SWAP_CHECKPOINT)
+
+    tes = [t for t in (scan.get("available_text_encoders") or []) if t.get("precision") == "int8"]
+    official_te = next((t for t in tes
+                        if Path(str(t.get("filename") or "").replace("\\", "/")).name.lower() == ROCM_SWAP_TEXT_ENCODER.lower()), None)
+    requested_te = (req.text_encoder or "").strip()
+    te_record: dict[str, Any] | None = None
+    if requested_te.lower() in ("", "auto"):
+        te_record = official_te or (tes[0] if tes else None)
+    else:
+        req_norm = requested_te.replace("\\", "/").lower()
+        exact = [t for t in (scan.get("available_text_encoders") or [])
+                 if str(t.get("filename") or "").replace("\\", "/").lower() == req_norm
+                 or str(t.get("abs_path") or "").replace("\\", "/").lower() == req_norm
+                 or Path(str(t.get("filename") or "").replace("\\", "/")).name.lower() == req_norm]
+        te_record = next((t for t in exact if t.get("precision") == "int8"), None)
+        if exact and te_record is None:
+            require(False, "rocm_swap_text", f"文本编码器 {requested_te} 不是 Qwen INT8 ConvRot（precision=int8）。")
+    if te_record is None:
+        require(False, "rocm_swap_text",
+                f"缺少 Qwen3-VL INT8 ConvRot 文本编码器（{ROCM_SWAP_TEXT_ENCODER}）。")
+    te_spec = spec(te_record or {}, ROCM_SWAP_TEXT_ENCODER)
+
+    vae_entry, vae_spec = _rocm_swap_catalog_spec(scan, "video_vae_int8")
+    require(bool(vae_entry.get("installed")), "rocm_swap_vae",
+            "ROCm 换人需要 INT8 ConvRot 视频 VAE（video_vae_int8）。")
+    audio_entry, audio_vae_spec = _rocm_swap_catalog_spec(scan, "audio_vae_fp32")
+    require(bool(audio_entry.get("installed")), "rocm_swap_audio_vae",
+            "ROCm 换人需要 FP32 音频 VAE（audio_vae_fp32）以保留原声。")
+
+    tokenizer = _resolve_rocm_tokenizer(models_dir, scan, extra_roots)
+    require(bool(tokenizer), "rocm_swap_tokenizer",
+            "缺少 Qwen2.5 tokenizer 目录（需含 vocab.json 与 merges.txt，可放在 models/text_encoders/qwen25_tokenizer 或设置 TELA_TOKENIZER）。")
+
+    ffmpeg = find_tool("ffmpeg")
+    ffprobe = find_tool("ffprobe")
+    require(bool(ffmpeg), "rocm_swap_ffmpeg", "请安装包含 libx264 与 AAC 的 FFmpeg。")
+    require(bool(ffprobe), "rocm_swap_ffprobe", "需要 ffprobe 读取并核对引导/输出视频。")
+
+    # Prompt: actual complete text is passed via @file (UTF-8, paths may contain spaces).
+    require(bool((prompt_arg or "").strip()), "rocm_swap_prompt", "请输入实际换人提示词。")
+
+    stage = "check" if is_preview else "render"
+    cmd: list[str] = [str(TELA_EXE), ROCM_SWAP_CLI, "--stage", stage, *_device_cli_flags(doc, cfg)]
+    if models_dir:
+        cmd += ["--models", models_dir]
+    cmd += [
+        "--checkpoint", ckpt_spec,
+        "--text-encoder", te_spec,
+        "--video-vae", vae_spec,
+        "--audio-vae", audio_vae_spec,
+    ]
+    if tokenizer:
+        cmd += ["--tokenizer", tokenizer]
+    cmd += [
+        "--guide", str(guide_path),
+        "--ref", str(role_raw or "<role_image>"),
+        "--size", resolved_size,
+        "--frames", str(frames),
+        "--fit", "exact",
+        "--seed", str(req.seed),
+        "--quant", f"attn={attention}",
+        "--guide-mp", str(guide_mp),
+    ]
+    if ffmpeg:
+        cmd += ["--ffmpeg", str(ffmpeg)]
+    if ffprobe:
+        cmd += ["--ffprobe", str(ffprobe)]
+    cmd += ["--prompt", prompt_arg, "-o", out_path_str]
+
+    summary = (f"ROCm · Viggle Remake Swap · {frames} 帧 · {resolved_size} · 24 fps · "
+               f"Euler 6 步 · CFG 1 · attn {attention} · guide-mp {guide_mp} · 强制保留原声")
+    eff_attn = attention
+    eff = {
+        "checkpoint": str((ckpt_record or {}).get("filename") or ckpt_spec),
+        "ckpt_role": "remake_swap",
+        "ckpt_precision": "int4",
+        "lora": "none",
+        "lora_family": "",
+        "extra_loras": [],
+        "swap_engine": "viggle_swap",
+        "swap_cli": ROCM_SWAP_CLI,
+        "text_encoder": str((te_record or {}).get("filename") or te_spec),
+        "video_vae": vae_spec,
+        "audio_vae": audio_vae_spec,
+        "tokenizer": tokenizer,
+        "ffmpeg": str(ffmpeg or "ffmpeg"),
+        "ffprobe": str(ffprobe or "ffprobe"),
+        "size": resolved_size,
+        "stage2_size": resolved_size,
+        "final_size": resolved_size,
+        "chained_post_upscaler": False,
+        "frames": frames,
+        "duration": round(frames / 24.0, 3),
+        "cfg": 1.0,
+        "steps": 0,
+        "sampler": "euler",
+        "use_window": False,
+        "window_frames": 0,
+        "window_overlap": 0,
+        "window_blend": "auto",
+        "window_rope": "local",
+        "audio_mode": audio_mode,
+        "audio_arg": "forced",
+        "vram_budget": "",
+        "guide_mp": str(guide_mp),
+        "attn_quant": eff_attn,
+        "spark_reblock_reuse": "off",
+        "ref_tokens": "full",
+        "ref_cache": "off",
+        "refmods": [],
+        "pins": "",
+        "keyframe_until": 0.0,
+        "upscaler": "",
+        "upscaler_family": "",
+        "latent_upscaler": "",
+        "latent_upscaler_scale": 1.0,
+        "controlnet": "",
+        "control": "",
+        "dials": [],
+        "gpu_limit": 0,
+        "gpu_device": int(doc.get("gpu_device") or 0),
+        "gpu_count": int(doc.get("gpu_count") or 1),
+        "rocm_workflow": "Viggle Remake Swap",
+    }
+    return {
+        "ok": not conflicts,
+        "cmd": cmd,
+        "cmd_display": _format_cmd_display(cmd),
+        "effective": eff,
+        "vram_plan": {"summary": summary, "level": "err" if conflicts else "ok", "vram_budget": ""},
+        "conflicts": conflicts,
+        "model_conflicts": [],
+        "has_errors": bool(conflicts),
+        "has_hard_errors": bool(conflicts),
+        "has_warnings": False,
+    }
 
 
 def compile_image_plan(
@@ -10833,6 +11324,7 @@ class SwapGenReq(BaseModel):
     window_blend: str = "auto"
     window_rope: str = "local"
     audio_mode: str = "auto"
+    frames: int = 39  # ROCm Viggle Remake Swap output frame count (5+17k, default 39)
     seed: int = -1
     out_name: str = ""
     batch_count: int = 1
@@ -11389,12 +11881,14 @@ def api_status() -> dict[str, Any]:
         tela_version=str(doctor.get("tela_version") or ""),
     )
     if doctor.get("backend") == "rocm":
-        _rocm_image_status(scan, doctor.get("capabilities") or {})
-        if not ffmpeg_path:
+        _rocm_image_status(scan, doctor.get("capabilities") or {}, gpu_arch=str(doctor.get("gpu_arch") or ""))
+        if not ffmpeg_path or not ffprobe_path:
             scan["ready_for_video"] = False
+            scan["ready_for_swap"] = False
         if doctor.get("hip_device_ok") is False:
             scan["ready_for_image"] = False
             scan["ready_for_video"] = False
+            scan["ready_for_swap"] = False
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)
@@ -11505,7 +11999,10 @@ def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str,
     task_kind = (req.task or "video").strip().lower()
     if doc.get("backend") == "rocm" and task_kind in ("video", "swap", "upscale"):
         if not (doc.get("capabilities") or {}).get(task_kind):
-            detail = f"当前 ROCm 引擎不支持 {task_kind} 工作流。"
+            if task_kind == "swap":
+                detail = "当前 ROCm 引擎不支持视频换人工作流（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。"
+            else:
+                detail = f"当前 ROCm 引擎不支持 {task_kind} 工作流。"
             conflicts = []
             _add_conflict(conflicts, cid="rocm_workflow_missing", layer="L0", severity="error", hard=True, message=detail)
             return {"ok": False, "has_errors": True, "has_hard_errors": True, "has_warnings": False,
@@ -15255,8 +15752,14 @@ def _stage_tela_cmd_for_windows(cmd: list[str]) -> tuple[list[str], list[Path]]:
             if val and not val.isascii():
                 out[i + 1] = _win_short_path(val) or val
             i += 2
-        elif flag in ("-i", "--input", "--first-frame", "--last-frame", "--canvas", "--in"):
+        elif flag in ("-i", "--input", "--first-frame", "--last-frame", "--canvas", "--in", "--guide"):
             out[i + 1] = _stage_tela_input_path(val, staged_files, prefix="in")
+            i += 2
+        elif flag in ("--checkpoint", "--text-encoder", "--video-vae", "--audio-vae",
+                      "--tokenizer", "--ffmpeg", "--ffprobe"):
+            # Never copy multi-GB weights: prefer a zero-copy Windows short path.
+            if val and not val.isascii():
+                out[i + 1] = _win_short_path(val) or val
             i += 2
         elif flag == "--ref":
             out[i + 1] = _stage_tela_ref_spec(val, staged_files)
@@ -16220,6 +16723,233 @@ def _worker_gen_video(
     return res_vid
 
 
+def _rocm_swap_prompt_text(req: SwapGenReq) -> str:
+    custom_prompt = _unwrap_nested_swap_prompt(req.custom_prompt)
+    if custom_prompt.strip():
+        return custom_prompt.strip()
+    if _is_complete_prompt(req.role_desc):
+        return req.role_desc.strip()
+    return _build_swap_prompt(
+        role_desc=req.role_desc,
+        target_desc=req.target_desc,
+        char_type=req.char_type,
+        prompt_style=req.prompt_style,
+        is_turnaround=req.is_turnaround,
+        keep_bg=req.keep_bg,
+        blur_mode="none",
+        keep_audio=True,
+        extra_count=0,
+    )
+
+
+def _validate_rocm_swap_output(out_path: Path, target_size: str, frames: int) -> tuple[dict[str, Any], int, float]:
+    if not out_path.is_file() or out_path.stat().st_size <= 0:
+        raise RuntimeError("ROCm 换人渲染未生成有效输出文件。")
+    meta = probe_media_file(out_path)
+    if not meta.get("probed"):
+        raise RuntimeError("无法核对 ROCm 换人输出视频（ffprobe 读取失败）。")
+    w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
+    if f"{w}x{h}" != target_size:
+        raise RuntimeError(f"ROCm 换人输出尺寸不符：期望 {target_size}，实际 {w}x{h}。")
+    out_frames = int(meta.get("nb_frames") or 0)
+    if out_frames <= 0 and float(meta.get("duration") or 0.0) > 0:
+        out_frames = int(round(float(meta["duration"]) * 24.0))
+    if out_frames != frames:
+        raise RuntimeError(f"ROCm 换人输出帧数不符：期望 {frames} 帧，实际 {out_frames} 帧。")
+    if not meta.get("has_audio"):
+        raise RuntimeError("ROCm 换人输出缺少原声音轨，已拒绝标记完成。")
+    dur = float(meta.get("duration") or 0.0) or (out_frames / 24.0)
+    return meta, out_frames, dur
+
+
+def _worker_gen_swap_rocm(
+    req: SwapGenReq,
+    cfg: dict[str, Any],
+    doc: dict[str, Any],
+    requested_seed: int | None = None,
+) -> dict[str, Any]:
+    """ROCm Viggle Remake Swap: 39-frame six-step Euler CFG1 with original audio."""
+    doc = _refresh_doc_if_queued_stale(cfg, doc)
+    raw_req_seed = int(req.seed if req.seed is not None else -1)
+    orig_seed = raw_req_seed if requested_seed is None else int(requested_seed)
+    actual_seed = _resolve_runtime_seed(raw_req_seed)
+    run_req = req.model_copy(update={"seed": actual_seed}) if actual_seed != raw_req_seed else req
+
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("未检测到 FFmpeg，请先在顶部『模型管家』一键配置 FFmpeg。")
+    if not find_tool("ffprobe"):
+        raise RuntimeError("未检测到 ffprobe，请先在顶部『模型管家』一键配置 FFmpeg。")
+
+    role_raw = (req.role_image or "").strip()
+    if not role_raw:
+        raise RuntimeError("请上传完整单张角色参考图（ROCm Viggle 换人仅支持单张角色设定图）。")
+    role_p = Path(role_raw)
+    if not role_p.is_file():
+        raise RuntimeError(f"找不到角色参考图：{role_raw}")
+    guide_raw = (req.guide_video or "").strip()
+    if not guide_raw:
+        raise RuntimeError("请上传包含原声的引导视频。")
+    guide_p = Path(guide_raw)
+    if not guide_p.is_file():
+        raise RuntimeError(f"找不到原动作视频：{guide_p}")
+
+    ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
+    stem = f"swap_rocm_{ts}_{_rocm_swap_frames(req)}f"
+    swap_root = OUTPUT_DIR / "swaps"
+    out_path = resolve_out_path(swap_root, req.out_name, f"{stem}.mp4", ".mp4")
+    out_rel = out_path.resolve().relative_to(swap_root.resolve()).as_posix()
+    out_url = outputs_url(out_path, OUTPUT_DIR) or f"/outputs/swaps/{out_rel}"
+    orig_ref_path = out_path.with_name(f"{out_path.stem}_orig_ref.mp4")
+    orig_url = outputs_url(orig_ref_path, OUTPUT_DIR)
+
+    final_prompt = _rocm_swap_prompt_text(req)
+    pfile = _write_utf8_prompt_file("swap", final_prompt)
+    prompt_arg = f"@{pfile}"
+
+    try:
+        pre_plan = compile_swap_plan(
+            run_req, cfg, doc,
+            guide_input_path_str=str(guide_p),
+            out_path_str=str(out_path),
+            prompt_arg=prompt_arg,
+            is_preview=False,
+        )
+        _raise_if_plan_blocked(pre_plan)
+    except BaseException:
+        pfile.unlink(missing_ok=True)
+        raise
+    eff_pre = pre_plan["effective"]
+    target_size = str(eff_pre["size"])
+    frames = int(eff_pre["frames"])
+    tw, th = [int(x) for x in target_size.split("x")]
+    start_s = max(0.0, float(req.start_sec or 0.0))
+
+    orig_ref_created = False
+    tela_out_path, is_staged = _prepare_render_out_path(out_path)
+    try:
+        crop_fit = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},setsar=1"
+        in_time_args = ["-ss", f"{start_s:.3f}"] if start_s > 0 else []
+        TASKS.log(
+            f"第 1/2 步：FFmpeg 取前 {frames} 帧对齐 24fps 并无变形居中裁切到 {target_size}（保留原声音轨）..."
+        )
+        rc_ff = TASKS.run_cmd([
+            ffmpeg, "-y", *in_time_args, "-i", str(guide_p),
+            "-r", "24", "-vf", crop_fit,
+            "-frames:v", str(frames), "-t", f"{frames / 24.0:.6f}",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            str(orig_ref_path),
+        ])
+        if rc_ff != 0 or not orig_ref_path.is_file():
+            raise RuntimeError("FFmpeg 预处理原视频失败。")
+        orig_ref_created = True
+
+        prep_meta = probe_media_file(orig_ref_path)
+        if not prep_meta.get("probed"):
+            raise RuntimeError("无法读取预处理后的引导视频（ffprobe 失败）。")
+        if not prep_meta.get("has_audio"):
+            raise RuntimeError("预处理后的引导视频丢失了原声音轨。")
+        pw, ph = int(prep_meta.get("width") or 0), int(prep_meta.get("height") or 0)
+        if f"{pw}x{ph}" != target_size:
+            raise RuntimeError(f"预处理引导视频尺寸不符：期望 {target_size}，实际 {pw}x{ph}。")
+        prep_frames = int(prep_meta.get("nb_frames") or 0)
+        if prep_frames <= 0 and float(prep_meta.get("duration") or 0.0) > 0:
+            prep_frames = int(round(float(prep_meta["duration"]) * 24.0))
+        if prep_frames != frames:
+            raise RuntimeError(f"预处理引导视频帧数不符：期望 {frames} 帧，实际 {prep_frames} 帧。")
+
+        # The preprocessed guide already starts at offset 0 and holds exactly `frames` frames.
+        final_req = run_req.model_copy(update={"start_sec": 0}) if float(run_req.start_sec or 0) else run_req
+        plan = compile_swap_plan(
+            final_req, cfg, doc,
+            target_size=target_size,
+            clip_dur=frames / 24.0,
+            final_audio="forced",
+            guide_input_path_str=str(orig_ref_path),
+            out_path_str=str(tela_out_path),
+            prompt_arg=prompt_arg,
+            is_preview=False,
+        )
+        _raise_if_plan_blocked(plan)
+        eff = plan["effective"]
+
+        TASKS.log(
+            f"第 2/2 步：启动 ROCm Viggle Remake Swap（{target_size}，{frames} 帧/{frames / 24.0:.2f}s，seed={actual_seed}，attn={eff['attn_quant']}）..."
+        )
+        TASKS.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
+        runtime_env = _tela_runtime_env(cfg)
+        runtime_env.update(_rocm_swap_env())
+        rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
+        if rc != 0 or not tela_out_path.is_file():
+            raise RuntimeError(f"ROCm 换人渲染失败：{TASKS.last_tela_error() or '请点击上方日志查看详情'}")
+        _finalize_render_out_path(tela_out_path, out_path, is_staged)
+        _, out_frames, out_dur = _validate_rocm_swap_output(out_path, target_size, frames)
+    except BaseException:
+        orig_ref_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+        if is_staged:
+            tela_out_path.unlink(missing_ok=True)
+        raise
+    else:
+        if is_staged:
+            tela_out_path.unlink(missing_ok=True)
+    finally:
+        pfile.unlink(missing_ok=True)
+
+    _write_output_meta(out_path, {
+        "kind": "swap",
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "checkpoint": eff["checkpoint"],
+        "lora": "none",
+        "swap_engine": "viggle_swap",
+        "swap_cli": ROCM_SWAP_CLI,
+        "rocm_swap": True,
+        "size": target_size,
+        "base_size": target_size,
+        "duration": round(out_dur, 2),
+        "frames": out_frames,
+        "fps": 24,
+        "seed": actual_seed,
+        "requested_seed": orig_seed,
+        "prompt": final_prompt,
+        "attn_quant": eff["attn_quant"],
+        "guide_mp": eff["guide_mp"],
+        "audio_mode": "forced",
+        "audio_verified": True,
+        "identity_verified": False,
+        "identity_note": "已验证有声成片输出、尺寸、帧数与原声音轨；人物身份一致性需人工目检，本界面不宣称身份验证通过。",
+        "params": {**req.model_dump(), "seed": orig_seed, "frames": frames},
+    })
+    _record_last_run(
+        "swap",
+        checkpoint=eff["checkpoint"],
+        lora="none",
+        size=target_size,
+        frames=out_frames,
+        duration=round(out_dur, 2),
+        quant=str(cfg.get("text_quant") or ""),
+        name=out_path.stem,
+    )
+    return {
+        "kind": "swap",
+        "path": str(out_path),
+        "url": out_url,
+        "orig_url": orig_url if orig_ref_path.is_file() else "",
+        "name": out_path.name,
+        "rel": out_rel,
+        "output_rel": out_rel,
+        "size": target_size,
+        "frames": out_frames,
+        "duration": round(out_dur, 2),
+        "seed": actual_seed,
+        "swap_engine": "viggle_swap",
+        "rocm_swap": True,
+        "audio_verified": True,
+        "identity_verified": False,
+    }
+
+
 def _worker_gen_swap(
     req: SwapGenReq,
     cfg: dict[str, Any],
@@ -16227,6 +16957,8 @@ def _worker_gen_swap(
     requested_seed: int | None = None,
 ) -> dict[str, Any]:
     doc = _refresh_doc_if_queued_stale(cfg, doc)
+    if doc.get("backend") == "rocm":
+        return _worker_gen_swap_rocm(req, cfg, doc, requested_seed)
     raw_req_seed = int(req.seed if req.seed is not None else -1)
     orig_seed = raw_req_seed if requested_seed is None else int(requested_seed)
     actual_seed = _resolve_runtime_seed(raw_req_seed)
@@ -16646,7 +17378,7 @@ def _get_doc_for_enqueue(cfg: dict[str, Any]) -> dict[str, Any]:
     return run_tela_doctor(mdir)
 
 
-def _render_task_base_title(kind: str, req: Any) -> str:
+def _render_task_base_title(kind: str, req: Any, doc: dict[str, Any] | None = None) -> str:
     if kind == "image":
         if (getattr(req, "image_submode", "standard") or "standard").strip().lower() == "inpaint":
             return "局部重绘 / FaceFix 图像"
@@ -16665,6 +17397,8 @@ def _render_task_base_title(kind: str, req: Any) -> str:
         return f"生成 {req.seconds:g} 秒 ({frames}帧) 有声视频"
     eng = (getattr(req, "swap_engine", "ref2va") or "ref2va").strip().lower()
     prefix = "Viggle 视频编辑" if eng == "viggle_edit" else ("Viggle 换人" if eng == "viggle_swap" else "视频换人")
+    if (doc or {}).get("backend") == "rocm":
+        return f"{prefix} (ROCm · {int(getattr(req, 'frames', 39) or 39)} 帧 · 有声)"
     return f"{prefix} (5秒试片)" if getattr(req, "duration_mode", "preview_5s") == "preview_5s" else f"{prefix} (全长输出)"
 
 
@@ -16683,8 +17417,10 @@ def _enqueue_render_batch(
     }
     worker_fn = worker_map[kind]
     if source != "webui" and doc.get("backend") == "rocm" and kind != "image" and not (doc.get("capabilities") or {}).get(kind):
+        if kind == "swap":
+            raise HTTPException(status_code=400, detail="当前 ROCm 引擎不支持视频换人工作流（需要 Viggle Remake Swap / remake-swap）。")
         raise HTTPException(status_code=400, detail=f"当前 ROCm 引擎不支持 {kind} 工作流。")
-    if source == "webui" or (kind == "video" and doc.get("backend") == "rocm"):
+    if source == "webui" or (kind in ("video", "swap") and doc.get("backend") == "rocm"):
         readiness = _preview_render_plan(PreviewCmdReq(task=kind, params=req.model_dump()), cfg, doc)["readiness"]
         if not readiness["ready"]:
             raise HTTPException(status_code=400, detail="；".join(readiness["reasons"]))
@@ -16692,7 +17428,7 @@ def _enqueue_render_batch(
     seeds = expand_batch_seeds(orig_requested_seed, int(req.batch_count or 1), str(req.batch_seed_mode or "random"))
     total = len(seeds)
     batch_group = uuid.uuid4().hex[:8] if total > 1 else ""
-    base_title = _render_task_base_title(kind, req)
+    base_title = _render_task_base_title(kind, req, doc)
     prompt_preview = (
         getattr(req, "prompt", "")
         or getattr(req, "custom_prompt", "")

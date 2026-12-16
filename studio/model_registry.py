@@ -13,6 +13,9 @@ from typing import Any
 # Complete verified model catalog with ModelScope priority + HF-Mirror fallback.
 # Core base stack (4 files, ~18.7-19.7 GB with v0.5.1 4-bit Qwen3-VL, or ~31.1 GB with INT8):
 # video_vae_int8_convrot bundles full FP16/F32 encoder weights, so video_vae_fp16 (4.8 GB) is optional.
+ROCM_SWAP_CHECKPOINT = "viggle-remake-swap-int4.safetensors"
+
+
 MODEL_CATALOG: list[dict[str, Any]] = [
     # ---------- CORE BASE STACK (Text Encoders & VAEs) ----------
     {
@@ -1654,6 +1657,7 @@ def scan_models_directory(
         "has_h3_image_dit": False,
         "has_viggle_remake_swap": False,
         "has_viggle_remake_edit": False,
+        "qwen_tokenizer_dir": "",
     }
     if not search_roots:
         for item in MODEL_CATALOG:
@@ -1663,6 +1667,22 @@ def scan_models_directory(
             entry["from_fallback"] = False
             result["catalog"].append(entry)
         return result
+
+    # Qwen2.5 BPE tokenizer directory used by the ROCm engine (read-only discovery).
+    tok_candidates: list[Path] = []
+    tok_env = os.environ.get("TELA_TOKENIZER", "").strip()
+    if tok_env:
+        tok_candidates.append(Path(tok_env))
+    for root, _ in search_roots:
+        tok_candidates.extend([root / "text_encoders" / "qwen25_tokenizer",
+                               root.parent / "comfy" / "text_encoders" / "qwen25_tokenizer"])
+    for tok_dir in tok_candidates:
+        try:
+            if (tok_dir / "vocab.json").is_file() and (tok_dir / "merges.txt").is_file():
+                result["qwen_tokenizer_dir"] = str(tok_dir)
+                break
+        except OSError:
+            continue
 
     # 1. Inspect catalog entries across primary + fallback roots (top-level first, then subfolders read-only)
     cat_files_cache: dict[tuple[str, str], list[Path]] = {}
