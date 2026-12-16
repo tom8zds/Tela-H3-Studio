@@ -16836,9 +16836,10 @@ def _worker_gen_swap_rocm(
         rc_ff = TASKS.run_cmd([
             ffmpeg, "-y", *in_time_args, "-i", str(guide_p),
             "-r", "24", "-vf", crop_fit,
-            "-frames:v", str(frames), "-t", f"{frames / 24.0:.6f}",
+            "-t", f"{frames / 24.0:.6f}",
             "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
+            "-af", "apad",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
             str(orig_ref_path),
         ])
         if rc_ff != 0 or not orig_ref_path.is_file():
@@ -16880,7 +16881,7 @@ def _worker_gen_swap_rocm(
         TASKS.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
         runtime_env = _tela_runtime_env(cfg)
         runtime_env.update(_rocm_swap_env())
-        rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True)
+        rc = TASKS.run_cmd(plan["cmd"], env=runtime_env, capture_tela_hud=True, cwd=ROOT_DIR)
         if rc != 0 or not tela_out_path.is_file():
             raise RuntimeError(f"ROCm 换人渲染失败：{TASKS.last_tela_error() or '请点击上方日志查看详情'}")
         _finalize_render_out_path(tela_out_path, out_path, is_staged)
