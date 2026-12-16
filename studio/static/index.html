@@ -1224,6 +1224,19 @@
 .rocm-t2v #pv-1 div:has(> div > #pvLora), .rocm-t2v #pv-3 div.g2:has(#pvWinMode),
 .rocm-t2v #pv-4 div.g3:has(#pvSpark), .rocm-t2v #pv-4 div:has(> #pvStepCache),
 .rocm-t2v #pv-4 div:has(> #pvExtra) { display:none !important; }
+/* ROCm experimental Viggle Remake Swap hides CUDA-only swap controls. */
+.rocm-swap #bSwapExtraWrap, .rocm-swap #bSwapRefmodWrap,
+.rocm-swap #pSwapRefmodWrap, .rocm-swap #psExtraWrap,
+.rocm-swap #psMaskWrap, .rocm-swap #psLoraWrap, .rocm-swap #psRefTokensWrap,
+.rocm-swap #psRefCacheWrap, .rocm-swap #psDialFold, .rocm-swap #psCnFold,
+.rocm-swap #psPinsRow, .rocm-swap #psBlurWrap, .rocm-swap #psAudioWrap,
+.rocm-swap #psWinModeWrap, .rocm-swap #psSparkWrap, .rocm-swap #psSparkReblockWrap,
+.rocm-swap #psWinBlendWrap, .rocm-swap #psWinManualRow, .rocm-swap #psStepsWrap,
+.rocm-swap #psExtraWrap, .rocm-swap #psSwapEncFold,
+.rocm-swap #bSwapDurWrap, .rocm-swap #bSwapStartWrap,
+.rocm-swap #pSwapDurWrap, .rocm-swap #pSwapStartWrap,
+.rocm-swap #bSwapLuWrap, .rocm-swap #bSwapUpWrap,
+.rocm-swap #ps-4, .rocm-swap #ps-5 { display:none !important; }
 </style>
 <link rel="stylesheet" href="/static/i18n.css" />
 <script src="/static/i18n.js"></script>
@@ -1356,6 +1369,7 @@
           <button class="seg-item" data-val="viggle_swap" onclick="setSwapEngine('viggle_swap')">Viggle 换人 (6步)</button>
           <button class="seg-item" data-val="viggle_edit" onclick="setSwapEngine('viggle_edit')">Viggle 视频编辑</button>
         </div>
+        <div id="bSwapRocmHint" class="field-hint hidden" style="margin-bottom:8px;"></div>
         <div class="g2">
           <div class="drop" id="bSwapRoleDrop" onclick="pickFile('swapRole')">
             <div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div>
@@ -1372,7 +1386,7 @@
           <div class="lbl" style="margin-bottom:5px;"><span>追加关键帧 / 参考图（多帧锚定时用）</span><button class="btn btn-sm" onclick="pickFile('swapExtra')">+ 追加参考图</button></div>
           <div class="ref-list" id="bSwapExtraList"></div>
         </div>
-        <div style="margin-top:9px;">
+        <div style="margin-top:9px;" id="bSwapRefmodWrap">
           <div class="refmod-bar">
             <span class="badge b-blue">RefMod</span>
             <select id="bsRefmodSel" style="flex:1;background:var(--surface);padding:5px 8px;font-size:12px;"></select>
@@ -1478,7 +1492,7 @@
           </div>
         </div>
         <div class="g2">
-          <div>
+          <div id="bSwapDurWrap">
             <div class="lbl">换人时长</div>
             <select id="bSwapDur" onchange="syncSwapField('dur', this.value)">
               <option value="preview_5s">先试 5 秒（推荐）</option>
@@ -1488,6 +1502,18 @@
           <div id="bSwapStartWrap">
             <div class="lbl">试片起始秒</div>
             <input type="number" class="mono" id="bSwapStart" value="0" step="0.5" min="0" oninput="syncSwapField('start', this.value)" />
+          </div>
+        </div>
+        <div class="g2 hidden" id="bSwapRocmFields">
+          <div>
+            <div class="lbl">输出帧数 (5+17k)</div>
+            <input type="number" class="mono" id="bSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" />
+          </div>
+          <div>
+            <div class="lbl">注意力精度 (attn)</div>
+            <select id="bSwapAttnQuant" onchange="syncSwapAttn(this.value)">
+              <option value="auto">自动 (ck-int8-tiled)</option>
+            </select>
           </div>
         </div>
         <div class="g2" id="bSwapOptsRow">
@@ -1507,7 +1533,7 @@
             </div>
           </div>
         </div>
-        <div>
+        <div id="bSwapLuWrap">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;">
             <div class="lbl" style="margin:0;">潜空间二采 (<code class="mono">SelfLift</code> · 默认关闭)</div>
             <span class="badge b-blue mono" id="bSwapLuRes"></span>
@@ -1519,7 +1545,7 @@
           </select>
           <div id="bSwapLuBindHint" class="sub hidden" style="margin-top:4px;"></div>
         </div>
-        <div>
+        <div id="bSwapUpWrap">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;">
             <div class="lbl" style="margin:0;">生成后像素超分 (<code class="mono">--upscaler</code>)</div>
             <span class="badge b-blue mono" id="bSwapUpRes"></span>
@@ -2676,6 +2702,7 @@
             <button class="seg-item" data-val="viggle_swap" onclick="setSwapEngine('viggle_swap')">Viggle 换人 (6步)</button>
             <button class="seg-item" data-val="viggle_edit" onclick="setSwapEngine('viggle_edit')">Viggle 视频编辑</button>
           </div>
+          <div id="pSwapRocmHint" class="field-hint hidden"></div>
           <div id="psCkptLoraRow" class="g2">
             <div>
               <div class="lbl">主模型底座</div>
@@ -2706,7 +2733,7 @@
             </div>
             <div>
               <div class="lbl">注意力精度 (attn)</div>
-              <select id="psAttnQuant" onchange="schedulePreview()">
+              <select id="psAttnQuant" onchange="syncSwapAttn(this.value)">
                 <option value="auto">注意力自动 (默认)</option>
                 <option value="fp4">fp4 (50系 Blackwell · ~1.2×)</option>
                 <option value="fp8">fp8 (40/50系)</option>
@@ -2728,7 +2755,7 @@
               </select>
               <div class="field-hint hidden" id="psRefTokHint"></div>
             </div>
-            <div>
+            <div id="psRefCacheWrap">
               <div class="lbl">DnA 参考缓存 (--ref-cache)</div>
               <select id="psRefCache" onchange="schedulePreview()">
                 <option value="off">关闭 (默认)</option>
@@ -2762,11 +2789,11 @@
               <div style="font-size:12.5px;font-weight:600;">原动作视频 &lt;Video 1&gt;</div>
             </div>
           </div>
-          <div>
+          <div id="psExtraWrap">
             <div class="lbl"><span id="psExtraLabel">追加服装 / 道具 / 关键帧参考图（可选 &lt;Picture 2..7&gt;）</span> <button class="btn btn-sm" onclick="pickFile('swapExtra')">+ 追加图</button></div>
             <div class="ref-list" id="pSwapExtraList"></div>
           </div>
-          <div>
+          <div id="pSwapRefmodWrap">
             <div class="refmod-bar">
               <span class="badge b-blue">RefMod</span>
               <select id="psRefmodSel" style="flex:1;background:var(--surface);padding:5px 8px;font-size:12px;"></select>
@@ -2892,7 +2919,7 @@
                 <option value="2.0">2.0 MP</option>
               </select>
             </div>
-            <div>
+            <div id="pSwapDurWrap">
               <div class="lbl">片段长度</div>
               <select id="pSwapDur" onchange="syncSwapField('dur', this.value)">
                 <option value="preview_5s">5 秒试片</option>
@@ -2915,7 +2942,7 @@
           </div>
         </div>
         <div class="g3">
-            <div><div class="lbl">试片起始秒</div><input type="number" class="mono" id="pSwapStart" value="0" step="0.5" min="0" oninput="syncSwapField('start', this.value)" /></div>
+            <div id="pSwapStartWrap"><div class="lbl">试片起始秒</div><input type="number" class="mono" id="pSwapStart" value="0" step="0.5" min="0" oninput="syncSwapField('start', this.value)" /></div>
             <div>
               <div class="lbl">引导视频精细度</div>
               <select id="psGuideMp" title="自动按引擎与角色类型设置：Ref2VA 0.23/0.46，Viggle 自动 1:1 或 0.28MP 提速" onchange="updateCli()">
@@ -2927,7 +2954,7 @@
                 <option value="0.7">0.70 MP (高精)</option>
               </select>
             </div>
-            <div>
+            <div id="psBlurWrap">
               <div class="lbl">原片防残留柔化</div>
               <select id="psBlur" title="不柔化时只编码一次" onchange="syncSwapField('blur', this.value)">
                 <option value="none">不柔化 (推荐，单次编码)</option>
@@ -2937,7 +2964,7 @@
             </div>
           </div>
           <div class="g3">
-            <div>
+            <div id="psAudioWrap">
               <div class="lbl">音轨策略</div>
               <select id="psAudio" onchange="schedulePreview()">
                 <option value="auto">自动继承原声</option>
@@ -2945,7 +2972,7 @@
                 <option value="none">静音</option>
               </select>
             </div>
-            <div>
+            <div id="psWinModeWrap">
               <div class="lbl">长视频分窗模式</div>
               <select id="psWinMode" onchange="onWinModeChange('ps')">
                 <option value="auto" selected>自动滑窗 (推荐)</option>
@@ -2953,7 +2980,7 @@
                 <option value="manual">手动指定滑窗</option>
               </select>
             </div>
-            <div>
+            <div id="psSparkWrap">
               <div class="lbl">Spark 稀疏注意力</div>
               <select id="psSpark" onchange="schedulePreview()">
                 <option value="auto">自动 (推荐开)</option>
@@ -2963,14 +2990,14 @@
             </div>
           </div>
           <div class="g2">
-            <div>
+            <div id="psSparkReblockWrap">
               <div class="lbl">Spark 块序复用 (--spark-reblock-reuse)</div>
               <select id="psSparkReblockReuse" onchange="syncSparkReblockReuse('swap', this.value)">
                 <option value="on">复用上步块序 (on · 默认)</option>
                 <option value="off">每步重算块序 (off · 少步调优)</option>
               </select>
             </div>
-            <div>
+            <div id="psWinBlendWrap">
               <div class="lbl">接缝融合策略 (--window-blend)</div>
               <select id="psWinBlend" onchange="updateCli()">
                 <option value="auto">auto (自动 · 换人默认 average)</option>
@@ -2985,7 +3012,8 @@
             <div><div class="lbl">重叠帧数 (17j+5)</div><input type="number" class="mono" id="psWinO" value="39" min="22" step="17" onchange="snapWindowInputs('ps')" oninput="schedulePreview()" /></div>
           </div>
           <div class="g2">
-            <div><div class="lbl">步数 (0=自动匹配 LoRA)</div><input type="number" class="mono" id="psSteps" value="0" min="0" max="50" oninput="schedulePreview()" /></div>
+            <div id="psStepsWrap"><div class="lbl">步数 (0=自动匹配 LoRA)</div><input type="number" class="mono" id="psSteps" value="0" min="0" max="50" oninput="schedulePreview()" /></div>
+            <div id="psRocmSwapFields" class="hidden"><div class="lbl">输出帧数 (5+17k)</div><input type="number" class="mono" id="psSwapFrames" value="39" min="5" max="1024" step="17" oninput="syncSwapField('frames', this.value)" /></div>
             <div><div class="lbl">随机种子 (-1随机)</div><input type="number" class="mono" id="psSeed" value="-1" oninput="schedulePreview()" /></div>
           </div>
           <div id="psSwapFlagsRow" style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--ink-2);">
@@ -2993,19 +3021,19 @@
             <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="pSwapTurn" onchange="syncSwapField('turn', this.checked)" /> 角色图是三视图</label>
           </div>
           <div class="g2">
-            <div>
+            <div id="psMaskWrap">
               <div class="lbl">自定义参考掩码 (--ref-mask，可选)</div>
               <div style="display:flex;gap:6px;">
                 <button class="btn btn-sm" id="psMaskBtn" style="flex:1;" onclick="pickFile('swapMask')">选择掩码图</button>
                 <button class="btn btn-sm hidden" id="psMaskClr" onclick="clearSwapMask()">清除</button>
               </div>
             </div>
-            <div>
+            <div id="psExtraWrap">
               <div class="lbl">附加 CLI 参数</div>
               <input type="text" class="mono" id="psExtra" placeholder="可选附加参数" oninput="updateCli()" />
             </div>
           </div>
-          <details class="fold">
+          <details class="fold" id="psSwapEncFold">
             <summary>v0.4.21 封装画质、无接缝 VAE 解码与内核加速（CRF / 色彩 / VAE / CUDA Graph）</summary>
             <div class="g2" style="margin-top:9px;">
               <div><div class="lbl">视频 CRF (0–51)</div><input type="number" class="mono" id="psCrf" value="16" min="0" max="51" oninput="updateCli()" /></div>
@@ -3582,6 +3610,7 @@
           <a class="btn btn-sm btn-blue hidden" id="stSwapDl" download>下载</a>
         </div>
       </div>
+      <div id="stSwapRocmNote" class="sub hidden" style="margin-bottom:8px;"></div>
       <div id="stSwapEmpty" class="empty-stage">
         <div style="font-weight:700;color:var(--ink-2);">上传角色图与原视频，开始无变形锁帧换人</div>
         <div class="sub">成片支持原片/换人双屏同步播放与拖拽卷帘对比</div>
@@ -4635,6 +4664,7 @@ const state = {
     pins: '', keyframeUntil: 0.9,
     target: '', roleDesc: '', charType: 'realistic', isTurnaround: false, blurMode: 'none',
     aspect: 'auto', mp: '0.98', customW: 736, customH: 1312, durMode: 'preview_5s', startSec: 0,
+    frames: 39, attnQuant: 'auto',
     lora: 'auto', loraStr: 1.0, extraLoras: [], customPrompt: '',
     sparkReblockReuse: 'on',
     upscaleMode: 'off',
@@ -5048,6 +5078,7 @@ async function loadStatus() {
     renderTopHardware();
     populateModelSelectors();
     setRocmVideoControls(!wasBooted);
+    setRocmSwapControls(!wasBooted);
     setSwapEngine(state.swap.engine || 'ref2va', { preserveMp: true, preserveCkpt: true, silent: true });
     if (!wasBooted) {
       if (appStatus.config?.expert_override_default) {
@@ -5409,6 +5440,82 @@ function rocmT2V() {
 function rocmVideoGuide() {
   return rocmT2V() && appStatus?.env?.doctor?.capabilities?.video_reference_files === true;
 }
+function rocmSwapAllowedAttention() {
+  const caps = appStatus?.env?.doctor?.capabilities;
+  const allowed = ['bf16','bf16-wmma','int8','ck-int8-tiled'];
+  return rocmImageEngine() && Array.isArray(caps?.swap_attention)
+    ? caps.swap_attention.filter(v => allowed.includes(v)) : [];
+}
+function rocmSwapActive() {
+  const caps = appStatus?.env?.doctor?.capabilities;
+  return rocmImageEngine() && caps?.swap === true && caps?.swap_cli === 'remake-swap'
+    && Array.isArray(caps?.swap_engines) && caps.swap_engines.includes('viggle_swap');
+}
+function syncRocmSwapAttention(sel) {
+  if (!sel) return;
+  const active = rocmImageEngine();
+  if (!active) {
+    if (!sel.dataset.rocmSwap) return;
+    if (sel.dataset.rocmOriginal != null) sel.innerHTML = sel.dataset.rocmOriginal;
+    delete sel.dataset.rocmSwap;
+    delete sel.dataset.rocmOriginal;
+    return;
+  }
+  if (!sel.dataset.rocmSwap) sel.dataset.rocmOriginal = sel.innerHTML;
+  const cur = sel.value;
+  const choices = rocmSwapAllowedAttention();
+  const opts = [['auto', '自动 (ck-int8-tiled)'], ...choices.map(v => [v, v])];
+  sel.innerHTML = opts.map(([v, label]) => `<option value="${esc(v)}">${esc(I18n.text(label))}</option>`).join('');
+  sel.dataset.rocmSwap = '1';
+  if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  else sel.value = 'auto';
+}
+function syncSwapAttn(val) {
+  state.swap.attnQuant = val || 'auto';
+  for (const id of ['psAttnQuant', 'bSwapAttnQuant']) {
+    const el = document.getElementById(id);
+    if (el && [...el.options].some(o => o.value === state.swap.attnQuant)) el.value = state.swap.attnQuant;
+  }
+  schedulePreview();
+}
+function setRocmSwapControls(initial) {
+  const active = rocmImageEngine();
+  document.documentElement.classList.toggle('rocm-swap', active);
+  const caps = appStatus?.env?.doctor?.capabilities || {};
+  const supported = rocmSwapActive();
+  const hint = !active ? '' : supported
+    ? 'ROCm 实验性 · Viggle 换人（6 步 Euler CFG1，默认 39 帧 / 736×1312 / ck-int8-tiled）· 强制保留原声。仅支持完整单张角色设定图 + 有声驱动视频；成片生成后请人工核对人物身份，界面不宣称身份验证通过。'
+    : (caps?.swap === true
+        ? '当前 ROCm 引擎换人能力不完整（需要 remake-swap / viggle_swap / swap_attention），请更新 ROCm 引擎；CUDA 版换人不受影响。'
+        : '当前 ROCm 引擎不支持视频换人（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。');
+  for (const id of ['bSwapRocmHint', 'pSwapRocmHint']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.textContent = I18n.text(hint);
+    el.classList.toggle('hidden', !active);
+  }
+  for (const id of ['bSwapRocmFields', 'psRocmSwapFields']) {
+    document.getElementById(id)?.classList.toggle('hidden', !active);
+  }
+  for (const btn of document.querySelectorAll('#bSwapEngineSeg .seg-item,#pSwapEngineSeg .seg-item')) {
+    const allowed = btn.dataset.val === 'viggle_swap';
+    btn.disabled = active && !allowed;
+    btn.title = active && !allowed ? I18n.text('ROCm 换人仅支持 Viggle 换人（6 步）；Ref2VA 换人与 Viggle 视频编辑仅在 CUDA 版可用。') : '';
+  }
+  if (!active) return;
+  syncRocmSwapAttention(document.getElementById('psAttnQuant'));
+  syncRocmSwapAttention(document.getElementById('bSwapAttnQuant'));
+  const gm = document.getElementById('psGuideMp');
+  if (gm) for (const opt of gm.options) {
+    if (opt.value === '1:1' || opt.value === 'full' || opt.value === 'native') opt.disabled = true;
+  }
+  if (state.swap.engine !== 'viggle_swap') setSwapEngine('viggle_swap', { preserveMp: true, preserveCkpt: true, silent: true });
+  if (initial) {
+    state.swap.frames = 39;
+    state.swap.attnQuant = 'auto';
+    syncSwapField('frames', 39);
+  }
+}
 function rocmVideoHint(sub) {
   if (sub === 'multiref' && rocmVideoGuide()) return 'Ref2VA · 9 张图片和 1 段视频以内。<Video 1> 仅参考画面，输出音频可选生成或静音。';
   if (sub === 'multiref') return 'Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。';
@@ -5641,7 +5748,10 @@ function populateModelSelectors() {
   const m = appStatus?.models || {};
   const dits = m.available_dit || [];
   const videoDits = rocmT2V() ? dits.filter(d => d.rocm_video_int4 && ['fl2va','ref2va'].includes(d.role) && d.precision === 'int4') : dits.filter(d => d.role !== 'image' && d.role !== 'remake_swap' && d.role !== 'remake_edit');
-  const swapDits = dits.filter(d => d.role !== 'image');
+  const swapDits = rocmImageEngine()
+    ? dits.filter(d => d.role === 'remake_swap' && d.precision === 'int4' && d.compatible !== false
+        && /(?:^|[\\/])viggle-remake-swap-int4\.safetensors$/i.test(String(d.filename || '')))
+    : dits.filter(d => d.role !== 'image');
   const imgDits = rocmImageEngine()
     ? rocmImageModels()
     : dits.filter(d => d.role !== 'remake_swap' && d.role !== 'remake_edit');
@@ -5665,14 +5775,14 @@ function populateModelSelectors() {
 
   // L1 hard rule: Video & Image exclude Viggle Remake checkpoints; Video & Swap exclude image-only checkpoints
   fillKeep('pvCkpt', optDit(videoDits, '自动选择最佳视频底座'), 'auto');
-  fillKeep('psCkpt', optDit(swapDits, '自动匹配当前换人/编辑底座'), 'auto');
+  fillKeep('psCkpt', optDit(swapDits, rocmImageEngine() ? '自动 · viggle-remake-swap-int4 (INT4)' : '自动匹配当前换人/编辑底座'), 'auto');
   fillKeep('piCkpt', optDit(imgDits, rocmImageEngine() ? 'ROCm · H3 Image (W4A8 / INT8)' : '自动（默认优先 H3-Image，未装时自动降级视频底座）'), 'auto');
 
   const teOptions = items => `<option value="">默认 Qwen3-VL 32B INT8</option>` +
     items.map(t => `<option value="${esc(t.filename)}">${esc(t.label)} (${t.size_gb}G)</option>`).join('');
   const teHtml = teOptions(tes);
   fillKeep('pvTextEnc', rocmT2V() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
-  fillKeep('psTextEnc', teHtml, '');
+  fillKeep('psTextEnc', rocmImageEngine() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
   fillKeep('piTextEnc', rocmImageEngine() ? teOptions(tes.filter(t => t.precision === 'int8')) : teHtml, '');
 
   const vaeHtml = (rocmImageEngine() ? '<option value="auto">Auto · H3 Image FP16</option>' : `<option value="auto">自动（优先 Ostris 2D 去网格）</option>`) +
@@ -5842,7 +5952,7 @@ function refreshCompatibilitySelects() {
   fillKeep('pvLora', vidLoraHtml, state.video.lora);
   state.video.lora = document.getElementById('pvLora')?.value || 'auto';
 
-  const swapLoraHtml = buildGroupedLoraHtml(loras, 'ref2va', true, false);
+  const swapLoraHtml = rocmImageEngine() ? '<option value="none">LoRA off</option>' : buildGroupedLoraHtml(loras, 'ref2va', true, false);
   fillKeep('bSwapLora', swapLoraHtml, state.swap.lora);
   fillKeep('psLora', swapLoraHtml, state.swap.lora);
   state.swap.lora = document.getElementById('psLora')?.value || 'auto';
@@ -5898,6 +6008,7 @@ function refreshCompatibilitySelects() {
     const sel = document.getElementById(id);
     if (!sel) return;
     if (id === 'pvAttnQuant' && syncRocmVideoAttention(sel)) return;
+    if (id === 'psAttnQuant' && rocmImageEngine()) { syncRocmSwapAttention(sel); return; }
     for (const opt of sel.options) {
       if (opt.value === 'fp4') opt.disabled = (cc > 0 && cc < 120) || caps.attn_fp4 === false;
       else opt.disabled = false;
@@ -5940,6 +6051,7 @@ function refreshCompatibilitySelects() {
     if (pvSampSel.selectedOptions[0]?.disabled) pvSampSel.value = 'auto';
   }
 
+  if (rocmImageEngine()) syncRocmSwapAttention(document.getElementById('bSwapAttnQuant'));
   enforceManualFoolproofing();
 }
 
@@ -6128,7 +6240,10 @@ function updateStepSummaries() {
   if (state.swap.extraRefs?.length) swapMatParts.push(`+${state.swap.extraRefs.length}图`);
   if (state.swap.controlnet && state.swap.controlnet !== 'off') swapMatParts.push('CN');
   setCardSummary('ps-2', swapMatParts.join(' · '));
-  setCardSummary('ps-3', `${state.swap.aspect === 'custom' ? getActiveCanvasSize('swap') : (state.swap.aspect || 'auto')} · ${state.swap.aspect === 'custom' ? '自定义' : (state.swap.mp || '0.5') + 'MP'} · ${state.swap.durMode === 'preview_5s' ? '5s试片' : '全长'}`);
+  const swDurTxt = rocmImageEngine()
+    ? `${Math.max(5, Math.round(numOr(state.swap.frames, 39)))}帧 · 24fps`
+    : (state.swap.durMode === 'preview_5s' ? '5s试片' : '全长');
+  setCardSummary('ps-3', `${state.swap.aspect === 'custom' ? getActiveCanvasSize('swap') : (state.swap.aspect || 'auto')} · ${state.swap.aspect === 'custom' ? '自定义' : (state.swap.mp || '0.5') + 'MP'} · ${swDurTxt}`);
   const swPipe = _calcPipelineSizeInfo('swap');
   setCardSummary('ps-4', swPipe.luEnabled ? `${swPipe.luLabel} ${swPipe.luScale}× → ${swPipe.stage2Size}` : `关闭 · ${swPipe.baseSize}`);
   setCardSummary('ps-5', swPipe.upEnabled ? `${swPipe.upLabel} ${swPipe.upScale}× → ${swPipe.finalSize}` : `关闭 · ${swPipe.stage2Size}`);
@@ -6263,7 +6378,7 @@ function syncBatchUiFromState() {
 
 function setSwapEngine(eng, opts = {}) {
   const prevEng = state.swap.engine || 'ref2va';
-  const nextEng = ['ref2va', 'viggle_swap', 'viggle_edit'].includes(eng) ? eng : 'ref2va';
+  const nextEng = rocmImageEngine() ? 'viggle_swap' : (['ref2va', 'viggle_swap', 'viggle_edit'].includes(eng) ? eng : 'ref2va');
   state.swap.engine = nextEng;
   const isRemake = nextEng === 'viggle_swap' || nextEng === 'viggle_edit';
   const isEdit = nextEng === 'viggle_edit';
@@ -6312,7 +6427,7 @@ function setSwapEngine(eng, opts = {}) {
   }
 
   if (!opts.preserveMp && prevEng !== nextEng) {
-    if (isRemake && state.swap.mp === '0.98') {
+    if (isRemake && state.swap.mp === '0.98' && !rocmImageEngine()) {
       state.swap.mp = '0.57';
       const bMp = document.getElementById('bSwapMp');
       const pMp = document.getElementById('pSwapMp');
@@ -6381,6 +6496,13 @@ function syncSwapField(field, val) {
     document.getElementById('bSwapStartWrap').classList.toggle('hidden', val !== 'preview_5s');
   }
   if (field === 'start') { state.swap.startSec = numOr(val, 0); document.getElementById('bSwapStart').value = val; document.getElementById('pSwapStart').value = val; }
+  if (field === 'frames') {
+    state.swap.frames = Math.max(0, Math.round(numOr(val, 39)));
+    for (const id of ['bSwapFrames', 'psSwapFrames']) {
+      const el = document.getElementById(id);
+      if (el && document.activeElement !== el) el.value = String(state.swap.frames);
+    }
+  }
   if (field === 'pins') {
     state.swap.pins = String(val || '');
     const bP = document.getElementById('bSwapPins');
@@ -8119,7 +8241,9 @@ function applyUploadedFile(target, d) {
   } else if (target === 'swapVid') {
     state.swap.vidPath = d.path; state.swap.vidUrl = d.url; state.swap.vidName = d.orig_name; state.swap.vidMeta = d.meta;
     const vDur = Number(d.meta?.duration || 0);
-    if (vDur > 0) {
+    if (rocmImageEngine()) {
+      syncSwapField('start', 0);
+    } else if (vDur > 0) {
       if (vDur <= 5.5) syncSwapField('start', 0);
       else if ((state.swap.startSec || 0) + 5.17 > vDur) syncSwapField('start', Math.max(0, Math.floor((vDur - 5.2) * 2) / 2));
     }
@@ -8383,16 +8507,22 @@ function clearSwapRole() {
 
 function renderSwapDrops() {
   const isEdit = state.swap.engine === 'viggle_edit';
+  const isRocmSwap = rocmImageEngine();
   const hasRefmod = (state.swap.refmods || []).length > 0;
   const rHtml = state.swap.roleUrl
     ? `<img class="drop-thumb" ${thumbAttrs(state.swap.roleUrl, state.swap.roleName)} /><span class="drop-replace" onclick="event.stopPropagation();pickFile('swapRole')">更换</span><div style="display:flex;align-items:center;gap:6px;width:100%;justify-content:space-between;"><span style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-skip>${esc(state.swap.roleName)}</span><button type="button" class="btn btn-sm" onclick="event.stopPropagation();clearSwapRole()">清除</button></div>`
     : (isEdit
         ? `<div class="swatch" style="background:#2563EB;">关键帧</div><div style="font-size:13px;font-weight:600;">编辑参考图 #1${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '修图后的关键帧'}</div>`
-        : `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">新角色照片${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '正面全身 / 半身'}</div>`);
-  const durStr = state.swap.vidMeta?.duration ? `${state.swap.vidMeta.width}×${state.swap.vidMeta.height} · ${state.swap.vidMeta.duration}s` : 'MP4 / MOV';
+        : (isRocmSwap
+            ? `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">完整单张角色设定图</div><div class="sub">整张完整设定图，不裁切 · 仅 1 张</div>`
+            : `<div class="swatch" style="background:#2563EB;" data-i18n-key="badge.character">角色</div><div style="font-size:13px;font-weight:600;">新角色照片${hasRefmod ? '（可选）' : ''}</div><div class="sub">${hasRefmod ? '已挂载 RefMod · 可留空直跑' : '正面全身 / 半身'}</div>`));
+  const audioWarn = isRocmSwap && state.swap.vidMeta && state.swap.vidMeta.has_audio === false ? ' · ⚠ 无音轨' : '';
+  const durStr = state.swap.vidMeta?.duration ? `${state.swap.vidMeta.width}×${state.swap.vidMeta.height} · ${state.swap.vidMeta.duration}s${audioWarn}` : 'MP4 / MOV';
   const vHtml = state.swap.vidUrl
     ? `<video class="drop-thumb" src="${esc(state.swap.vidUrl)}" muted style="cursor:pointer;"></video><span class="drop-replace" onclick="event.stopPropagation();pickFile('swapVid')">更换</span><div style="font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n-skip>${esc(state.swap.vidName)}</div><div class="sub mono">${durStr}</div>`
-    : `<div class="swatch" style="background:#0EA5E9;">视频</div><div style="font-size:13px;font-weight:600;">${isEdit ? '待编辑原视频' : '原动作视频'}</div><div class="sub">MP4 / MOV</div>`;
+    : (isRocmSwap
+        ? `<div class="swatch" style="background:#0EA5E9;">视频</div><div style="font-size:13px;font-weight:600;">有声驱动视频</div><div class="sub">必须包含原声音轨 · MP4 / MOV</div>`
+        : `<div class="swatch" style="background:#0EA5E9;">视频</div><div style="font-size:13px;font-weight:600;">${isEdit ? '待编辑原视频' : '原动作视频'}</div><div class="sub">MP4 / MOV</div>`);
   ['bSwapRoleDrop', 'pSwapRoleDrop'].forEach(id => { const el = document.getElementById(id); if (el) { el.innerHTML = rHtml; el.classList.toggle('filled', !!state.swap.roleUrl); } });
   ['bSwapVidDrop', 'pSwapVidDrop'].forEach(id => { const el = document.getElementById(id); if (el) { el.innerHTML = vHtml; el.classList.toggle('filled', !!state.swap.vidUrl); } });
   updateStepSummaries();
@@ -9914,16 +10044,18 @@ function drawSig() {
 function buildTaskPayload(forSubmit = false) {
   const isPro = mode === 'pro';
   if (task === 'swap') {
+    const rocmSwapMode = rocmImageEngine();
     const clipDur = state.swap.durMode === 'preview_5s' ? 5.0 : (state.swap.vidMeta?.duration || 15.0);
     const isRemake = state.swap.engine === 'viggle_swap' || state.swap.engine === 'viggle_edit';
     const body = {
-      swap_engine: state.swap.engine || 'ref2va',
+      swap_engine: rocmSwapMode ? 'viggle_swap' : (state.swap.engine || 'ref2va'),
+      frames: rocmSwapMode ? Math.max(5, Math.round(numOr(state.swap.frames, 39))) : 39,
       checkpoint: isPro ? document.getElementById('psCkpt').value : 'auto',
       lora: isRemake ? 'none' : state.swap.lora,
       lora_strength: state.swap.loraStr,
       extra_loras: (isPro && !isRemake) ? _serializeExtraLoras('swap') : [],
       dit_quant: isPro ? (document.getElementById('psDitQuant')?.value || 'auto') : 'auto',
-      attn_quant: isPro ? (document.getElementById('psAttnQuant')?.value || 'auto') : 'auto',
+      attn_quant: rocmSwapMode ? (state.swap.attnQuant || document.getElementById(isPro ? 'psAttnQuant' : 'bSwapAttnQuant')?.value || 'auto') : (isPro ? (document.getElementById('psAttnQuant')?.value || 'auto') : 'auto'),
       vae_dec_quant: isPro ? (document.getElementById('psVaeDec')?.value || 'int8') : 'int8',
       text_encoder: isPro ? document.getElementById('psTextEnc').value : '',
       ref_tokens: (!isRemake && isPro) ? document.getElementById('psRefTokens').value : 'full',
@@ -9990,6 +10122,22 @@ function buildTaskPayload(forSubmit = false) {
       extra_args: isPro ? document.getElementById('psExtra').value : '',
       expert_override: isPro && expertOverride
     };
+    if (rocmSwapMode) {
+      Object.assign(body, {
+        checkpoint: isPro ? (document.getElementById('psCkpt').value || 'auto') : 'auto',
+        lora: 'none', lora2: '', lora_mode: 'auto', lora_strength: 1.0, extra_loras: [],
+        ref_tokens: 'full', use_codecopsd: false, ref_cache: 'off',
+        pins: '', keyframe_until: 0.9, ref_mask: '', extra_ref_images: [], refmods: [],
+        blur_mode: 'none', audio_mode: 'auto', start_sec: 0,
+        steps: 0, cfg: 1, sampler: 'auto', knots: '', shift: '',
+        spark_mode: 'off', spark_reblock_reuse: 'off', window_mode: 'auto', window_frames: 141, window_overlap: 39,
+        window_blend: 'auto', window_rope: 'local', dit_quant: 'auto', vae_dec_quant: 'int8', cuda_graph: 'auto',
+        crf: 16, pix_fmt: 'yuv420p', upscaler: 'off', latent_upscaler: 'off', controlnet: 'off', control_media: '',
+        dials: [], extra_args: '', expert_override: false,
+        text_encoder: isPro ? (document.getElementById('psTextEnc').value || '') : '',
+        guide_mp: isPro ? (document.getElementById('psGuideMp').value || 'auto') : 'auto',
+      });
+    }
     if (!forSubmit) body.clip_duration = clipDur;
     return body;
   }
@@ -10629,6 +10777,9 @@ async function submitGeneration(skipWarningConfirm = false, queueMode = false) {
       if (state.swap.engine === 'viggle_edit' && !state.swap.customPrompt.trim()) {
         if (mode === 'pro') expandStep('ps-2');
         return toast('请输入视频编辑指令');
+      }
+      if (rocmImageEngine()) {
+        if (state.swap.vidMeta && state.swap.vidMeta.has_audio === false) return toast('ROCm 换人强制保留原声，请上传包含音轨的有声视频');
       }
     }
     if (task === 'upscale') {
@@ -11287,7 +11438,14 @@ function renderActiveStage() {
     if (has) {
       const seedTag = (it.meta?.seed != null && Number(it.meta.seed) >= 0) ? `seed=${it.meta.seed}` : '';
       const durTag = it.meta?.duration ? `${it.meta.duration}s` : '';
-      document.getElementById('stSwapMeta').textContent = [it.meta?.size || '', durTag, seedTag, it.time_str || ''].filter(Boolean).join(' · ');
+      const framesTag = it.meta?.frames ? `${it.meta.frames}帧` : '';
+      const isRocmSwap = !!it.meta?.rocm_swap || it.meta?.swap_cli === 'remake-swap' || it.meta?.identity_verified === false;
+      document.getElementById('stSwapMeta').textContent = [it.meta?.size || '', durTag, framesTag, seedTag, it.time_str || ''].filter(Boolean).join(' · ');
+      const rocmNote = document.getElementById('stSwapRocmNote');
+      if (rocmNote) {
+        rocmNote.classList.toggle('hidden', !isRocmSwap);
+        rocmNote.textContent = isRocmSwap ? I18n.text('ROCm 实验性六步换人：已核对有声成片输出（尺寸 / 帧数 / 原声音轨）；人物身份一致性请人工目检，界面不宣称身份验证通过。') : '';
+      }
       document.getElementById('stSwapDl').href = it.url;
       document.getElementById('vidSwapOut').src = it.url;
       document.getElementById('vidCurtOut').src = it.url;
@@ -11298,6 +11456,8 @@ function renderActiveStage() {
       const vxOrig = document.getElementById('vidXrayOrig');
       if (vxOrig) vxOrig.src = it.orig_url || it.url;
       pauseAllStageVideos();
+    } else {
+      document.getElementById('stSwapRocmNote')?.classList.add('hidden');
     }
   } else if (task === 'video') {
     const has = it && it.kind === 'video';
@@ -11782,7 +11942,8 @@ function applyMetaParamsToWorkspace(kind, p) {
     if (p.aspect) syncSwapField('aspect', p.aspect);
     if (p.mp) syncSwapField('mp', p.mp);
     if (p.duration_mode) syncSwapField('dur', p.duration_mode);
-    if (p.start_sec != null) syncSwapField('start', p.start_sec);
+    if (p.start_sec != null) syncSwapField('start', rocmImageEngine() ? 0 : p.start_sec);
+    if (p.frames != null) syncSwapField('frames', p.frames);
     if (p.is_turnaround != null) syncSwapField('turn', !!p.is_turnaround);
     if (p.char_type) setSwapCharType(p.char_type);
     setIfOpt('pSwapStyle', p.prompt_style || 'concise', 'concise');
@@ -11793,7 +11954,8 @@ function applyMetaParamsToWorkspace(kind, p) {
     setIfOpt('psCkpt', p.checkpoint || 'auto', 'auto');
     setIfOpt('psTextEnc', p.text_encoder || '', '');
     setIfOpt('psDitQuant', p.dit_quant || 'auto', 'auto');
-    setIfOpt('psAttnQuant', p.attn_quant || 'auto', 'auto');
+    setIfOpt('psAttnQuant', (rocmImageEngine() && !rocmSwapAllowedAttention().includes(p.attn_quant)) ? 'auto' : (p.attn_quant || 'auto'), 'auto');
+    if (rocmImageEngine() && document.getElementById('psAttnQuant')) syncSwapAttn(document.getElementById('psAttnQuant').value);
     setIfOpt('psVaeDec', p.vae_dec_quant || 'int8', 'int8');
     setIfOpt('psRefCache', p.ref_cache || 'off', 'off');
     setIfOpt('psGuideMp', p.guide_mp || 'auto', 'auto');
@@ -12082,7 +12244,7 @@ function toggleHistorySelectOne(id, checked) {
 function _historyParamsTableHtml(params, profile) {
   if (!params || typeof params !== 'object') return '';
   const keys = [
-    'checkpoint', 'lora', 'lora_strength', 'swap_engine', 'video_submode', 'aspect', 'mp', 'megapixels',
+    'checkpoint', 'lora', 'lora_strength', 'swap_engine', 'swap_cli', 'frames', 'guide_mp', 'video_submode', 'aspect', 'mp', 'megapixels',
     'seconds', 'duration_mode', 'sampler', 'steps', 'cfg', 'seed', 'out_name',
     'rocm_video_preset', 'rocm_lightx_sol', 'rocm_vae_ck', 'rocm_lora_wmma', 'step_cache_thresh', 'step_cache_alpha', 'attn_quant', 'shift', 'lora_mode', 'audio_mode', 'step_cache', 'spark_mode',
     'upscaler', 'scale', 'quant', 'detail', 'interval', 'color_fix', 'batch_size', 'overlap', 'tile', 'tile_overlap', 'noise',
