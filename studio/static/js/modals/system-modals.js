@@ -936,9 +936,15 @@ export function refreshSettingsGpuAndVram(opts = {}) {
   }
   const pmEl = document.getElementById('cfgPreviewMode');
   if (pmEl && pmEl.options) {
+    const isRocm = String(env.backend || doc.backend || '') === 'rocm';
+    const neuralPreviewAvailable = caps.preview_taeh3 === true;
     for (const opt of pmEl.options) {
       if (opt.value === 'taeh3_12' || opt.value === 'taeh3_24') {
-        opt.disabled = !!(doc.tela_exists && caps.preview_taeh3 === false);
+        // Never advertise neural TAEH3 preview when only linear preview is
+        // available (all current ROCm engines); fall back to auto/linear/off.
+        opt.disabled = isRocm
+          ? !neuralPreviewAvailable
+          : !!(doc.tela_exists && caps.preview_taeh3 === false);
       } else {
         opt.disabled = false;
       }

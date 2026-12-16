@@ -363,6 +363,18 @@ export function renderDownloadSummary(st) {
   summary.classList.toggle('hidden', !text);
 }
 
+function applyHudMeta(meta) {
+  if (!meta || !meta.summary) return;
+  const spin = document.getElementById('taskSpin');
+  if (spin && spin.classList && spin.classList.contains('hidden')) return;
+  const prog = document.getElementById('taskProg');
+  if (!prog) return;
+  const i18n = _getI18n();
+  const raw = (i18n && typeof i18n.taskText === 'function') ? i18n.taskText(meta.summary) : String(meta.summary);
+  const text = (i18n && typeof i18n.text === 'function') ? i18n.text(raw) : raw;
+  prog.textContent = text;
+}
+
 export function startTaskWatch(resume = false) {
   bindTermScrollListener();
   store.userCollapsedLog = false;
@@ -390,6 +402,7 @@ export function startTaskWatch(resume = false) {
         showRunningTask({ title: msg.title || '任务执行中', progress_text: '正在启动...' });
       }
       if (msg.clear_hud) { renderTelaHud([]); renderTelaHudStatus(''); }
+      if (msg.hud_meta) { applyHudMeta(msg.hud_meta); }
       if (msg.hud_lines) { renderTelaHud(msg.hud_lines); }
       if (Object.prototype.hasOwnProperty.call(msg, 'hud_status')) { renderTelaHudStatus(msg.hud_status); }
       if (msg.line) {

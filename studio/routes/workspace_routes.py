@@ -134,6 +134,7 @@ def api_task_state() -> dict[str, Any]:
         "task_type": tasks.task_type if tasks is not None else "",
         "title": tasks.title if tasks is not None else "",
         "progress_text": tasks.progress_text if tasks is not None else "",
+        "hud_meta": dict(tasks.hud_meta) if tasks is not None else {},
         "elapsed_sec": elapsed_sec,
         "elapsed_text": fmt_fn(elapsed_sec) if elapsed_sec else "",
         "last_error": tasks.last_error if tasks is not None else "",
@@ -169,6 +170,7 @@ async def api_logs_stream() -> StreamingResponse:
         hist_slice = list(tasks.history)[-450:]
         hud_lines_snap = list(tasks.hud_lines)
         hud_status_snap = tasks.hud_status
+        hud_meta_snap = dict(tasks.hud_meta)
     for old_line in hist_slice:
         try:
             q.put_nowait({"line": old_line})
@@ -176,12 +178,17 @@ async def api_logs_stream() -> StreamingResponse:
             break
     if hud_lines_snap:
         try:
-            q.put_nowait({"hud_lines": hud_lines_snap})
+            q.put_nowait({"hud_lines": hud_lines_snap, "hud_meta": hud_meta_snap})
         except queue.Full:
             pass
     if hud_status_snap:
         try:
-            q.put_nowait({"hud_status": hud_status_snap})
+            q.put_nowait({"hud_status": hud_status_snap, "hud_meta": hud_meta_snap})
+        except queue.Full:
+            pass
+    if hud_meta_snap and not hud_lines_snap and not hud_status_snap:
+        try:
+            q.put_nowait({"hud_meta": hud_meta_snap})
         except queue.Full:
             pass
     auto_sd = app_attr("AUTO_SHUTDOWN", AUTO_SHUTDOWN)

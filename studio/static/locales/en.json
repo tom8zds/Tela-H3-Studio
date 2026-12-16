@@ -6065,5 +6065,21 @@
   "输出": "output",
   "已核对命令与输出注册": "Studio verified the command and output registration",
   "视频码流": "video bitstream",
-  "级无损由引擎校验": "level losslessness is verified by the engine"
+  "级无损由引擎校验": "level losslessness is verified by the engine",
+  "不显示": "hidden",
+  "加载": "Loading",
+  "完成以退出码与成片校验为准": "completion is determined by exit code and output validation",
+  "已用": "elapsed",
+  "无实时": "no real-time",
+  "无测速": "no speed measurement",
+  "旧版引擎纯文本进度": "Legacy engine plain-text progress",
+  "旧版纯文本进度": "Legacy plain-text progress",
+  "测速": "speed measurement",
+  "采样预览": "sampling preview",
+  "阶段完成": "Stage done",
+  "预览": "preview",
+  "预计": "ETA",
+  "预计采样": "Sampling ETA",
+  "旧版纯文本进度（无 HUD/预览/测速/ETA）：": "Legacy plain-text progress (no HUD/preview/speed/ETA): ",
+  "旧版引擎纯文本进度（无实时 HUD/采样预览；无测速，不显示 ETA；完成以退出码与成片校验为准）。": "Legacy engine plain-text progress (no real-time HUD/sampling preview; no speed measurement, ETA hidden; completion is determined by exit code and output validation)."
 }

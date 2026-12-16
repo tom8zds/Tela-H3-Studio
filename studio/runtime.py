@@ -83,6 +83,8 @@ class TelaHudParser:
         self._dirty = False
         self._cr_wrote_row = False
         self._pending_cr_log = ""
+        self._expected_rows = 0
+        self._redraw_prefix_rows = 0
 
     def _write_row(self, row: str, *, advance: bool) -> None:
         if self.cursor < 0:
@@ -101,10 +103,21 @@ class TelaHudParser:
         if not self._dirty or not self.rows:
             return
         now = time.monotonic()
-        if force or self.cursor >= len(self.rows) or (now - self.last_emit) >= self.emit_interval:
-            self.on_hud(list(self.rows))
-            self.last_emit = now
-            self._dirty = False
+        if self._expected_rows > 0:
+            # The original engine redraws a fixed N-row frame (`ESC[NA\r` + N
+            # rows).  Only broadcast once the frame is complete so a redraw is
+            # one HUD update, not N partial frames.  A long mid-frame stall
+            # still flushes at the normal interval.
+            frame_done = self.cursor >= self._expected_rows
+            if not (force or frame_done or (now - self.last_emit) >= self.emit_interval):
+                return
+            if frame_done and len(self.rows) > self._expected_rows:
+                del self.rows[self._expected_rows:]
+        elif not (force or self.cursor >= len(self.rows) or (now - self.last_emit) >= self.emit_interval):
+            return
+        self.on_hud(list(self.rows))
+        self.last_emit = now
+        self._dirty = False
 
     def _enter_hud(self) -> None:
         self.in_hud = True
@@ -113,12 +126,16 @@ class TelaHudParser:
         self._dirty = False
         self._cr_wrote_row = False
         self._pending_cr_log = ""
+        self._expected_rows = 0
+        self._redraw_prefix_rows = 0
         self.on_status("")
 
     def _exit_hud(self) -> None:
         self._maybe_emit(force=True)
         self.in_hud = False
         self._cr_wrote_row = False
+        self._expected_rows = 0
+        self._redraw_prefix_rows = 0
         self.on_status("")
 
     def feed_char(self, ch: str) -> None:
@@ -149,6 +166,20 @@ class TelaHudParser:
                 line = line.replace(HUD_SHOW_CURSOR, "")
             if self.in_hud:
                 row = line.replace(HUD_EL, "").rstrip("\r")
+                if (not cr_wrote and row and not any("▀" in r for r in self.rows)
+                        and "\x1b[" not in row and _LEGACY_TEXT_RE.search(row)):
+                    # Older wrappers sometimes wrapped plain-text swap logs in
+                    # cursor hide/show.  Preserve each line as a normal log
+                    # instead of swallowing it as an ANSI preview frame.
+                    self.on_log(row, preserve_ansi=True)
+                    if has_show:
+                        self._exit_hud()
+                    return
+                if self._redraw_prefix_rows and (cr_wrote or row or not has_show):
+                    # A full-frame redraw prefix is followed by N newline-terminated
+                    # rows; a v0.4.x in-place patch never advances rows.
+                    self._expected_rows = self._redraw_prefix_rows
+                    self._redraw_prefix_rows = 0
                 if cr_wrote and not row:
                     # Windows CRLF (`<row>\r\n`): `\r` already wrote this row; `\n` only advances cursor
                     self.cursor += 1
@@ -184,13 +215,20 @@ class TelaHudParser:
                 if not self.in_hud:
                     self.in_hud = True
                     self.on_status("")
-                self.cursor = max(0, self.cursor - int(m_up.group(1)))
+                up_rows = int(m_up.group(1))
+                self.cursor = max(0, self.cursor - up_rows)
                 rest = HUD_UP_RE.sub("", seg).replace(HUD_EL, "")
                 if rest:
                     self._write_row(rest, advance=False)
                     self._cr_wrote_row = True
                     self._maybe_emit(force=True)
+                else:
+                    # Possible full-frame redraw prefix (`ESC[NA\r`).  Defer the
+                    # height until newline-terminated rows arrive so v0.4.x row
+                    # patches (`ESC[1A\r...ESC[1B\r`) are not treated as 1-row frames.
+                    self._redraw_prefix_rows = up_rows
             elif m_down and self.in_hud:
+                self._redraw_prefix_rows = 0
                 if m_up:
                     self.cursor = max(0, self.cursor - int(m_up.group(1)))
                     seg = HUD_UP_RE.sub("", seg)
@@ -259,6 +297,236 @@ _HUD_MILESTONE_RE = re.compile(
     r"\b(step\s+\d+/\d+|swap\s+\d+/\d+|block\s+\d+/\d+|done\s+\d+/\d+|encode|decode|calibrate|loading)\b",
     re.IGNORECASE,
 )
+
+
+_LEGACY_TEXT_RE = re.compile(
+    r"(?:\b(?:Swap|Edit|Ref2VA)\s+\d+\s*/\s*\d+\b"
+    r"|\bVideo\s+DiT\b[^\n]*\bblocks?\b"
+    r"|\bblock\s+\d+\s*/\s*\d+\b)",
+    re.IGNORECASE,
+)
+_HUD_STAGE_RE = re.compile(
+    r"\b(calibrate|encode|decode|step\s+(\d+)\s*/\s*(\d+)|done\s+(\d+)\s*/\s*(\d+))\b",
+    re.IGNORECASE,
+)
+_LEGACY_NOTICE = "旧版引擎纯文本进度（无实时 HUD/采样预览；无测速，不显示 ETA；完成以退出码与成片校验为准）。"
+_LEGACY_PROGRESS_PREFIX = "旧版纯文本进度（无 HUD/预览/测速/ETA）："
+
+
+def _plain_hud_text(raw: str) -> str:
+    return ANSI_RE.sub("", str(raw or "")).replace("▀", "").strip()
+
+
+def _clean_hud_text(plain: str) -> str:
+    cleaned = re.sub(r"[·░▒▓█]+", " ", str(plain or ""))
+    return " ".join(cleaned.split())
+
+
+def _format_hud_summary(meta: dict[str, Any]) -> str:
+    stage = str(meta.get("stage") or "")
+    parts: list[str] = []
+    if stage == "sample":
+        if meta.get("step") is not None and meta.get("steps"):
+            parts.append(f"采样 step {meta['step']}/{meta['steps']}")
+        else:
+            parts.append("采样")
+    elif stage == "done":
+        if meta.get("step") is not None and meta.get("steps"):
+            parts.append(f"阶段完成 done {meta['step']}/{meta['steps']}")
+        else:
+            parts.append("阶段完成")
+    elif stage == "encode":
+        parts.append("编码")
+    elif stage == "decode":
+        parts.append("解码")
+    elif stage == "calibrate":
+        if meta.get("block") is not None and meta.get("blocks"):
+            parts.append(f"加载 {meta['block']}/{meta['blocks']} blocks")
+        else:
+            parts.append("加载")
+    elif stage == "loading":
+        if meta.get("block") is not None and meta.get("blocks"):
+            parts.append(f"加载 {meta['block']}/{meta['blocks']} blocks")
+        else:
+            parts.append("加载")
+    if meta.get("speed_s_per_step") is not None:
+        parts.append(f"{float(meta['speed_s_per_step']):.1f} s/step")
+    if meta.get("elapsed_s") is not None:
+        parts.append(f"已用 {float(meta['elapsed_s']):.1f} s")
+    if meta.get("eta_s") is not None:
+        prefix = "预计采样" if stage == "sample" else "预计"
+        parts.append(f"{prefix} ~{float(meta['eta_s']):.0f} s")
+    return " · ".join(parts)
+
+
+def _parse_tela_hud(lines: list[str]) -> dict[str, Any] | None:
+    """Parse the original 5-line HUD embedded in half-block preview rows.
+
+    Returns structured progress (stage/step/block/speed/elapsed/ETA/VRAM/resident
+    and preview presence) only when the original HUD signature is present, so
+    legacy v0.4.x / plain-text progress keeps its existing behaviour.
+    """
+    if not isinstance(lines, (list, tuple)) or not lines:
+        return None
+    plain_rows: list[str] = []
+    preview_present = False
+    has_bar = False
+    for raw in lines:
+        raw_s = str(raw or "")
+        if "▀" in raw_s:
+            preview_present = True
+        plain = _plain_hud_text(raw_s)
+        if plain:
+            plain_rows.append(plain)
+            if any(c in plain for c in "░▒▓█"):
+                has_bar = True
+    if not plain_rows:
+        return None
+
+    stage_plain = ""
+    for plain in plain_rows:
+        if any(c in plain for c in "░▒▓█") and _HUD_STAGE_RE.search(plain):
+            stage_plain = plain
+            break
+    tela_line = next((p for p in plain_rows if re.search(r"\btela\b.*\bMP\b", p, re.I)), "")
+    vram_line = next((p for p in plain_rows if re.search(r"\bvram\b.*\bGB\b", p, re.I)), "")
+    compute_line = next((p for p in plain_rows if re.search(r"\bcompute\b", p, re.I)), "")
+    out_line = next((p for p in plain_rows if re.search(r"(?:→|✓).*\(enc\b", p)), "")
+    if not stage_plain:
+        for plain in plain_rows:
+            if _HUD_STAGE_RE.search(plain) and (tela_line or vram_line or compute_line or out_line):
+                stage_plain = plain
+                break
+    if not (stage_plain or (has_bar and (vram_line or compute_line or out_line or tela_line))):
+        return None
+
+    meta: dict[str, Any] = {
+        "kind": "tela_hud",
+        "preview": bool(preview_present),
+        "legacy_limited": False,
+        "stage": "",
+        "step": None,
+        "steps": None,
+        "block": None,
+        "blocks": None,
+        "speed_s_per_step": None,
+        "elapsed_s": None,
+        "eta_s": None,
+        "vram_used_gb": None,
+        "vram_total_gb": None,
+        "resident_blocks": None,
+        "total_blocks": None,
+        "bar_fraction": None,
+        "output": "",
+    }
+    if stage_plain:
+        m = _HUD_STAGE_RE.search(stage_plain)
+        if m:
+            token = m.group(1).lower()
+            if token.startswith("step"):
+                meta["stage"] = "sample"
+                meta["step"] = int(m.group(2))
+                meta["steps"] = int(m.group(3))
+            elif token.startswith("done"):
+                meta["stage"] = "done"
+                meta["step"] = int(m.group(4))
+                meta["steps"] = int(m.group(5))
+            else:
+                meta["stage"] = token
+            tail = stage_plain[m.end():]
+            if meta["stage"] == "calibrate":
+                bm = re.search(r"\b(\d+)\s*/\s*(\d+)\b", tail)
+                if bm:
+                    meta["block"] = int(bm.group(1))
+                    meta["blocks"] = int(bm.group(2))
+            tm = re.search(r"\b(\d+(?:\.\d+)?)\s*s\b", tail)
+            if tm:
+                meta["elapsed_s"] = float(tm.group(1))
+            em = re.search(r"/\s*~\s*(\d+(?:\.\d+)?)\s*s\b", tail)
+            if em:
+                meta["eta_s"] = float(em.group(1))
+            bar_tail = tail[: tm.start()] if tm else tail
+            glyphs = [c for c in bar_tail if c in "·░▒▓█"]
+            if glyphs:
+                lvl = {"·": 0.0, "░": 0.25, "▒": 0.5, "▓": 0.75, "█": 1.0}
+                meta["bar_fraction"] = round(sum(lvl[c] for c in glyphs) / len(glyphs), 4)
+    if compute_line:
+        cm = _clean_hud_text(compute_line)
+        sm = re.search(r"(\d+(?:\.\d+)?)\s*s/step", cm)
+        if sm:
+            meta["speed_s_per_step"] = float(sm.group(1))
+        mode = re.search(r"\b(dense|spark\s+\d+%)", cm, re.I)
+        if mode:
+            meta["compute_mode"] = " ".join(mode.group(1).split())
+        tops = re.search(r"(\d+(?:\.\d+)?)\s*TOPS", cm, re.I)
+        if tops:
+            meta["tops"] = float(tops.group(1))
+    if vram_line:
+        vm = _clean_hud_text(vram_line)
+        m = re.search(r"\bvram\s+(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*GB", vm, re.I)
+        if m:
+            meta["vram_used_gb"] = float(m.group(1))
+            meta["vram_total_gb"] = float(m.group(2))
+        rm = re.search(r"\b(\d+)\s*/\s*(\d+)\s+res\b", vm, re.I)
+        if rm:
+            meta["resident_blocks"] = int(rm.group(1))
+            meta["total_blocks"] = int(rm.group(2))
+        ring = re.search(r"\bring\s+(.+)$", vm, re.I)
+        if ring:
+            meta["ring"] = ring.group(1).strip()
+    if out_line:
+        om = _clean_hud_text(out_line)
+        m = re.search(r"(?:→|✓)\s*([^\s(]+)", om)
+        if m:
+            meta["output"] = m.group(1)
+        meta["done_marker"] = "✓" in om
+    if tela_line:
+        meta["engine_line"] = _clean_hud_text(tela_line)
+    if stage_plain:
+        meta["stage_line"] = _clean_hud_text(stage_plain)
+    meta["summary"] = _format_hud_summary(meta)
+    return meta
+
+
+def _parse_status_hud(plain: str) -> dict[str, Any] | None:
+    """Parse the original single-line calibrate/loading status (`\\r...\\x1b[K`)."""
+    m = re.search(r"\b(loading|calibrate)\b", plain, re.I)
+    if not m:
+        return None
+    verb = m.group(1).lower()
+    meta: dict[str, Any] = {
+        "kind": "tela_hud",
+        "preview": False,
+        "legacy_limited": False,
+        "stage": "calibrate" if verb == "calibrate" else "loading",
+        "step": None,
+        "steps": None,
+        "block": None,
+        "blocks": None,
+        "speed_s_per_step": None,
+        "elapsed_s": None,
+        "eta_s": None,
+        "bar_fraction": None,
+        "summary": "",
+    }
+    tail = plain[m.end():]
+    bm = re.search(r"\b(\d+)\s*/\s*(\d+)\b", tail)
+    if bm:
+        meta["block"] = int(bm.group(1))
+        meta["blocks"] = int(bm.group(2))
+    tm = re.search(r"\b(\d+(?:\.\d+)?)\s*s\b", tail)
+    if tm:
+        meta["elapsed_s"] = float(tm.group(1))
+    em = re.search(r"/\s*~\s*(\d+(?:\.\d+)?)\s*s\b", tail)
+    if em:
+        meta["eta_s"] = float(em.group(1))
+    meta["summary"] = _format_hud_summary(meta)
+    return meta
+
+
+def _legacy_progress_summary(plain: str) -> str:
+    clean = _clean_hud_text(plain)
+    return (_LEGACY_PROGRESS_PREFIX + clean)[:140]
 
 
 def _rocm_video_profile(line: str) -> dict[str, Any]:
@@ -386,7 +654,10 @@ class TaskManager:
         self.history: deque[str] = deque(maxlen=2000)
         self.hud_lines: list[str] = []
         self.hud_status: str = ""
+        self.hud_meta: dict[str, Any] = {}
         self._last_hud_milestone: str = ""
+        self._legacy_mode: bool = False
+        self._legacy_notice_logged: bool = False
         self.subscribers: list[queue.Queue[dict[str, Any]]] = []
 
     def _record_hud_milestone(self, plain: str) -> None:
@@ -412,28 +683,114 @@ class TaskManager:
                 except Exception:
                     pass
 
-    def update_hud(self, lines: list[str]) -> None:
-        self.hud_lines = list(lines)
+    def _ensure_legacy_notice(self) -> None:
+        if self._legacy_notice_logged:
+            return
+        self._legacy_notice_logged = True
+        self._legacy_mode = True
+        self.log(_LEGACY_NOTICE)
+
+    def _set_legacy_progress(self, plain: str, *, broadcast: bool = True) -> str:
+        clean = _plain_hud_text(plain)
+        if not clean:
+            return ""
+        summary = _legacy_progress_summary(clean)
+        self.progress_text = summary
         qctrl = app_attr("QUEUE_CTRL")
-        for raw_ln in lines:
-            plain = ANSI_RE.sub("", raw_ln).replace("▀", "").strip()
+        if qctrl is not None:
+            qctrl.update_active_progress(self.progress_text)
+        self.hud_status = summary
+        self.hud_meta = {
+            "kind": "legacy_text",
+            "legacy_limited": True,
+            "preview": False,
+            "stage": "legacy",
+            "summary": summary,
+            "line": _clean_hud_text(clean)[:160],
+            "speed_s_per_step": None,
+            "eta_s": None,
+            "elapsed_s": None,
+        }
+        if broadcast:
+            self._broadcast({"hud_status": self.hud_status, "hud_meta": self.hud_meta})
+        return summary
+
+    def update_hud(self, lines: list[str]) -> None:
+        lines_list = list(lines)
+        self.hud_lines = lines_list
+        qctrl = app_attr("QUEUE_CTRL")
+        meta = _parse_tela_hud(lines_list)
+        if meta:
+            self._legacy_mode = False
+            self.hud_meta = meta
+            stage_line = str(meta.get("stage_line") or "")
+            if stage_line and _HUD_MILESTONE_RE.search(stage_line):
+                self._record_hud_milestone(stage_line)
+            else:
+                for raw_ln in lines_list:
+                    plain = _plain_hud_text(raw_ln)
+                    if plain and _HUD_MILESTONE_RE.search(plain):
+                        self._record_hud_milestone(_clean_hud_text(plain))
+                        break
+            if meta.get("summary"):
+                self.progress_text = str(meta["summary"])[:140]
+                if qctrl is not None:
+                    qctrl.update_active_progress(self.progress_text)
+            self._broadcast({"hud_lines": self.hud_lines, "hud_meta": self.hud_meta})
+            return
+        legacy_line = ""
+        for raw_ln in reversed(lines_list):
+            plain = _plain_hud_text(raw_ln)
+            if plain and _LEGACY_TEXT_RE.search(plain):
+                legacy_line = plain
+                break
+        if legacy_line:
+            # Old engines only print plain text progress (often wrapped in cursor
+            # hide/show by older wrappers).  Preserve it as log lines and never
+            # fabricate speed/ETA/preview or completion from it.
+            self._ensure_legacy_notice()
+            for raw_ln in lines_list:
+                plain = _plain_hud_text(raw_ln)
+                if plain and _HUD_MILESTONE_RE.search(plain):
+                    self._record_hud_milestone(_clean_hud_text(plain))
+            self.hud_lines = []
+            self._set_legacy_progress(legacy_line, broadcast=False)
+            self._broadcast({"hud_lines": [], "hud_status": self.hud_status, "hud_meta": self.hud_meta})
+            return
+        self.hud_meta = {}
+        for raw_ln in lines_list:
+            plain = _plain_hud_text(raw_ln)
             if plain and _HUD_MILESTONE_RE.search(plain):
                 self.progress_text = plain[:140]
                 if qctrl is not None:
                     qctrl.update_active_progress(self.progress_text)
                 self._record_hud_milestone(plain)
                 break
-        self._broadcast({"hud_lines": self.hud_lines})
+        self._broadcast({"hud_lines": self.hud_lines, "hud_meta": self.hud_meta})
 
     def update_hud_status(self, raw_line: str) -> None:
+        if not raw_line and self._legacy_mode:
+            # Keep the legacy limitation/status visible after a wrapper's cursor
+            # restore; clear_hud at the next task start resets it.
+            return
         self.hud_status = raw_line
-        plain = ANSI_RE.sub("", raw_line).strip()
+        plain = _plain_hud_text(raw_line)
         if plain:
+            meta = _parse_status_hud(plain)
+            if meta:
+                self.hud_meta = meta
+                self._record_hud_milestone(_clean_hud_text(plain))
+                self.progress_text = str(meta.get("summary") or plain)[:140]
+                qctrl = app_attr("QUEUE_CTRL")
+                if qctrl is not None:
+                    qctrl.update_active_progress(self.progress_text)
+                self._broadcast({"hud_status": self.hud_status, "hud_meta": self.hud_meta})
+                return
+            self._record_hud_milestone(plain)
             self.progress_text = plain[:140]
             qctrl = app_attr("QUEUE_CTRL")
             if qctrl is not None:
                 qctrl.update_active_progress(self.progress_text)
-            self._record_hud_milestone(plain)
         self._broadcast({"hud_status": self.hud_status})
 
     def _append_log_line(self, line: str, preserve_ansi: bool = False, raw_msg: str = "") -> None:
@@ -472,6 +829,9 @@ class TaskManager:
             self._append_log_line(
                 f"{prefix}⚠ 提示：当前时间窗数多于 || 提示词段数，多出窗口将复用原提示词；长视频建议用 || 拆分各段剧情。"
             )
+        if not clean.startswith("[Tela] ") and _LEGACY_TEXT_RE.search(clean):
+            self._ensure_legacy_notice()
+            self._set_legacy_progress(clean)
 
     def _begin_task_runtime(self, task_type: str, title: str, *, preserve_debug_log: bool = False) -> None:
         with self.lock:
@@ -488,8 +848,11 @@ class TaskManager:
             self.history.clear()
             self.hud_lines = []
             self.hud_status = ""
+            self.hud_meta = {}
             self._last_hud_milestone = ""
-            self._broadcast({"clear_hud": True})
+            self._legacy_mode = False
+            self._legacy_notice_logged = False
+            self._broadcast({"clear_hud": True, "hud_meta": {}})
             studio_ver = app_attr("STUDIO_VERSION", STUDIO_VERSION)
             debug_log_file = app_attr("DEBUG_LOG_FILE", DEBUG_LOG_FILE)
             try:
@@ -549,6 +912,13 @@ class TaskManager:
                 elapsed_text = fmt_elapsed(self.elapsed_sec)
                 if self.last_error:
                     self.progress_text = f"总耗时 {elapsed_text} · 已中止"
+                    # Never leave a cancelled/failed task showing a stale HUD
+                    # frame (which could say `done`) as if it had succeeded.
+                    self.hud_lines = []
+                    self.hud_status = ""
+                    self.hud_meta = {}
+                    self._legacy_mode = False
+                    self._broadcast({"clear_hud": True, "hud_meta": {}})
                 else:
                     self.progress_text = f"总耗时 {elapsed_text}"
         return {

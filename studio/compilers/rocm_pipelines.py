@@ -49,7 +49,7 @@ from studio.compilers.specs_features import (
     _format_lora_spec,
     _resolve_guide_mp,
 )
-from studio.core.config_store import _fallback_model_roots, _normalize_text_quant
+from studio.core.config_store import _fallback_model_roots, _normalize_preview_mode, _normalize_text_quant
 from studio.core.context import DEFAULT_CONTEXT, app_attr
 from studio.core.hardware_doctor import (
     _device_cli_flags,
@@ -97,6 +97,17 @@ def _unwrap_nested_swap_prompt(prompt: str) -> str:
 
 def _tela_exe() -> Path:
     return app_attr("TELA_EXE", DEFAULT_CONTEXT.TELA_EXE)
+
+
+def _rocm_preview_cli_mode(cfg: dict[str, Any]) -> str:
+    """Map the shared preview setting to the ROCm linear-preview CLI contract.
+
+    The ROCm engine currently exposes linear sampling previews only, so every
+    enabled mode (auto/linear/taeh3_12/taeh3_24) maps to ``on`` and ``off``
+    stays ``off``.  Never emit taeh3 paths or ``:fps=`` modifiers here.
+    """
+    norm_pm = app_attr("_normalize_preview_mode", _normalize_preview_mode)
+    return "off" if norm_pm((cfg or {}).get("preview_mode")) == "off" else "on"
 
 
 def _rocm_video_dits(scan: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2325,8 +2336,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         require(ffprobe, 'rocm_video_ffprobe', '视频参考需要 ffprobe 读取画幅和方向。')
         cmd += ['--ffprobe', str(ffprobe or 'ffprobe')]
     cmd += visual_flags
-    if caps.get('video_preview'):
-        cmd += ['--preview', 'on']
+    preview_cli = ''
+    if caps.get('video_preview') or caps.get('video_hud_v1') is True:
+        preview_cli = _rocm_preview_cli_mode(cfg)
+        cmd += ['--preview', preview_cli]
     if req.cfg > 1:
         cmd += ['--prompt-neg',negative or '@negative.txt']
     policy = cfg.get('vram_policy','auto')
@@ -2370,7 +2383,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
                size=size,frames=frames,padded_frames=padded,steps=steps,sampler=sampler,
                knots=PIKA_6STEP_KNOTS if pika else CZX_15STEP_KNOTS if czx else '',
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
-               gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
+               preview=preview_cli,gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
     if not tokenizer:
         cmd = []
     return dict(ok=not conflicts, cmd=cmd,cmd_display=_format_cmd_display(cmd),effective=eff,
@@ -3496,6 +3509,11 @@ def _compile_rocm_swap(
         require(bool((prompt_arg or "").strip()), "rocm_swap_prompt", "请输入实际换人提示词。")
 
     stage = "check" if is_preview else "render"
+    # `--preview` belongs to the render stage only, and only after the engine
+    # declares the video HUD contract.  Old engines must never receive an
+    # unknown flag; check/timing stay untouched and inherited from stage=check.
+    preview_cli = _rocm_preview_cli_mode(cfg) if caps.get("video_hud_v1") is True else ""
+    cmd_preview = preview_cli if (not is_preview and preview_cli) else ""
     cmd: list[str] = [str(_tela_exe()), ROCM_SWAP_CLI, "--stage", stage, *app_attr("_device_cli_flags", _device_cli_flags)(doc, cfg)]
     if engine_spec["explicit_flag"]:
         cmd += ["--swap-engine", swap_engine]
@@ -3532,6 +3550,8 @@ def _compile_rocm_swap(
         cmd += ["--ffmpeg", str(ffmpeg)]
     if ffprobe:
         cmd += ["--ffprobe", str(ffprobe)]
+    if cmd_preview:
+        cmd += ["--preview", cmd_preview]
     cmd += ["--prompt", prompt_arg, "-o", out_path_str]
 
     if engine_spec["six_step_swap"]:
@@ -3604,6 +3624,7 @@ def _compile_rocm_swap(
         "gpu_device": int(doc.get("gpu_device") or 0),
         "gpu_count": int(doc.get("gpu_count") or 1),
         "rocm_workflow": str(engine_spec["workflow"]),
+        "preview": preview_cli,
     }
     return {
         "ok": not conflicts,
