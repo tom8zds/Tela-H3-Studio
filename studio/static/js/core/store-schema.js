@@ -57,6 +57,7 @@ export const state = {
     pins: '', keyframeUntil: 0.9,
     target: '', roleDesc: '', charType: 'realistic', isTurnaround: false, blurMode: 'none',
     aspect: 'auto', mp: '0.98', customW: 736, customH: 1312, durMode: 'preview_5s', startSec: 0,
+    frames: null, attnQuant: 'auto',
     lora: 'auto', loraStr: 1.0, extraLoras: [], customPrompt: '', sceneNote: '',
     sparkReblockReuse: 'on',
     upscaleMode: 'off',
@@ -327,6 +328,637 @@ Object.assign(globalThis, {
   store,
 });
 
+
+/* ================= ROCm / AMD compatibility layer (v0.5.3 ESM port) ================= */
+
+function _rocmI18nText(s) {
+  const i18n = (typeof I18n !== 'undefined' && I18n) || (typeof globalThis !== 'undefined' ? globalThis.I18n : null);
+  return i18n && typeof i18n.text === 'function' ? i18n.text(s) : String(s ?? '');
+}
+
+function _rocmEsc(s) {
+  const fn = (typeof globalThis !== 'undefined' && typeof globalThis.esc === 'function')
+    ? globalThis.esc
+    : (typeof esc === 'function' ? esc : null);
+  if (fn) return fn(s);
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function _rocmAppStatus() {
+  return (typeof globalThis !== 'undefined' ? globalThis.appStatus : null);
+}
+
+export function rocmImageEngine() {
+  return _rocmAppStatus()?.env?.doctor?.backend === 'rocm';
+}
+export function rocmCanvas() {
+  return rocmImageEngine() && _rocmAppStatus()?.env?.doctor?.capabilities?.inpaint === true;
+}
+
+export function rocmT2V() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  return rocmImageEngine() && caps?.video === true && caps?.text_to_video === true;
+}
+export function rocmVideoGuide() {
+  return rocmT2V() && _rocmAppStatus()?.env?.doctor?.capabilities?.video_reference_files === true;
+}
+export function rocmSwapAllowedAttention() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  const allowed = ['bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled'];
+  return rocmImageEngine() && Array.isArray(caps?.swap_attention)
+    ? caps.swap_attention.filter(v => allowed.includes(v)) : [];
+}
+export const ROCM_SWAP_ENGINE_ORDER = ['ref2va', 'viggle_swap', 'viggle_edit'];
+export const ROCM_SWAP_ENGINE_LABELS = { ref2va: 'Ref2VA 经典换人', viggle_swap: 'Viggle 换人 (6步)', viggle_edit: 'Viggle 视频编辑' };
+export const ROCM_SWAP_ENGINE_CKPTS = {
+  ref2va: ['minimax-h3-ref2va-int4.safetensors', 'minimax-h3-ref2va-v1.3-int4.safetensors'],
+  viggle_swap: ['viggle-remake-swap-int4.safetensors'],
+  viggle_edit: ['viggle-remake-edit-int4.safetensors'],
+};
+export function rocmSwapDeclaredEngines() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  if (!rocmImageEngine() || caps?.swap !== true || caps?.swap_cli !== 'remake-swap'
+      || !Array.isArray(caps?.swap_engines)) return [];
+  return ROCM_SWAP_ENGINE_ORDER.filter(e => caps.swap_engines.includes(e));
+}
+export function rocmSwapReadyEngines() {
+  const declared = rocmSwapDeclaredEngines();
+  const scan = _rocmAppStatus()?.models || {};
+  if (Array.isArray(scan.swap_ready_engines)) {
+    return declared.filter(e => scan.swap_ready_engines.includes(e));
+  }
+  return declared.filter(e => e === 'viggle_swap' && scan.ready_for_swap === true);
+}
+export function rocmSwapEngineMissing(eng) {
+  const st = _rocmAppStatus()?.models?.swap_engine_status?.[eng];
+  if (st && Array.isArray(st.missing)) return st.missing;
+  return rocmSwapDeclaredEngines().includes(eng) ? [] : ['swap_engines:' + eng];
+}
+export function rocmSwapEngineReason(eng) {
+  const missing = rocmSwapEngineMissing(eng);
+  if (!missing.length) return _rocmAppStatus()?.models?.ready_for_swap ? '' : '所需模型未就绪';
+  return missing.map(raw => {
+    const s = String(raw || '');
+    if (s.startsWith('swap_engines:')) return '当前引擎未声明该模式';
+    if (s.startsWith('checkpoint:')) return '缺少主模型 ' + s.slice('checkpoint:'.length);
+    if (s.startsWith('lora:')) return '缺少 Pika Flex Ref2VA 6 步 LoRA ' + s.slice('lora:'.length);
+    if (s === 'text_encoder') return '缺少 Qwen3-VL INT8 文本编码器';
+    if (s === 'video_vae_int8') return '缺少 INT8 ConvRot 视频 VAE';
+    if (s === 'audio_vae_fp32') return '缺少 FP32 音频 VAE';
+    if (s === 'qwen_tokenizer') return '缺少 Qwen2.5 tokenizer';
+    if (s === 'swap_attention') return '引擎未声明 swap_attention';
+    if (s === 'swap_cli') return '引擎缺少 remake-swap 命令';
+    if (s === 'capabilities.swap') return '引擎未声明 swap 能力';
+    if (s === 'gfx1100') return '当前设备不是 gfx1100';
+    if (s === 'ffmpeg') return '缺少 FFmpeg / ffprobe';
+    if (s === 'hip_device') return '未找到 HIP 设备';
+    return s;
+  }).join('；');
+}
+export function rocmSwapActive() {
+  return rocmImageEngine() && rocmSwapDeclaredEngines().length > 0;
+}
+export function setRocmSwapModeClass(eng) {
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (!root?.classList) return;
+  for (const e of ROCM_SWAP_ENGINE_ORDER) {
+    root.classList.toggle('rocm-swap-' + e, rocmImageEngine() && eng === e);
+  }
+}
+export function syncRocmSwapAttention(sel) {
+  if (!sel) return;
+  const active = rocmImageEngine();
+  if (!active) {
+    if (!sel.dataset?.rocmSwap) return;
+    if (sel.dataset.rocmOriginal != null && 'innerHTML' in sel) sel.innerHTML = sel.dataset.rocmOriginal;
+    if (sel.dataset) {
+      delete sel.dataset.rocmSwap;
+      delete sel.dataset.rocmOriginal;
+    }
+    return;
+  }
+  if (sel.dataset && !sel.dataset.rocmSwap) sel.dataset.rocmOriginal = sel.innerHTML;
+  const cur = sel.value;
+  const choices = rocmSwapAllowedAttention();
+  const opts = [['auto', '自动'], ...choices.map(v => [v, v])];
+  sel.innerHTML = opts.map(([v, label]) => `<option value="${_rocmEsc(v)}">${_rocmEsc(_rocmI18nText(label))}</option>`).join('');
+  if (sel.dataset) sel.dataset.rocmSwap = '1';
+  if ([...(sel.options || [])].some(o => o.value === cur)) sel.value = cur;
+  else sel.value = 'auto';
+}
+export function syncSwapAttn(val) {
+  state.swap.attnQuant = val || 'auto';
+  for (const id of ['psAttnQuant', 'bSwapAttnQuant']) {
+    const el = typeof document !== 'undefined' && document.getElementById ? document.getElementById(id) : null;
+    if (el && [...(el.options || [])].some(o => o.value === state.swap.attnQuant)) el.value = state.swap.attnQuant;
+  }
+  if (typeof globalThis !== 'undefined' && typeof globalThis.schedulePreview === 'function') globalThis.schedulePreview();
+}
+export function setRocmSwapControls(initial) {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const active = rocmImageEngine();
+  document.documentElement?.classList?.toggle('rocm-swap', active);
+  const declared = rocmSwapDeclaredEngines();
+  const ready = rocmSwapReadyEngines();
+  const supported = declared.length > 0;
+  let hint = '';
+  if (active) {
+    if (supported) {
+      const missingTexts = ROCM_SWAP_ENGINE_ORDER.filter(e => !ready.includes(e))
+        .map(e => `${ROCM_SWAP_ENGINE_LABELS[e]}：${rocmSwapEngineReason(e) || '引擎未声明该模式'}`);
+      if (!ready.length) {
+        hint = `当前 ROCm 引擎已声明换人能力，但所需模型或环境未就绪，未开放任何换人模式：${missingTexts.join('；')}。`;
+      } else if (missingTexts.length) {
+        hint = `未开放：${missingTexts.join('；')}。`;
+      }
+    } else {
+      hint = '当前引擎不支持换人，请更新引擎。';
+    }
+  }
+  for (const id of ['bSwapRocmHint', 'pSwapRocmHint']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.textContent = _rocmI18nText(hint);
+    el.classList?.toggle('hidden', !active || !hint);
+  }
+  for (const id of ['bSwapRocmFields', 'psRocmSwapFields']) {
+    document.getElementById(id)?.classList?.toggle('hidden', !active);
+  }
+  const segBtns = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('#bSwapEngineSeg .seg-item,#pSwapEngineSeg .seg-item')] : [];
+  for (const btn of segBtns) {
+    if (!active) { btn.disabled = false; btn.title = ''; continue; }
+    const val = btn.dataset?.val;
+    const isReady = ready.includes(val);
+    btn.disabled = !isReady;
+    btn.title = isReady ? '' : _rocmI18nText(`${ROCM_SWAP_ENGINE_LABELS[val] || val} 未开放：${rocmSwapEngineReason(val) || '引擎未声明该模式'}`);
+  }
+  if (!active) {
+    setRocmSwapModeClass('');
+    return;
+  }
+  syncRocmSwapAttention(document.getElementById('psAttnQuant'));
+  syncRocmSwapAttention(document.getElementById('bSwapAttnQuant'));
+  const gm = document.getElementById('psGuideMp');
+  if (gm && gm.options) for (const opt of gm.options) {
+    if (opt.value === '1:1' || opt.value === 'full' || opt.value === 'native') opt.disabled = true;
+  }
+  if (initial) {
+    state.swap.attnQuant = 'auto';
+    if (typeof globalThis !== 'undefined' && typeof globalThis.syncSwapField === 'function') globalThis.syncSwapField('frames', '');
+  }
+  const current = state.swap.engine || 'ref2va';
+  const fallback = ready.includes('viggle_swap') ? 'viggle_swap'
+    : (ready[0] || (declared.includes('viggle_swap') ? 'viggle_swap' : (declared[0] || current)));
+  const target = (initial || !declared.includes(current)) ? fallback : current;
+  if (target !== current && typeof globalThis !== 'undefined' && typeof globalThis.setSwapEngine === 'function') {
+    globalThis.setSwapEngine(target, { preserveMp: true, preserveCkpt: true, silent: true });
+  } else {
+    setRocmSwapModeClass(target);
+  }
+}
+export function rocmVideoHint(sub) {
+  if (sub === 'multiref' && rocmVideoGuide()) return 'Ref2VA · 9 张图片和 1 段视频以内。<Video 1> 仅参考画面，输出音频可选生成或静音。';
+  if (sub === 'multiref') return 'Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。';
+  if (sub === 'fl2va') return 'FL2VA · 可单独上传首帧、尾帧，或同时上传两张。图片按目标画幅居中裁切。';
+  return _rocmAppStatus()?.env?.doctor?.capabilities?.image_to_video
+    ? 'FL2VA · 上传首帧生成视频，留空使用文字。支持生成声音或静音。'
+    : 'ROCm · FL2VA / Ref2VA INT4 · Euler · 24 fps · H.264';
+}
+export function syncRocmVideoAttention(sel) {
+  if (!sel) return false;
+  const active = rocmT2V();
+  const choices = _rocmAppStatus()?.env?.doctor?.capabilities?.video_attention;
+  const supported = active && Array.isArray(choices) ? ['bf16', 'bf16-wmma'].filter(v => choices.includes(v)) : [];
+  if (!active && !sel.dataset?.rocmVideo) return false;
+  for (const opt of [...(sel.options || [])]) {
+    if (opt.dataset?.rocmVideo && !supported.includes(opt.value)) opt.remove?.();
+    else if (opt.value !== 'auto' && !opt.dataset?.rocmVideo) opt.hidden = opt.disabled = active;
+  }
+  for (const v of supported) {
+    if (![...(sel.options || [])].some(o => o.value === v)) {
+      const opt = typeof Option === 'function' ? new Option(v === 'bf16' ? 'BF16 Flash' : 'BF16 WMMA', v) : null;
+      if (opt) {
+        if (opt.dataset) opt.dataset.rocmVideo = '1';
+        opt.setAttribute?.('data-rocm-video', '1');
+        sel.add?.(opt);
+      }
+    }
+  }
+  if (sel.dataset) {
+    if (active) sel.dataset.rocmVideo = '1'; else delete sel.dataset.rocmVideo;
+  }
+  sel.disabled = active && (!supported.length || rocmAcceleration.route !== 'standard');
+  if (sel.selectedIndex < 0 || sel.selectedOptions?.[0]?.disabled) sel.value = 'auto';
+  return active;
+}
+
+// One route owns its sampling settings in both forms. Prefixes are UI
+// identifiers only. The CLI always receives the actual installed filename.
+export const rocmAcceleration = { mode: 'off', route: 'standard', tea: 0.15, strength: 1, saved: null, alpha: -0.15 };
+export function rocmCache(mode) { return mode === 'tea' || mode === 'taylor'; }
+export function rocmAdapter(mode) { return mode !== 'off' && mode !== 'czx15' && !rocmCache(mode); }
+export function rocmRouteKey(a) { return a.route === 'standard' ? a.mode : a.route + ':' + a.mode; }
+export function rocmGfx11() { return String(_rocmAppStatus()?.env?.doctor?.gpu_arch || '').split(':')[0] === 'gfx1100'; }
+export function rocmPika(file) {
+  return file === 'auto_pika' || /(?:^|[/\\])pika_h3_flex_ref2va_v1_bf16\.safetensors$/i.test(file);
+}
+export function rocmTurboFields(file) {
+  const pika = rocmPika(file), czx = file === 'czx15';
+  return { pvSteps: czx ? '15' : pika ? '6' : '8', pvShift: (pika || czx) ? '12/3' : '6/3', pvCfg: '1', pvSampler: pika ? 'lcm' : 'euler', pvNeg: '', pvKnots: '', pvSpark: 'off' };
+}
+export function selectRocmAcceleration(value, refresh = true) {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const a = rocmAcceleration;
+  const rawValue = String(value ?? 'off');
+  const route = rawValue.startsWith('fast:') ? 'fast' : rawValue.startsWith('sol:') ? 'sol' : 'standard';
+  value = route !== 'standard' ? rawValue.slice(route.length + 1) : rawValue;
+  const fields = rocmTurboFields(value);
+  const wasTurbo = rocmAdapter(a.mode) || a.mode === 'czx15';
+  const turbo = rocmAdapter(value) || value === 'czx15';
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; return el; };
+  if (turbo && !wasTurbo) {
+    a.saved = Object.fromEntries(Object.keys(fields).map(id => [id, document.getElementById(id)?.value ?? '']));
+  }
+  if (turbo || wasTurbo) {
+    for (const [id, v] of Object.entries(turbo ? fields : (a.saved || {}))) {
+      const el = setVal(id, v);
+      if (el) el.disabled = turbo || el.dataset?.rocmDisabled === '1';
+    }
+    const cfgEl = document.getElementById('pvCfg');
+    document.getElementById('pvNegWrap')?.classList?.toggle('hidden', Number(cfgEl?.value || 1) <= 1);
+    if (!turbo) a.saved = null;
+  }
+  a.route = route;
+  a.mode = value;
+  syncRocmAcceleration();
+  if (rocmT2V() && document.getElementById('pvSampler')?.options && typeof globalThis.enforceManualFoolproofing === 'function') {
+    globalThis.enforceManualFoolproofing();
+  }
+  if (refresh && typeof globalThis.schedulePreview === 'function') globalThis.schedulePreview(true);
+}
+export function tuneRocmAcceleration(input) {
+  const a = rocmAcceleration;
+  a[rocmCache(a.mode) ? 'tea' : 'strength'] = Number(input?.value);
+  for (const prefix of ['b', 'p']) {
+    const el = document.getElementById(prefix + 'vRocmValue');
+    if (el && el !== input) el.value = input.value;
+  }
+  if (typeof globalThis.schedulePreview === 'function') globalThis.schedulePreview();
+}
+export function syncRocmAcceleration() {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const a = rocmAcceleration;
+  const status = _rocmAppStatus();
+  const caps = status?.env?.doctor?.capabilities || {};
+  const active = rocmT2V();
+  const tea = active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('tea');
+  const inferRole = typeof globalThis.inferVideoTargetRoleJs === 'function' ? globalThis.inferVideoTargetRoleJs() : 'fl2va';
+  const fl = active && ['standard', 'fl2va'].includes(state.video.submode || 'standard') && inferRole === 'fl2va';
+  const ref = active && state.video.submode === 'multiref' && (document.getElementById('pvCkpt')?.value === 'auto' || inferRole === 'ref2va');
+  const files = fl && caps.video_lightx2v_fl2va_8step ? (status?.models?.rocm_lightx2v || []) : [];
+  const turbo = rocmAdapter(a.mode);
+  if ((!active && a.mode !== 'off') || ((turbo || a.mode === 'czx15') && !(rocmPika(a.mode) ? ref : fl))) return selectRocmAcceleration('off', false);
+  const attention = document.getElementById('pvAttnQuant');
+  if (attention?.options) syncRocmVideoAttention(attention);
+  const options = [['off', '原生采样']];
+  const staged = rocmGfx11() && Array.isArray(caps.video_attention) && ['ck-int8-tiled', 'ck-sol-tiled'].every(v => caps.video_attention.includes(v));
+  if (fl && caps.video_czx15 === true) {
+    options.push(['czx15', 'CZX · FL2VA · 15 步渐进曲线']);
+    if (staged && caps.video_czx15_fast === true) options.push(['fast:czx15', 'CZX · 15 步快速版（实验性）']);
+  }
+  if (tea) options.push(['tea', 'TeaCache']);
+  if (active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('taylor')) options.push(['taylor', 'Taylor']);
+  for (const file of files) {
+    const suffix = /_768p_/i.test(file) ? ' · 768p' : '';
+    options.push([file, 'LightX2V · FL2VA · 8 步' + suffix]);
+    if (rocmGfx11() && status?.env?.doctor?.tela_caps?.rocm_ck_sol_tiled === true)
+      options.push(['sol:' + file, 'LightX2V · SOL · 8 步' + suffix]);
+    if (rocmGfx11() && caps.video_lightx_fast === true)
+      options.push(['fast:' + file, 'LightX2V · 8 步快速版（实验性）' + suffix]);
+  }
+  if (ref && caps.video_pika_ref2va_6step) {
+    for (const file of status?.models?.rocm_pika || []) {
+      options.push([file, 'Pika Flex · Ref2VA · 6 步']);
+      if (staged && caps.video_pika_fast === true) options.push(['fast:' + file, 'Pika Flex · Ref2VA · 6 步快速版（实验性）']);
+    }
+  }
+  // A restored/missing adapter must stay explicit so the compiler can
+  // report it and prevent plain Euler steps with a missing adapter.
+  const selected = rocmRouteKey(a);
+  if (!options.some(([v]) => v === selected)) options.push([selected, '当前加速配置不可用']);
+  for (const prefix of ['b', 'p']) {
+    const get = suffix => document.getElementById(prefix + 'vRocm' + suffix);
+    get('AccelBox')?.classList?.toggle('hidden', !active || options.length === 1);
+    const sel = get('Accel');
+    if (sel) {
+      sel.innerHTML = options.map(([v, label]) => `<option value="${_rocmEsc(v)}">${_rocmEsc(_rocmI18nText(label))}</option>`).join('');
+      sel.value = selected;
+    }
+    get('Tune')?.classList?.toggle('hidden', a.mode === 'off' || a.mode === 'czx15');
+    const lblEl = get('Label');
+    if (lblEl) lblEl.textContent = _rocmI18nText(turbo ? 'LoRA 强度' : a.mode === 'taylor' ? 'Taylor 阈值' : 'TeaCache 阈值');
+    const stagedFast = a.route === 'fast' && (a.mode === 'czx15' || rocmPika(a.mode));
+    const hintEl = get('Hint');
+    if (hintEl) hintEl.textContent = _rocmI18nText(a.mode === 'off' ? '' : stagedFast ? '先用稠密注意力，长序列后续切换到 CK SOL。未启用 Spark，画质可能变化。' : a.mode === 'czx15' ? '使用原版 15 步渐进曲线，无需额外模型，未启用 Spark。'
+      : a.route === 'fast' ? '自动加速采样和解码，可能改变画质。'
+      : a.route === 'sol' ? 'SOL 快档（稀疏注意力，可能影响画质）'
+      : a.mode === 'taylor' ? '根据最近两次完整预测估计跳过的步骤，可能影响画面和声音。' : rocmPika(a.mode) ? '固定 LCM 6 步、CFG 1、Shift 12/3，关闭步间缓存。' : turbo ? '固定 Euler 8 步、CFG 1、Shift 6/3，关闭步间缓存。' : '阈值越高，越容易复用预测。请留意运动细节和声音变化。');
+    const input = get('Value');
+    if (input) {
+      input.max = turbo ? '2' : '';
+      if (document.activeElement !== input) input.value = turbo ? a.strength : a.tea;
+    }
+  }
+}
+export function rocmSamplingParams() {
+  if (!rocmT2V()) return {};
+  const a = rocmAcceleration;
+  const turbo = rocmAdapter(a.mode);
+  const preset = a.mode === 'czx15' ? (a.route === 'fast' ? 'czx15-fast' : 'czx15')
+    : a.route === 'fast' ? (rocmPika(a.mode) ? 'pika-fast' : 'lightx-fast') : '';
+  return { lora: turbo ? a.mode : 'none', lora_mode: turbo ? 'branch' : 'auto', lora_strength: turbo ? a.strength : 1,
+    step_cache: rocmCache(a.mode) ? a.mode : 'off', step_cache_thresh: rocmCache(a.mode) ? a.tea : null,
+    ...(a.mode === 'taylor' ? { step_cache_alpha: a.alpha } : {}),
+    ...(a.route === 'sol' ? { rocm_lightx_sol: true, attn_quant: 'auto' } : {}),
+    ...(preset ? { rocm_video_preset: preset } : {}),
+    ...(a.route === 'fast' ? { attn_quant: 'auto' } : {}),
+    ...(a.mode === 'czx15' ? { steps: 15, shift: '12/3', cfg: 1, sampler: 'euler', knots: '', prompt_neg: '', spark_mode: 'off' } : {}),
+    ...(turbo ? { steps: rocmPika(a.mode) ? 6 : 8, shift: rocmPika(a.mode) ? '12/3' : '6/3', cfg: 1, sampler: rocmPika(a.mode) ? 'lcm' : 'euler', knots: '', prompt_neg: '', spark_mode: 'off' } : {}) };
+}
+export function restoreRocmAcceleration(p) {
+  if (!rocmT2V() || typeof document === 'undefined' || !document.getElementById) return;
+  const a = rocmAcceleration;
+  const status = _rocmAppStatus();
+  a.strength = p.lora_strength ?? 1;
+  a.tea = p.step_cache_thresh ?? 0.15;
+  let file = p.lora || 'none';
+  if (file === 'auto_pika') file = status?.models?.rocm_pika?.[0] || file;
+  if (file === 'auto_lightx2v') file = status?.models?.rocm_lightx2v?.[0] || file;
+  const turbo = !['auto', 'none'].includes(file);
+  const czx = ['czx15', 'czx15-fast'].includes(p.rocm_video_preset);
+  if (turbo || czx) {
+    for (const [id, val] of Object.entries({ pvSteps: '25', pvShift: '6/3', pvSampler: 'euler', pvKnots: '', pvSpark: 'off' })) {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    }
+  }
+  a.alpha = p.step_cache_alpha ?? -0.15;
+  const prefix = ['lightx-fast', 'czx15-fast', 'pika-fast'].includes(p.rocm_video_preset) ? 'fast:' : p.rocm_lightx_sol === true ? 'sol:' : '';
+  selectRocmAcceleration(czx ? prefix + 'czx15' : turbo ? prefix + file : rocmCache(p.step_cache) ? p.step_cache : 'off', false);
+}
+export function setRocmVideoControls(initial) {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const active = rocmT2V();
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities || {};
+  document.documentElement?.classList?.toggle('rocm-t2v', active);
+  document.documentElement?.classList?.toggle('rocm-i2v', active && caps.image_to_video === true);
+  syncRocmVideoAttention(document.getElementById('pvAttnQuant'));
+  const enabled = { standard: true, fl2va: caps.video_keyframes === true, multiref: caps.reference_to_video === true };
+  const segBtns = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('#bVidSubSeg .seg-item,#pVidSubSeg .seg-item')] : [];
+  for (const btn of segBtns) {
+    btn.disabled = active && !enabled[btn.dataset?.val];
+    if (btn.dataset?.val === 'standard') btn.textContent = active && !caps.image_to_video ? '文生视频' : '文生 / 单图';
+  }
+  const boxes = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('#bv-multi-box .drop,#pv-multi-box .drop')] : [];
+  for (const box of boxes) {
+    const label = box.firstElementChild;
+    if (!label) continue;
+    if (!label.dataset) continue;
+    if (!label.dataset.original) label.dataset.original = label.textContent;
+    label.textContent = rocmVideoGuide() ? '+ 添加参考图片或视频' : active ? '+ 添加参考图片（最多 9 张）' : label.dataset.original;
+    box.querySelector?.('.sub')?.classList?.toggle('hidden', active);
+  }
+  const sound = !!caps.video_audio;
+  for (const id of ['bVidAudio', 'pVidAudio']) {
+    const el = document.getElementById(id);
+    if (!el || !el.options) continue;
+    for (const opt of el.options) opt.disabled = active && opt.value !== 'none' && !(sound && opt.value === 'generate');
+  }
+  for (const id of ['pvKnots', 'pvSpark', 'pvTau', 'pvWarm', 'pvMinRows', 'pvStepCache', 'pvWinMode', 'pvCudaGraph', 'pvRefCache', 'pvRefVlmDrop', 'pvExtra', 'pvDitQuant']) {
+    const el = document.getElementById(id);
+    if (el && (active || el.dataset?.rocmDisabled)) {
+      el.disabled = active;
+      if (el.dataset) {
+        if (active) el.dataset.rocmDisabled = '1'; else delete el.dataset.rocmDisabled;
+      }
+    }
+  }
+  if (!active && rocmAcceleration.mode === 'off') {
+    for (const prefix of ['b', 'p']) document.getElementById(prefix + 'vRocmAccelBox')?.classList?.add('hidden');
+    return;
+  }
+  syncRocmAcceleration();
+  if (!active) return;
+  if (initial) {
+    // Avoid the upstream 36k-token default on the first short-clip render.
+    Object.assign(state.video, { customW: 256, customH: 256, lora: 'none' });
+    if (typeof globalThis.syncVidField === 'function') {
+      globalThis.syncVidField('aspect', 'custom');
+      globalThis.syncVidField('seconds', 1, { keepCustom: true });
+      globalThis.syncVidField('audio', sound ? 'generate' : 'none');
+    }
+    for (const [id, val] of Object.entries({ pvSampler: 'euler', pvSteps: '25', pvShift: '6/3', pvSpark: 'off', pvStepCache: 'off', pvWinMode: 'off' })) {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    }
+  }
+  for (const id of ['bVidSubmodeHint', 'pVidSubmodeHint']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = rocmVideoHint(state.video.submode || 'standard');
+  }
+}
+export function rocmImageFormats() {
+  const supported = _rocmAppStatus()?.env?.doctor?.capabilities?.dit_quant ?? ['w4a8', 'int8'];
+  return ['w4a8', 'int8'].filter(q => supported.includes(q));
+}
+export function imageReferenceLimit() {
+  return rocmImageEngine() ? 4 : 9;
+}
+export function rocmImageModels() {
+  const formats = rocmImageFormats();
+  return (_rocmAppStatus()?.models?.available_dit || []).filter(d => d.role === 'image' && d.compatible !== false
+    && formats.includes(d.precision));
+}
+export function swapExtraRefLimit() {
+  if (!rocmImageEngine()) return 6;
+  const eng = state.swap.engine || 'ref2va';
+  if (eng === 'ref2va') return 8;
+  if (eng === 'viggle_edit') return 15;
+  return 0;
+}
+
+export function ensureRocmDom() {
+  if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+  const get = id => document.getElementById(id);
+  const parentOf = el => el && (el.parentElement || el.parentNode || null);
+  const q = sel => { try { return typeof document.querySelector === 'function' ? document.querySelector(sel) : null; } catch { return null; } };
+  const qa = sel => { try { return typeof document.querySelectorAll === 'function' ? [...document.querySelectorAll(sel)] : []; } catch { return []; } };
+  const html = (el, pos, markup) => {
+    if (!el) return;
+    try {
+      if (typeof el.insertAdjacentHTML === 'function') el.insertAdjacentHTML(pos, markup);
+    } catch {}
+  };
+  const setId = (el, id) => { if (el && !el.id) el.id = id; };
+
+  if (!get('hwSharedRow')) {
+    const vram = get('hwVram');
+    const meter = (vram && typeof vram.closest === 'function' && vram.closest('.hw-meter')) || parentOf(vram);
+    html(meter, 'beforeend', '<div class="hw-m-top" id="hwSharedRow" hidden><span class="hw-k">GPU 共享内存</span><span class="hw-val" id="hwShared">--</span></div>');
+  }
+
+  if (!get('bSwapRocmHint')) html(get('bSwapEngineSeg'), 'afterend', '<div id="bSwapRocmHint" class="field-hint hidden" style="margin-bottom:8px;"></div>');
+  if (!get('pSwapRocmHint')) html(get('pSwapEngineSeg'), 'afterend', '<div id="pSwapRocmHint" class="field-hint hidden" style="margin-bottom:8px;"></div>');
+  if (!get('bSwapRocmFields')) {
+    const row = parentOf(get('bSwapStartWrap'));
+    html(row, 'afterend', `<div class="g2 hidden" id="bSwapRocmFields">
+          <div>
+            <div class="lbl">输出帧数</div>
+            <input type="number" class="mono" id="bSwapFrames" value="" placeholder="自动" min="5" max="1008" step="1" oninput="syncSwapField('frames', this.value)" />
+          </div>
+          <div>
+            <div class="lbl">注意力精度</div>
+            <select id="bSwapAttnQuant" onchange="syncSwapAttn(this.value)">
+              <option value="auto">自动</option>
+            </select>
+          </div>
+        </div>`);
+  }
+  if (!get('psRocmSwapFields')) {
+    const row = parentOf(get('psSteps'));
+    html(row, 'afterend', `<div id="psRocmSwapFields" class="hidden"><div class="lbl">输出帧数</div><input type="number" class="mono" id="psSwapFrames" value="" placeholder="自动" min="5" max="1008" step="1" oninput="syncSwapField('frames', this.value)" /></div>`);
+  }
+  const psAttn = get('psAttnQuant');
+  if (psAttn && psAttn.dataset && !psAttn.dataset.rocmAttnBound && typeof psAttn.addEventListener === 'function') {
+    psAttn.dataset.rocmAttnBound = '1';
+    psAttn.addEventListener('change', () => syncSwapAttn(psAttn.value));
+  }
+
+  if (!get('bvRocmAccelBox')) {
+    const wrap = parentOf(get('bVidRecipe'));
+    html(wrap, 'beforebegin', `<div class="hidden" id="bvRocmAccelBox">
+          <label class="lbl" for="bvRocmAccel">视频推理路线</label>
+          <select id="bvRocmAccel" onchange="selectRocmAcceleration(this.value)"></select>
+          <div class="hidden" id="bvRocmTune">
+            <label class="lbl" for="bvRocmValue" id="bvRocmLabel"></label>
+            <input id="bvRocmValue" type="number" class="mono" step="0.01" min="0.01" oninput="tuneRocmAcceleration(this)" />
+          </div>
+          <div class="sub" id="bvRocmHint"></div>
+        </div>`);
+  }
+  if (!get('pvRocmAccelBox')) {
+    const stack = q('#pv-4 .stack');
+    html(stack, 'afterbegin', `<div class="hidden" id="pvRocmAccelBox">
+            <label class="lbl" for="pvRocmAccel">视频推理路线</label>
+            <select id="pvRocmAccel" onchange="selectRocmAcceleration(this.value)"></select>
+            <div class="hidden" id="pvRocmTune">
+              <label class="lbl" for="pvRocmValue" id="pvRocmLabel"></label>
+              <input id="pvRocmValue" type="number" class="mono" step="0.01" min="0.01" oninput="tuneRocmAcceleration(this)" />
+            </div>
+            <div class="sub" id="pvRocmHint"></div>
+          </div>`);
+  }
+
+  // Assign stable IDs to existing upstream wrappers so ROCm CSS rules apply.
+  const bRefBar = q('#b-swap .refmod-bar');
+  if (bRefBar) setId(parentOf(bRefBar), 'bSwapRefmodWrap');
+  const pRefBar = q('#p-swap #ps-2 .refmod-bar');
+  if (pRefBar) setId(parentOf(pRefBar), 'pSwapRefmodWrap');
+  for (const [id, newId] of [
+    ['pSwapStart', 'pSwapStartWrap'], ['bSwapDur', 'bSwapDurWrap'], ['pSwapDur', 'pSwapDurWrap'],
+    ['psBlur', 'psBlurWrap'], ['psAudio', 'psAudioWrap'], ['psWinMode', 'psWinModeWrap'],
+    ['psSpark', 'psSparkWrap'], ['psSparkReblockReuse', 'psSparkReblockWrap'],
+    ['psWinBlend', 'psWinBlendWrap'], ['psSteps', 'psStepsWrap'], ['psExtra', 'psCliExtraWrap'],
+    ['psRefCache', 'psRefCacheWrap'], ['bSwapLatentUpscaler', 'bSwapLuWrap'], ['bSwapUpscaler', 'bSwapUpWrap'],
+  ]) {
+    const el = get(id);
+    if (el) setId(parentOf(el), newId);
+  }
+  const maskBtn = get('psMaskBtn');
+  if (maskBtn) setId(parentOf(parentOf(maskBtn)), 'psMaskWrap');
+  const crf = get('psCrf');
+  if (crf && typeof crf.closest === 'function') setId(crf.closest('details'), 'psSwapEncFold');
+  const ku = get('psKeyframeUntil');
+  if (ku) setId(parentOf(ku), 'psKeyframeUntilWrap');
+
+  // Image reference limit spans and prompt guide ROCm/CUDA notes.
+  if (!qa('[data-image-ref-limit]').length) {
+    const step = q('#pi-2 .pipe-hd .step-t');
+    if (step) step.innerHTML = step.innerHTML.replace('1–9张', '1–<span data-image-ref-limit>9</span>张');
+    for (const drop of qa('#b-image .drop[onclick*="imgRef"], #p-image .drop[onclick*="imgRef"]')) {
+      const first = drop.querySelector('div');
+      if (first) first.innerHTML = first.innerHTML.replace('1–9 张', '1–<span data-image-ref-limit>9</span> 张');
+    }
+    const multiLi = qa('#promptGuideBody li').find(li => li.textContent.includes('多图参考'));
+    if (multiLi) multiLi.innerHTML = multiLi.innerHTML.replace('1–9 张', '1–<span data-image-ref-limit>9</span> 张');
+  }
+  if (!get('rocmImageGuide') || !get('cudaImageGuide')) {
+    const faceLi = qa('#promptGuideBody li').find(li => li.textContent.includes('局部重绘 / FaceFix'));
+    if (faceLi) {
+      setId(faceLi, 'cudaImageGuide');
+      if (!get('rocmImageGuide')) {
+        html(faceLi, 'beforebegin', '<li id="rocmImageGuide" class="hidden"><b>ROCm · H3 Image</b> 白色重绘，黑色保留，灰色渐变。关闭全图调色和 FaceFix。</li>');
+      }
+    }
+  }
+  // Model manager IDs.
+  if (!get('mgrPkgTitle') || !get('mgrAllPkgs')) {
+    const grid = get('mgrPkgGrid');
+    const lbl = grid && parentOf(grid)?.querySelector?.('.lbl');
+    if (lbl) {
+      setId(lbl.querySelector?.('span'), 'mgrPkgTitle');
+      setId(lbl.querySelector?.('button'), 'mgrAllPkgs');
+    }
+  }
+  if (!get('mgrQuantTools')) {
+    const qsel = get('quantSrcSel');
+    if (qsel) setId(parentOf(parentOf(qsel)), 'mgrQuantTools');
+  }
+  if (!get('cfgRocmSession')) {
+    html(get('cfgPane-models'), 'afterbegin', `<div class="cfg-section hidden" id="cfgRocmSession">
+        <div class="sw-row">
+          <span>ROCm 图像模型常驻</span>
+          <label class="sw"><input type="checkbox" id="cfgRocmResident" checked /><span class="sw-bg"></span></label>
+        </div>
+        <div class="sub">连续出图复用模型和提示词缓存，空闲 5 分钟后自动释放。</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="sub mono" id="cfgRocmStats" role="status"></span>
+          <button type="button" class="btn btn-sm" id="cfgRocmFree" onclick="freeRocmSession()" disabled>释放缓存</button>
+        </div>
+      </div>`);
+  }
+  const durMode = state.swap?.durMode || 'preview_5s';
+  get('bSwapStartWrap')?.classList?.toggle('hidden', durMode !== 'preview_5s');
+  get('pSwapStartWrap')?.classList?.toggle('hidden', durMode !== 'preview_5s');
+}
+
+export function renderRocmSession(session) {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const el = document.getElementById('cfgRocmStats');
+  const free = document.getElementById('cfgRocmFree');
+  if (!el || !free) return;
+  const last = session?.last || {};
+  const gib = bytes => (Number(bytes || 0) / 1073741824).toFixed(2);
+  el.textContent = !session?.running ? '当前无常驻进程' : session.busy ? '正在生成' :
+    `PID ${session.pid} · DiT ${gib(last.dit_vram_bytes)} GiB · RAM ${gib(last.host_resident_bytes)} GiB`;
+  free.disabled = !session?.running || !!session.busy;
+}
+
+export async function freeRocmSession() {
+  try {
+    const api = (typeof globalThis !== 'undefined' && (globalThis.apiJson || globalThis.callApiJson)) || null;
+    if (typeof api !== 'function') return;
+    const session = await api('/api/rocm/session/free', { method: 'POST' });
+    if (globalThis.appStatus?.env) globalThis.appStatus.env.rocm_session = session;
+    renderRocmSession(session);
+  } catch (err) {
+    if (typeof globalThis.toast === 'function') globalThis.toast(err?.message || String(err));
+  }
+}
+
 export const DEPRECATED_UI_ALIASES = {
   root: {
     expert_override: 'expertOverride',
@@ -377,6 +1009,7 @@ export const DEPRECATED_UI_ALIASES = {
     blur_mode: 'blurMode',
     duration_mode: 'durMode',
     start_sec: 'startSec',
+    attn_quant: 'attnQuant',
     lora_strength: 'loraStr',
     spark_reblock_reuse: 'sparkReblockReuse',
     upscale_mode: 'upscaleMode',
@@ -860,6 +1493,45 @@ export function resetWorkspacePrefs() {
 }
 
 Object.assign(globalThis, {
+  rocmImageEngine,
+  rocmCanvas,
+  rocmT2V,
+  rocmVideoGuide,
+  rocmSwapAllowedAttention,
+  ROCM_SWAP_ENGINE_ORDER,
+  ROCM_SWAP_ENGINE_LABELS,
+  ROCM_SWAP_ENGINE_CKPTS,
+  rocmSwapDeclaredEngines,
+  rocmSwapReadyEngines,
+  rocmSwapEngineMissing,
+  rocmSwapEngineReason,
+  rocmSwapActive,
+  setRocmSwapModeClass,
+  syncRocmSwapAttention,
+  syncSwapAttn,
+  setRocmSwapControls,
+  rocmVideoHint,
+  syncRocmVideoAttention,
+  rocmAcceleration,
+  rocmCache,
+  rocmAdapter,
+  rocmRouteKey,
+  rocmGfx11,
+  rocmPika,
+  rocmTurboFields,
+  selectRocmAcceleration,
+  tuneRocmAcceleration,
+  syncRocmAcceleration,
+  rocmSamplingParams,
+  restoreRocmAcceleration,
+  setRocmVideoControls,
+  rocmImageFormats,
+  imageReferenceLimit,
+  rocmImageModels,
+  swapExtraRefLimit,
+  ensureRocmDom,
+  renderRocmSession,
+  freeRocmSession,
   _pickCtrlVals,
   captureWorkspacePrefs,
   saveWorkspacePrefs,

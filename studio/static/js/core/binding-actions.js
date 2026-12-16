@@ -8,6 +8,8 @@ import {
   VIDEO_SIZES,
   IMAGE_SIZES,
   HW_DOCK_STORAGE_KEY,
+  ensureRocmDom,
+  renderRocmSession,
 } from './store-schema.js';
 
 export function esc(s) {
@@ -159,6 +161,9 @@ export function dispatchAction(name, el, event) {
 
 let _delegationBound = false;
 export function initActionDelegation() {
+  if (typeof ensureRocmDom === 'function') {
+    try { ensureRocmDom(); } catch {}
+  }
   if (_delegationBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
   _delegationBound = true;
   document.addEventListener('click', (e) => {
@@ -410,6 +415,10 @@ export async function refreshHw() {
     if (typeof fetchJson !== 'function') return;
     const d = await fetchJson('/api/hw');
     if (!d || d.ok === false) return;
+    if (globalThis.appStatus?.env && d.rocm_session) {
+      globalThis.appStatus.env.rocm_session = d.rocm_session;
+      if (typeof renderRocmSession === 'function') renderRocmSession(d.rocm_session);
+    }
     const g = d.gpu || {};
     const gpuEl = document.getElementById('hwGpu');
     const vramEl = document.getElementById('hwVram');
@@ -427,9 +436,18 @@ export async function refreshHw() {
       }
       return pct;
     };
-    const gpuPct = setBar('hwGpuBar', g.ok ? Number(g.util || 0) : 0);
+    const isAmdHw = g.vendor === 'amd' || g.backend === 'rocm';
+    const valid = v => g.ok && v != null && Number.isFinite(Number(v)) && Number(v) >= 0;
+    const hasUtil = valid(g.util);
+    const gpuPct = setBar('hwGpuBar', isAmdHw ? (hasUtil ? Number(g.util) : 0) : (g.ok ? Number(g.util || 0) : 0));
     if (gpuEl) {
-      if (g.ok) {
+      if (isAmdHw) {
+        const parts = [hasUtil ? `${Math.round(gpuPct)}%` : '--'];
+        if (valid(g.temp)) parts.push(`${Math.round(Number(g.temp))}°C`);
+        if (valid(g.power)) parts.push(`${Math.round(Number(g.power))}W`);
+        gpuEl.textContent = parts.join(' · ');
+        gpuEl.title = g.name || String(g.device ?? '');
+      } else if (g.ok) {
         const parts = [`${Math.round(Number(g.util || 0))}%`];
         if (g.temp != null) parts.push(`${Math.round(Number(g.temp))}°C`);
         if (g.power != null) parts.push(`${Math.round(Number(g.power))}W`);
@@ -439,16 +457,26 @@ export async function refreshHw() {
         gpuEl.textContent = 'N/A';
       }
     }
-    if (miniEl) miniEl.textContent = g.ok ? `${Math.round(gpuPct)}%` : '--';
-    const vramPctRaw = (g.ok && Number(g.mem_total_gb || 0) > 0)
-      ? (Number(g.mem_used_gb || 0) * 100 / Number(g.mem_total_gb))
-      : 0;
-    const vramPct = setBar('hwVramBar', vramPctRaw);
+    if (miniEl) miniEl.textContent = isAmdHw ? (hasUtil ? `${Math.round(gpuPct)}%` : '--') : (g.ok ? `${Math.round(gpuPct)}%` : '--');
+    const hasTotal = valid(g.mem_total_gb) && Number(g.mem_total_gb) > 0;
+    const hasUsed = valid(g.mem_used_gb);
+    const vramPct = isAmdHw
+      ? setBar('hwVramBar', hasTotal && hasUsed ? g.mem_used_gb * 100 / g.mem_total_gb : 0)
+      : setBar('hwVramBar', (g.ok && Number(g.mem_total_gb || 0) > 0) ? (Number(g.mem_used_gb || 0) * 100 / Number(g.mem_total_gb)) : 0);
     if (vramEl) {
-      vramEl.textContent = g.ok && g.mem_total_gb
-        ? `${Number(g.mem_used_gb || 0).toFixed(1)}/${Number(g.mem_total_gb).toFixed(1)}G`
-        : '--';
+      if (isAmdHw) {
+        const used = hasUsed ? Number(g.mem_used_gb).toFixed(1) : '--';
+        vramEl.textContent = hasTotal ? `${used}/${Number(g.mem_total_gb).toFixed(1)}G` : '--';
+      } else {
+        vramEl.textContent = g.ok && g.mem_total_gb
+          ? `${Number(g.mem_used_gb || 0).toFixed(1)}/${Number(g.mem_total_gb).toFixed(1)}G`
+          : '--';
+      }
     }
+    const sharedRow = document.getElementById('hwSharedRow');
+    const sharedEl = document.getElementById('hwShared');
+    if (sharedRow) sharedRow.hidden = !isAmdHw;
+    if (sharedEl) sharedEl.textContent = isAmdHw ? (valid(g.mem_shared_gb) ? `${Number(g.mem_shared_gb).toFixed(2)}G` : '--') : '--';
     const cpuVal = (d.cpu && d.cpu.pct != null) ? Number(d.cpu.pct) : 0;
     setBar('hwCpuBar', cpuVal);
     if (cpuEl) {
