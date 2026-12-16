@@ -92,6 +92,7 @@ from studio.model_registry import resolve_model_cli_spec, scan_models_directory
 from studio import rocm_session
 from studio.compilers.rocm_pipelines import (
     _compile_rocm_swap,
+    _compile_rocm_upscale,
     _compile_rocm_video,
     _rocm_image_dits,
 )
@@ -3218,6 +3219,9 @@ def compile_upscale_plan(
     is_preview: bool = False,
 ) -> dict[str, Any]:
     """Builds validated standalone `--upscaler` CLI plan (RelayVSR / SeedVR2) without `--checkpoint` or `--prompt`."""
+    if doc.get("backend") == "rocm":
+        compile_fn = app_attr("_compile_rocm_upscale", _compile_rocm_upscale)
+        return compile_fn(req, cfg, doc, out_path_str=out_path_str, is_preview=is_preview)
     ctx = _build_compiler_context(cfg, doc, req, gpu_limit_zero_passthrough=True)
     models_dir = ctx.models_dir
     up_extra_roots = ctx.extra_roots

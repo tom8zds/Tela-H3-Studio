@@ -54,6 +54,7 @@ from studio.compilers.rocm_pipelines import (
     _rocm_swap_max_output_frames,
     _rocm_swap_timing,
     _rocm_video_env,
+    _rocm_workflow_supported,
     _rocm_video_frames,
 )
 from studio import rocm_session
@@ -2120,12 +2121,16 @@ def _enqueue_render_batch(
     app_attr("enforce_task_integrity_or_raise", enforce_task_integrity_or_raise)("task")
     spec = TASK_REGISTRY[kind]
     worker_fn = app_attr(spec.worker.__name__, spec.worker)
-    if source != "webui" and doc.get("backend") == "rocm" and kind != "image" and not (doc.get("capabilities") or {}).get(kind):
-        if kind == "swap":
-            raise HTTPException(status_code=400, detail="当前 ROCm 引擎不支持视频换人工作流（需要 Viggle Remake Swap / remake-swap）。")
-        raise HTTPException(status_code=400, detail=f"当前 ROCm 引擎不支持 {kind} 工作流。")
+    if source != "webui" and doc.get("backend") == "rocm" and kind != "image":
+        caps_doc = doc.get("capabilities") or {}
+        if not _rocm_workflow_supported(caps_doc, kind):
+            if kind == "swap":
+                raise HTTPException(status_code=400, detail="当前 ROCm 引擎不支持视频换人工作流（需要 Viggle Remake Swap / remake-swap）。")
+            if kind == "upscale":
+                raise HTTPException(status_code=400, detail="当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 独立超分能力）。")
+            raise HTTPException(status_code=400, detail=f"当前 ROCm 引擎不支持 {kind} 工作流。")
     preview_plan: dict[str, Any] | None = None
-    if source == "webui" or (kind in ("video", "swap") and doc.get("backend") == "rocm"):
+    if source == "webui" or (kind in ("video", "swap", "upscale") and doc.get("backend") == "rocm"):
         preview_fn = app_attr("_preview_render_plan", _preview_render_plan)
         preview_plan = preview_fn(PreviewCmdReq(task=kind, params=req.model_dump()), cfg, doc)
         readiness = preview_plan["readiness"]

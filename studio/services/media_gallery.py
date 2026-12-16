@@ -40,7 +40,7 @@ from studio.compilers.pipelines import (
     compile_upscale_plan,
     compile_video_plan,
 )
-from studio.compilers.rocm_pipelines import _rocm_image_status
+from studio.compilers.rocm_pipelines import _rocm_image_status, _rocm_workflow_supported
 from studio import rocm_memory
 from studio.compilers.solver_guards import _add_conflict, _plan_readiness, compute_vram_budget_presets
 from studio.compilers.specs_features import _compute_pipeline_stage_sizes
@@ -400,9 +400,11 @@ def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str,
     raw = dict(req.params or {})
     task_kind = (req.task or "video").strip().lower()
     if doc.get("backend") == "rocm" and task_kind in ("video", "swap", "upscale"):
-        if not (doc.get("capabilities") or {}).get(task_kind):
+        if not _rocm_workflow_supported(doc.get("capabilities") or {}, task_kind):
             if task_kind == "swap":
                 detail = "当前 ROCm 引擎不支持视频换人工作流（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。"
+            elif task_kind == "upscale":
+                detail = "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 独立超分能力）；CUDA 版超分不受影响。"
             else:
                 detail = f"当前 ROCm 引擎不支持 {task_kind} 工作流。"
             conflicts = []
@@ -1297,6 +1299,8 @@ def get_studio_status() -> dict[str, Any]:
         if not ffmpeg_path or not ffprobe_path:
             scan["ready_for_video"] = False
             scan["ready_for_swap"] = False
+            scan["ready_for_upscale"] = False
+            scan["rocm_upscale_ready_scales"] = []
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):
@@ -1307,6 +1311,8 @@ def get_studio_status() -> dict[str, Any]:
             scan["ready_for_image"] = False
             scan["ready_for_video"] = False
             scan["ready_for_swap"] = False
+            scan["ready_for_upscale"] = False
+            scan["rocm_upscale_ready_scales"] = []
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):
