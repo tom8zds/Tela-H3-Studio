@@ -99,8 +99,46 @@ if argv[:1] == ["remake-swap"]:
     chunk = int(os.environ.get("HUD_LOOP_CHUNK_SIZE", "0"))
     crlf = os.environ.get("HUD_LOOP_CRLF", "0") == "1"
     if scen in ("new", "new_crlf", "failure"):
-        emit(sys.stderr, mode="new", delay_ms=delay, pause_between_events=True,
-             steps=6, rows=12, cols=6, crlf=(crlf or scen == "new_crlf"), chunk_size=chunk)
+        if preview_val == "off" and scen in ("new", "new_crlf"):
+            # `--preview off` disables the ANSI HUD; the engine still writes
+            # ordinary line-oriented Step progress (no cursor/preview bytes).
+            for step in range(1, 7):
+                if delay:
+                    time.sleep(delay / 1000.0)
+                elapsed = step * 1.0
+                remaining = (6 - step) * 1.0
+                sys.stderr.write(
+                    f"  Step {step}/6   sigma 0.9905   {elapsed:.2f}s   "
+                    f"{step / elapsed:.2f} steps/s   ETA {remaining:.1f}s\n"
+                )
+                sys.stderr.flush()
+        else:
+            emit(sys.stderr, mode="new", delay_ms=delay, pause_between_events=True,
+                 steps=6, rows=12, cols=6, crlf=(crlf or scen == "new_crlf"), chunk_size=chunk)
+    elif scen in ("rust", "rust_crlf", "rust_chunk", "rust_failure"):
+        fixture = os.environ.get("HUD_LOOP_RUST_FIXTURE", "")
+        if not fixture or not Path(fixture).is_file():
+            sys.stderr.write("fake tela: rust fixture missing\n")
+            sys.stderr.flush()
+            raise SystemExit(2)
+        if preview_val == "off":
+            for step in range(1, 7):
+                if delay:
+                    time.sleep(delay / 1000.0)
+                elapsed = step * 1.0
+                remaining = (6 - step) * 1.0
+                sys.stderr.write(
+                    f"  Step {step}/6   sigma 0.9905   {elapsed:.2f}s   "
+                    f"{step / elapsed:.2f} steps/s   ETA {remaining:.1f}s\n"
+                )
+                sys.stderr.flush()
+        else:
+            from tools.replay_tela_hud import emit_rust_fixture
+            emit_rust_fixture(
+                sys.stderr, fixture, delay_ms=delay,
+                crlf=(crlf or scen == "rust_crlf"),
+                chunk_size=(chunk or (29 if scen == "rust_chunk" else 0)),
+            )
     elif scen == "legacy":
         emit(sys.stdout, mode="legacy", delay_ms=delay, pause_between_events=True)
     elif scen == "legacy_wrapped":
@@ -109,7 +147,7 @@ if argv[:1] == ["remake-swap"]:
         sys.stderr.write("fake tela: unknown scenario " + scen + "\n")
         sys.stderr.flush()
         raise SystemExit(2)
-    if scen == "failure":
+    if scen in ("failure", "rust_failure"):
         sys.stderr.write("fake tela: render failed after HUD\n")
         sys.stderr.flush()
         raise SystemExit(1)
@@ -177,12 +215,15 @@ print(json.dumps({"streams": streams, "format": {"duration": str(meta.get("durat
 
 class LoopbackHarness:
     def __init__(self, engine: str = "new", delay_ms: int = 160, crlf: bool = False,
-                 chunk_size: int = 0, scenario: str = "new"):
+                 chunk_size: int = 0, scenario: str = "new", rust_fixture: str = "",
+                 preview_mode: str = "auto"):
         self.engine = engine
         self.delay_ms = delay_ms
         self.crlf = crlf
         self.chunk_size = chunk_size
         self.scenario = scenario
+        self.rust_fixture = rust_fixture
+        self.preview_mode = preview_mode
         self._stack = contextlib.ExitStack()
         self.server = None
 
@@ -260,7 +301,7 @@ class LoopbackHarness:
         self.cfg_file = self.root / "studio_config.json"
         self.cfg_file.write_text(json.dumps({
             "models_dir": str(self.models_dir), "comfyui_fallback": False, "gpu_device": 0,
-            "auto_check_update": False, "llm_auto_analyze": False, "preview_mode": "auto",
+            "auto_check_update": False, "llm_auto_analyze": False, "preview_mode": self.preview_mode,
         }), encoding="utf-8")
         self.capture = self.root / "tela_capture.json"
         self.scenario_file = self.root / "scenario.txt"
@@ -309,6 +350,7 @@ class LoopbackHarness:
             "HUD_LOOP_DELAY_MS": str(self.delay_ms),
             "HUD_LOOP_CHUNK_SIZE": str(self.chunk_size),
             "HUD_LOOP_CRLF": "1" if self.crlf else "0",
+            "HUD_LOOP_RUST_FIXTURE": self.rust_fixture or os.environ.get("HUD_RUST_FIXTURE", ""),
         }))
         old_route.app.directory = str(self.out_dir)
         old_route.app.all_directories = [str(self.out_dir)]
@@ -348,6 +390,7 @@ class LoopbackHarness:
             "scenario_file": str(self.scenario_file),
             "root": str(self.root),
             "delay_ms": self.delay_ms,
+            "preview_mode": self.preview_mode,
         }
         print(json.dumps(info), flush=True)
         return info
@@ -379,9 +422,13 @@ def main(argv=None) -> int:
     ap.add_argument("--delay-ms", type=int, default=160)
     ap.add_argument("--crlf", action="store_true")
     ap.add_argument("--chunk-size", type=int, default=0)
+    ap.add_argument("--rust-fixture", default="")
+    ap.add_argument("--preview-mode", choices=("auto", "linear", "taeh3_12", "taeh3_24", "off"),
+                    default="auto")
     args = ap.parse_args(argv)
     harness = LoopbackHarness(engine=args.engine, delay_ms=args.delay_ms,
-                              crlf=args.crlf, chunk_size=args.chunk_size, scenario=args.scenario)
+                              crlf=args.crlf, chunk_size=args.chunk_size, scenario=args.scenario,
+                              rust_fixture=args.rust_fixture, preview_mode=args.preview_mode)
     stop_event = threading.Event()
 
     def _handle(signum, frame):

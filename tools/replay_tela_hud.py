@@ -17,8 +17,10 @@ Examples (pipe into a Rust parser/PTY harness):
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
+from pathlib import Path
 from typing import Iterable, Iterator
 
 RESET = "\x1b[0m"
@@ -247,6 +249,41 @@ def stream_text(mode: str = "new", **kwargs) -> str:
     return "".join(text for _, text in iter_events(mode=mode, **kwargs))
 
 
+def read_rust_fixture(path: str | Path) -> str:
+    """Read the Rust HudCore ANSI fixture without newline translation."""
+    return Path(path).read_bytes().decode("utf-8")
+
+
+def split_rust_fixture(text: str) -> list[str]:
+    """Split a recorded Rust HUD stream before each full-frame redraw prefix."""
+    return [part for part in re.split(r"(?=\x1b\[\d+A\r)", text) if part]
+
+
+def emit_rust_fixture(
+    stream,
+    fixture_path: str | Path,
+    *,
+    delay_ms: int = 0,
+    crlf: bool = False,
+    chunk_size: int = 0,
+) -> None:
+    """Replay the recorded Rust HUD bytes frame-by-frame (optionally CRLF/chunked)."""
+    text = read_rust_fixture(fixture_path)
+    if crlf:
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    delay = max(0, int(delay_ms)) / 1000.0
+    for index, chunk in enumerate(split_rust_fixture(text)):
+        if index and delay:
+            time.sleep(delay)
+        if chunk_size and chunk_size > 0:
+            for i in range(0, len(chunk), chunk_size):
+                stream.write(chunk[i:i + chunk_size])
+                stream.flush()
+        else:
+            stream.write(chunk)
+            stream.flush()
+
+
 def write_chunks(stream, chunks: Iterable[str], *, delay_ms: int = 0, chunk_size: int = 0, flush=None) -> None:
     """Write stream pieces; split into arbitrary char chunks for partial-packet tests."""
     flush = flush or getattr(stream, "flush", lambda: None)
@@ -301,7 +338,8 @@ def emit(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Replay synthetic Tela HUD / legacy swap progress streams")
-    parser.add_argument("--mode", choices=("new", "legacy"), default="new")
+    parser.add_argument("--mode", choices=("new", "legacy", "rust"), default="new")
+    parser.add_argument("--fixture", default="", help="Rust fixture path for --mode rust")
     parser.add_argument("--crlf", action="store_true")
     parser.add_argument("--chunk-size", type=int, default=0)
     parser.add_argument("--delay-ms", type=int, default=0)
@@ -316,6 +354,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     stream = (open(args.out, "w", encoding="utf-8", newline="") if args.out
               else (sys.stderr if args.to_stderr else sys.stdout))
+    if args.mode == "rust":
+        if not args.fixture:
+            parser.error("--mode rust requires --fixture")
+        try:
+            emit_rust_fixture(stream, args.fixture, delay_ms=args.delay_ms,
+                              crlf=args.crlf, chunk_size=args.chunk_size)
+        finally:
+            if args.out:
+                stream.close()
+        return 1 if args.fail else 0
     try:
         emit(stream, mode=args.mode, crlf=args.crlf, chunk_size=args.chunk_size,
              delay_ms=args.delay_ms, pause_ms=args.pause_ms, rows=args.rows, cols=args.cols,
