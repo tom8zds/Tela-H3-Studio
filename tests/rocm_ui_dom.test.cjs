@@ -1313,4 +1313,75 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+  test('ROCm model manager downloads video and RelayVSR when dit_quant is empty', async () => {
+    const status = rocmStatus({ caps: { dit_quant: [] } });
+    status.models.catalog = fullModelCatalog();
+    const h = await startHarness(status);
+    try {
+      const clickLog = [];
+      const ack = await h.click('#btnAckOfficialNotice');
+      clickLog.push({ action: 'click', target: '#btnAckOfficialNotice', text: ack.text });
+      await h.eval('new Promise(r => setTimeout(r, 80))');
+      const open = await h.click('.topbar .top-r button.btn[onclick="openModal(\'modelsModal\')"]');
+      clickLog.push({ action: 'click', target: 'topbar 模型管家', text: open.text });
+      await h.eval('new Promise(r => setTimeout(r, 120))');
+      const initial = await h.eval(`(() => ({
+        precLabels: [...document.querySelectorAll('#mgrPrecSeg .seg-item')].map(b => b.textContent),
+        mgrPrec: store.mgrPrec,
+        downloadDisabled: document.getElementById('mgrDlBtn').disabled,
+        selected: [...store.mgrPkgs],
+      }))()`);
+      assert.deepEqual(initial.precLabels, ['W4A8 4bit (本地推荐)', 'INT8 ConvRot']);
+      assert.equal(initial.mgrPrec, 'w4a8');
+      assert.equal(initial.downloadDisabled, false);
+      assert.deepEqual(initial.selected, ['swap']);
+
+      // Real click: select video only, then run the one-click bundle.
+      const videoOn = await h.click('#mgrPkgGrid .pkg[data-pkg="video"]');
+      clickLog.push({ action: 'click', target: 'pkg[video] on', text: videoOn.text });
+      const swapOff = await h.click('#mgrPkgGrid .pkg[data-pkg="swap"]');
+      clickLog.push({ action: 'click', target: 'pkg[swap] off', text: swapOff.text });
+      const videoState = await h.eval(`({ selected: [...store.mgrPkgs], disabled: document.getElementById('mgrDlBtn').disabled, count: document.getElementById('mgrDlCount').textContent })`);
+      assert.deepEqual(videoState.selected, ['video']);
+      assert.equal(videoState.disabled, false);
+      const dlVideo = await h.click('#mgrDlBtn');
+      clickLog.push({ action: 'click', target: '#mgrDlBtn', text: dlVideo.text });
+      await h.eval('new Promise(r => setTimeout(r, 150))');
+      let bundleReqs = h.state.requests.filter(r => r.path === '/api/download-bundle' && r.method === 'POST');
+      assert.equal(bundleReqs.length, 1);
+      assert.deepEqual(bundleReqs[0].body, {
+        path: '/mock/models', precision: 'w4a8', playstyles: ['video'], download_source: 'auto',
+      });
+
+      // Real click: reopen, select RelayVSR x2 only and the INT8 precision.
+      await h.eval(`openModal('modelsModal')`);
+      await h.eval('new Promise(r => setTimeout(r, 120))');
+      const relayOn = await h.click('#mgrPkgGrid .pkg[data-pkg="upscale_relayvsr"]');
+      clickLog.push({ action: 'click', target: 'pkg[upscale_relayvsr] on', text: relayOn.text });
+      const videoOff = await h.click('#mgrPkgGrid .pkg[data-pkg="video"]');
+      clickLog.push({ action: 'click', target: 'pkg[video] off', text: videoOff.text });
+      const int8 = await h.click('#mgrPrecSeg .seg-item', 1);
+      clickLog.push({ action: 'click', target: 'precision INT8', text: int8.text });
+      const relayState = await h.eval(`({ selected: [...store.mgrPkgs], mgrPrec: store.mgrPrec, disabled: document.getElementById('mgrDlBtn').disabled, active: [...document.querySelectorAll('#mgrPrecSeg .seg-item.active')].map(b => b.textContent) })`);
+      assert.deepEqual(relayState.selected, ['upscale_relayvsr']);
+      assert.equal(relayState.mgrPrec, 'int8');
+      assert.equal(relayState.disabled, false);
+      assert.deepEqual(relayState.active, ['INT8 ConvRot']);
+      const dlRelay = await h.click('#mgrDlBtn');
+      clickLog.push({ action: 'click', target: '#mgrDlBtn', text: dlRelay.text });
+      await h.eval('new Promise(r => setTimeout(r, 150))');
+      bundleReqs = h.state.requests.filter(r => r.path === '/api/download-bundle' && r.method === 'POST');
+      assert.equal(bundleReqs.length, 2);
+      assert.deepEqual(bundleReqs[1].body, {
+        path: '/mock/models', precision: 'int8', playstyles: ['upscale_relayvsr'], download_source: 'auto',
+      });
+
+      // Inference-facing formats/models stay gated by the empty advertisement.
+      const inference = await h.eval(`({ formats: rocmImageFormats(), models: rocmImageModels().length })`);
+      assert.deepEqual(inference, { formats: [], models: 0 });
+      console.log('ROCm empty dit_quant click log:', JSON.stringify({ clicks: clickLog, bundle_requests: bundleReqs.map(r => r.body) }));
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }

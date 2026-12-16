@@ -10,6 +10,7 @@ from studio.catalog.definitions import (
     NON_H3_MODEL_KEYWORDS,
     ROCM_SWAP_CHECKPOINT,
     build_bundle_model_ids,
+    rocm_download_precisions,
 )
 from studio.catalog.headers import (
     inspect_controlnet_header,
@@ -36,6 +37,7 @@ __all__ = [
     "NON_H3_MODEL_KEYWORDS",
     "ROCM_SWAP_CHECKPOINT",
     "build_bundle_model_ids",
+    "rocm_download_precisions",
     "flatten_subfolders_with_hardlinks",
     "inspect_controlnet_header",
     "inspect_dial_header",

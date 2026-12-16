@@ -774,6 +774,22 @@ export function rocmImageFormats() {
   const supported = _rocmAppStatus()?.env?.doctor?.capabilities?.dit_quant ?? ['w4a8', 'int8'];
   return ['w4a8', 'int8'].filter(q => supported.includes(q));
 }
+export function rocmDownloadFormats() {
+  // Download-layer precision follows the actual ROCm catalog weights; inference
+  // keeps using the engine's capabilities.dit_quant advertisement.
+  const catalog = _rocmAppStatus()?.models?.catalog;
+  const declared = new Set();
+  let hasPrecision = false;
+  for (const item of Array.isArray(catalog) ? catalog : []) {
+    if (!item || (item.id !== 'dit_image_w4a8' && item.id !== 'dit_image_int8')) continue;
+    const precision = String(item.precision || '').trim().toLowerCase();
+    if (!precision) continue;
+    hasPrecision = true;
+    if (precision === 'w4a8' || precision === 'int8') declared.add(precision);
+  }
+  if (!hasPrecision) return ['w4a8', 'int8'];
+  return ['w4a8', 'int8'].filter(q => declared.has(q));
+}
 export function imageReferenceLimit() {
   return rocmImageEngine() ? 4 : 9;
 }
@@ -1598,6 +1614,7 @@ Object.assign(globalThis, {
   restoreRocmAcceleration,
   setRocmVideoControls,
   rocmImageFormats,
+  rocmDownloadFormats,
   imageReferenceLimit,
   rocmImageModels,
   swapExtraRefLimit,

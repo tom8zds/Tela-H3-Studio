@@ -1544,6 +1544,13 @@ test('ROCm model manager restores the complete v0.5.3 catalog and download entry
   assert.equal(bundleCall.body.download_source,'auto');
   const singleCall=calls.find(c=>c.url==='/api/download-models');
   assert.deepEqual(singleCall.body,{model_ids:['dit_viggle_remake_edit_int4'],download_source:'auto'});
+  // Empty inference advertisement no longer hides download precision/options.
+  vm.runInContext(`appStatus.env.doctor.capabilities.dit_quant=[]; mgrPkgs=new Set(['video']); mgrPrec='int4'; renderModelManager();`,f.context);
+  assert.equal(vm.runInContext('rocmImageFormats().length',f.context),0);
+  assert.match(forms.get('mgrPrecSeg').innerHTML,/W4A8/);
+  assert.match(forms.get('mgrPrecSeg').innerHTML,/INT8 ConvRot/);
+  assert.equal(vm.runInContext('mgrPrec',f.context),'w4a8');
+  assert.equal(forms.get('mgrDlBtn').disabled,false);
 });
 
 test('ROCm canvas uses H3 Image and isolates restored FaceFix and color match settings',async()=>{

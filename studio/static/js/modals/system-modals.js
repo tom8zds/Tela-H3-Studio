@@ -10,6 +10,7 @@ import {
   MODEL_DOWNLOAD_SOURCE_NAMES,
   rocmImageEngine,
   rocmImageFormats,
+  rocmDownloadFormats,
   ensureRocmDom,
   renderRocmSession,
   freeRocmSession,
@@ -337,7 +338,7 @@ export function renderModelManager() {
 
   // Precision options: ROCm ships local int8_convrot / w4a8; 50-series gets NVFP4/INT4/INT8; 30/40-series gets INT4/INT8.
   const rocm = rocmImageEngine();
-  const opts = rocm ? rocmImageFormats() : (doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []));
+  const opts = rocm ? rocmDownloadFormats() : (doc.is_blackwell ? ['nvfp4', 'int4', 'int8'] : (doc.cc_supported ? ['int4', 'int8'] : []));
   if (opts.length && !opts.includes(store.mgrPrec)) store.mgrPrec = opts[0];
 
   const hwBox = document.getElementById('mgrHwBox');

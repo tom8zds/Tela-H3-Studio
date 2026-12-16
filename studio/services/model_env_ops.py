@@ -90,6 +90,7 @@ from studio.model_registry import (
     MODEL_CATALOG,
     _read_safetensors_header,
     build_bundle_model_ids,
+    rocm_download_precisions,
     inspect_controlnet_header,
     inspect_dial_header,
     inspect_latent_upscaler_header,
@@ -2033,10 +2034,19 @@ def start_download_bundle_service(req: DownloadBundleReq) -> dict[str, Any]:
     prec = req.precision
     rocm = doc.get("backend") == "rocm"
     if rocm:
-        formats_fn = app_attr("_rocm_image_formats", _rocm_image_formats)
-        formats = formats_fn(doc.get("capabilities") or {})
+        # Resolve download precision from the catalog weights, not inference
+        # capabilities.dit_quant: downloads stay usable even when the engine
+        # advertises no image inference precision.
+        formats = rocm_download_precisions(app_attr("MODEL_CATALOG", MODEL_CATALOG))
         if prec == "auto":
-            prec = doc.get("recommended_precision") if doc.get("recommended_precision") in formats else (formats[0] if formats else "")
+            rec = doc.get("recommended_precision")
+            if rec in formats:
+                prec = rec
+            else:
+                advertised = app_attr("_rocm_image_formats", _rocm_image_formats)(
+                    doc.get("capabilities") or {})
+                prec = next((q for q in advertised if q in formats),
+                            formats[0] if formats else "")
         if prec not in formats:
             raise HTTPException(status_code=400, detail="ROCm 精度仅支持 W4A8 或 INT8")
     elif prec == "auto":

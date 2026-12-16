@@ -287,6 +287,86 @@ class RocmImageTests(unittest.TestCase):
             ])
             self.assertEqual(res['local_model_ids'], ['dit_image_int8'])
 
+    def test_rocm_downloads_resolve_catalog_precision_without_inference_advertisement(self):
+        doc = dict(self.doc, backend='rocm', recommended_precision='auto',
+                   capabilities={'inpaint': True, 'dit_quant': []})
+        scan = {'catalog': []}
+        started = []
+
+        def fake_start(kind, title, fn, *args):
+            started.append(args)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(studio, 'load_config', return_value={'models_dir': tmp, 'model_download_source': 'auto'}), \
+             patch.object(studio, 'save_config'), \
+             patch.object(studio, 'set_persistent_env_models'), \
+             patch.object(studio, 'run_tela_doctor', return_value=doc), \
+             patch.object(studio, 'scan_models_directory', return_value=scan), \
+             patch.object(studio.TASKS, 'start_task', side_effect=fake_start):
+            core = ['qwen3vl_int8', 'video_vae_int8', 'audio_vae_fp32', 'image_vae_2d']
+            video_tail = ['dit_fl2va_int4', 'lora_lightx2v_fl2va_8step']
+            video = studio.api_download_bundle(studio.DownloadBundleReq(
+                path=tmp, precision='auto', playstyles=['video']))
+            self.assertEqual(video['precision'], 'w4a8')
+            self.assertEqual(video['model_ids'], core + video_tail)
+            self.assertEqual(started[-1][0], core + video_tail)
+            relay = studio.api_download_bundle(studio.DownloadBundleReq(
+                path=tmp, precision='int8', playstyles=['upscale_relayvsr']))
+            self.assertEqual(relay['precision'], 'int8')
+            self.assertEqual(relay['model_ids'], ['relayvsr_x2_dit', 'relayvsr_x2_vae'])
+            self.assertEqual(started[-1][0], ['relayvsr_x2_dit', 'relayvsr_x2_vae'])
+            for prec in ('w4a8', 'int8'):
+                res = studio.api_download_bundle(studio.DownloadBundleReq(
+                    path=tmp, precision=prec, playstyles=['video']))
+                self.assertEqual(res['precision'], prec)
+                self.assertEqual(res['model_ids'], core + video_tail)
+            for advertised, prec in (('w4a8', 'int8'), ('int8', 'w4a8')):
+                doc['capabilities'] = {'inpaint': True, 'dit_quant': [advertised]}
+                res = studio.api_download_bundle(studio.DownloadBundleReq(
+                    path=tmp, precision=prec, playstyles=['upscale_relayvsr']))
+                self.assertEqual(res['precision'], prec)
+                self.assertEqual(res['model_ids'], ['relayvsr_x2_dit', 'relayvsr_x2_vae'])
+            doc['capabilities'] = {'inpaint': True, 'dit_quant': []}
+            doc['recommended_precision'] = 'int8'
+            auto_int8 = studio.api_download_bundle(studio.DownloadBundleReq(
+                path=tmp, precision='auto', playstyles=['upscale_relayvsr']))
+            self.assertEqual(auto_int8['precision'], 'int8')
+            doc['recommended_precision'] = 'auto'
+            with self.assertRaises(studio.HTTPException) as ctx:
+                studio.api_download_bundle(studio.DownloadBundleReq(
+                    path=tmp, precision='int4', playstyles=['video']))
+            self.assertEqual(ctx.exception.status_code, 400)
+            with self.assertRaises(studio.HTTPException) as ctx_nv:
+                studio.api_download_bundle(studio.DownloadBundleReq(
+                    path=tmp, precision='nvfp4', playstyles=['upscale_relayvsr']))
+            self.assertEqual(ctx_nv.exception.status_code, 400)
+
+            # No-source local ROCm image weights still require local association.
+            installed = {'catalog': [
+                {'id': mid, 'installed': True}
+                for mid in core + ['dit_ref2va_int4', 'lora_pika_ref2va_6step']
+            ]}
+            with patch.object(studio, 'scan_models_directory', return_value=installed):
+                with self.assertRaises(studio.HTTPException) as ctx_local:
+                    studio.api_download_bundle(studio.DownloadBundleReq(
+                        path=tmp, precision='w4a8', playstyles=['swap', 'image']))
+            self.assertEqual(ctx_local.exception.status_code, 400)
+            self.assertIn('请关联本地 ROCm H3 Image 底座目录', str(ctx_local.exception.detail))
+            with self.assertRaises(studio.HTTPException):
+                studio.api_download_models(studio.DownloadReq(model_ids=['dit_image_w4a8']))
+
+            # Inference gating still follows capabilities.dit_quant.
+            self.assertEqual(studio._rocm_image_formats({'dit_quant': []}), [])
+            self.assertEqual(studio._rocm_image_dits(
+                {'available_dit': [
+                    {'role': 'image', 'precision': 'w4a8', 'compatible': True},
+                    {'role': 'image', 'precision': 'int8', 'compatible': True},
+                ]}, {'dit_quant': []}), [])
+            scan_inf = dict(self.scan)
+            scan_inf['catalog'] = []
+            studio._rocm_image_status(scan_inf, {'image': True, 'dit_quant': []})
+            self.assertFalse(scan_inf['ready_for_image'])
+
     def test_rocm_bundle_keeps_local_image_association_and_rejects_local_only_queue(self):
         doc = dict(self.doc, backend='rocm', recommended_precision='w4a8',
                    capabilities={'inpaint': True, 'dit_quant': ['w4a8', 'int8']})

@@ -803,6 +803,32 @@ LEGAL_TELA_LORA_SUFFIXES = (
     ".alpha",
 )
 
+ROCM_DOWNLOAD_IMAGE_PRECISIONS = ("w4a8", "int8")
+ROCM_LOCAL_IMAGE_DIT_IDS = ("dit_image_w4a8", "dit_image_int8")
+
+
+def rocm_download_precisions(catalog: list[dict[str, Any]] | None = None) -> list[str]:
+    """Returns ROCm download precisions resolved from compatible catalog weights.
+
+    The model-manager download layer must not reject downloads using the
+    inference-side ``capabilities.dit_quant`` advertisement. Precision comes
+    from the actual local ROCm image catalog entries instead.
+    """
+    entries = MODEL_CATALOG if catalog is None else catalog
+    declared: set[str] = set()
+    for item in entries or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "")
+        if cid not in ROCM_LOCAL_IMAGE_DIT_IDS:
+            continue
+        actual = str(item.get("precision") or "").strip().lower()
+        if actual in ROCM_DOWNLOAD_IMAGE_PRECISIONS:
+            declared.add(actual)
+        elif not actual:
+            declared.add("w4a8" if cid == "dit_image_w4a8" else "int8")
+    return [q for q in ROCM_DOWNLOAD_IMAGE_PRECISIONS if q in declared]
+
 
 def build_bundle_model_ids(precision: str, playstyles: list[str], gpu_cc: int = 0, *, rocm: bool = False) -> list[str]:
     """Resolves user-selected playstyles (swap/image/video/remake/upscales/addons) + precision to catalog IDs.
