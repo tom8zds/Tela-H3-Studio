@@ -5533,7 +5533,6 @@ function syncSwapAttn(val) {
 function setRocmSwapControls(initial) {
   const active = rocmImageEngine();
   document.documentElement?.classList?.toggle('rocm-swap', active);
-  const caps = appStatus?.env?.doctor?.capabilities || {};
   const declared = rocmSwapDeclaredEngines();
   const ready = rocmSwapReadyEngines();
   const supported = declared.length > 0;
@@ -5548,9 +5547,7 @@ function setRocmSwapControls(initial) {
         hint = `未开放：${missingTexts.join('；')}。`;
       }
     } else {
-      hint = caps?.swap === true
-        ? '当前 ROCm 引擎换人能力不完整：缺少 remake-swap / swap_engines / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。'
-        : '当前 ROCm 引擎不支持视频换人；请更新 ROCm 引擎（支持 Viggle Remake Swap / remake-swap 的 gfx1100 引擎），CUDA 版换人不受影响。';
+      hint = '当前引擎不支持换人，请更新引擎。';
     }
   }
   for (const id of ['bSwapRocmHint', 'pSwapRocmHint']) {

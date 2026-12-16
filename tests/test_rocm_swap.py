@@ -755,8 +755,7 @@ class RocmSwapTests(unittest.TestCase):
             '<div class="lbl">输出帧数</div>', '<div class="lbl">注意力精度</div>',
             '<option value="auto">自动</option>', "const opts = [['auto', '自动'],",
             "toast('原动作视频不含音轨')",
-            '当前 ROCm 引擎换人能力不完整：缺少 remake-swap / swap_engines / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。',
-            '当前 ROCm 引擎不支持视频换人；请更新 ROCm 引擎（支持 Viggle Remake Swap / remake-swap 的 gfx1100 引擎），CUDA 版换人不受影响。',
+            '当前引擎不支持换人，请更新引擎。',
         ]:
             self.assertIn(needle, html)
         # Adaptation-only labels, resident experimental/acceptance banners and renamed copy are removed.
@@ -781,7 +780,9 @@ class RocmSwapTests(unittest.TestCase):
         self.assertEqual(locale['自动'], 'Auto')
         self.assertEqual(locale['原动作视频不含音轨'], 'Source motion video has no audio track')
         self.assertEqual(locale['无音轨'], 'no audio track')
-        self.assertIn('remake-swap / swap_engines / swap_attention', locale['当前 ROCm 引擎换人能力不完整：缺少 remake-swap / swap_engines / swap_attention，请更新 ROCm 引擎；CUDA 版换人不受影响。'])
+        self.assertEqual(locale['当前引擎不支持换人，请更新引擎。'], "This engine doesn’t support character swapping. Please update the engine.")
+        self.assertNotIn('当前 ROCm 引擎换人能力不完整', html)
+        self.assertNotIn('当前 ROCm 引擎不支持视频换人', html)
         self.assertNotIn('需要', locale)
         self.assertNotIn('请上传包含音轨的有声视频', locale)
 
