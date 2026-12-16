@@ -444,6 +444,36 @@ class RocmVideoTests(unittest.TestCase):
         cmd = self.plan()['cmd']
         self.assertEqual(cmd[cmd.index('--preview') + 1], 'on')
 
+    def test_preview_mode_maps_to_on_off_without_neural_claims(self):
+        # Old/unsupported ROCm engines never receive an unknown --preview flag.
+        for mode in ('auto', 'linear', 'taeh3_12', 'taeh3_24', 'off'):
+            self.cfg['preview_mode'] = mode
+            for caps in ({}, {'video_hud_v1': False}):
+                self.doc['capabilities'] = dict(video=True, text_to_video=True, video_audio=True, **caps)
+                plan = self.plan()
+                self.assertTrue(plan['ok'], plan['conflicts'])
+                self.assertNotIn('--preview', plan['cmd'], mode)
+                self.assertEqual(plan['effective']['preview'], '')
+        # Engines advertising preview keep the existing capability contract; all
+        # shared modes map to linear on/off (never taeh3 / :fps= on ROCm).
+        for cap_key in ('video_preview', 'video_hud_v1'):
+            for mode, expected in [('auto', 'on'), ('linear', 'on'), ('taeh3_12', 'on'),
+                                   ('taeh3_24', 'on'), ('off', 'off')]:
+                self.doc['capabilities'] = dict(video=True, text_to_video=True, video_audio=True,
+                                                **{cap_key: True})
+                with self.subTest(cap=cap_key, mode=mode):
+                    self.cfg['preview_mode'] = mode
+                    p = self.plan()
+                    self.assertTrue(p['ok'], p['conflicts'])
+                    cmd = p['cmd']
+                    self.assertEqual(cmd[cmd.index('--preview') + 1], expected)
+                    self.assertEqual(p['effective']['preview'], expected)
+                    self.assertFalse(any('taeh3' in str(x).lower() or ':fps=' in str(x) for x in cmd))
+                    render = studio.compile_video_plan(
+                        studio.VideoGenReq(prompt='一只猫', aspect='custom', size='256x256', seconds=1, seed=12345),
+                        self.cfg, self.doc, is_preview=False)
+                    self.assertEqual(render['cmd'][render['cmd'].index('--preview') + 1], expected)
+
     def test_video_job_releases_the_image_session_first(self):
         manager = studio.TaskManager()
         events = []

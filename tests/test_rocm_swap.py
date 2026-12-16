@@ -961,6 +961,55 @@ class RocmSwapTests(unittest.TestCase):
             self.assertEqual(canceled["status"], "canceled")
             self.assertEqual(canceled["error"], "任务已手动取消")
 
+    def test_video_hud_v1_gates_render_preview_and_maps_linear_modes(self):
+        # Legacy engines (no video_hud_v1) never receive --preview on any stage
+        # regardless of the shared preview_mode setting.
+        for mode in ("auto", "linear", "taeh3_12", "taeh3_24", "off"):
+            self.cfg["preview_mode"] = mode
+            doc_old = self._doc_all()
+            for is_preview in (True, False):
+                plan = self._compile(is_preview=is_preview, doc=doc_old)
+                self.assertTrue(plan["ok"], plan["conflicts"])
+                self.assertNotIn("--preview", plan["cmd"], (mode, is_preview))
+                self.assertEqual(plan["effective"]["preview"], "")
+        # New engines declare video_hud_v1: check never receives --preview;
+        # render receives on/off for every route and every shared setting.
+        for engine in ("ref2va", "viggle_swap", "viggle_edit"):
+            for mode, expected in (("auto", "on"), ("linear", "on"),
+                                   ("taeh3_12", "on"), ("taeh3_24", "on"), ("off", "off")):
+                self.cfg["preview_mode"] = mode
+                doc_new = self._doc_all()
+                doc_new["capabilities"]["video_hud_v1"] = True
+                with self.subTest(engine=engine, mode=mode):
+                    check = self._compile(is_preview=True, doc=doc_new)
+                    render = self._compile(is_preview=False, doc=doc_new)
+                    self.assertTrue(check["ok"] and render["ok"], (check["conflicts"], render["conflicts"]))
+                    self.assertNotIn("--preview", check["cmd"])
+                    self.assertEqual(check["cmd"][check["cmd"].index("--stage") + 1], "check")
+                    self.assertEqual(render["cmd"][render["cmd"].index("--stage") + 1], "render")
+                    self.assertEqual(render["cmd"].count("--preview"), 1)
+                    self.assertEqual(render["cmd"][render["cmd"].index("--preview") + 1], expected)
+                    self.assertEqual(check["effective"], render["effective"])
+                    self.assertEqual(render["effective"]["preview"], expected)
+                    self.assertFalse(any("taeh3" in str(x).lower() or ":fps=" in str(x)
+                                         for x in check["cmd"] + render["cmd"]))
+                    # Only stage and preview differ between check and render.
+                    def strip(cmd):
+                        out = list(cmd)
+                        i = out.index("--stage")
+                        del out[i + 1]
+                        if "--preview" in out:
+                            j = out.index("--preview")
+                            del out[j:j + 2]
+                        return out
+                    self.assertEqual(strip(check["cmd"]), strip(render["cmd"]))
+        # False/non-true declarations stay conservative.
+        for bogus in (False, None, 0, 1, "true"):
+            doc_bogus = self._doc_all()
+            doc_bogus["capabilities"]["video_hud_v1"] = bogus
+            render = self._compile(is_preview=False, doc=doc_bogus)
+            self.assertNotIn("--preview", render["cmd"], bogus)
+
     def test_ref2va_and_viggle_edit_commands_and_readiness(self):
         doc_all = self._doc_all()
 
