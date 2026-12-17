@@ -879,7 +879,7 @@ def _worker_gen_video(
     # Audio resolution with multi-video, inpaint canvas, and short-video forced-audio protection
     eff_req = run_req
     audio_resolved = ""
-    if req.audio_mode == "custom_file":
+    if req.audio_mode == "custom_file" and not is_dub:
         if req.audio_file.strip() and Path(req.audio_file.strip()).is_file():
             if Path(req.audio_file.strip()).suffix.lower() == ".aac":
                 raise RuntimeError("外挂音轨不支持 .aac，请换用 .wav / .mp3 / .m4a / .flac / .ogg。")
@@ -896,7 +896,7 @@ def _worker_gen_video(
             eff_req = eff_req.model_copy(update={"audio_mode": "generate"})
             if tasks is not None:
                 tasks.log("提示：重绘底板无音轨，已自动切换为 AI 同步音频 (generate)。")
-    elif req.audio_mode == "forced" and not is_rocm_extend:
+    elif req.audio_mode == "forced" and not is_rocm_extend and not is_dub:
         cand_vids = [_split_ref_item_spec(p)[0] for p in items if _is_video_path(p)]
         cand_auds = [_split_ref_item_spec(p)[0] for p in items if _is_audio_path(p)]
         if len(cand_auds) >= 2:
@@ -1088,10 +1088,16 @@ def _worker_gen_video(
         if tasks is not None:
             if eff["use_window"]:
                 tasks.log(f"▶ 启用长视频 Context Window 分窗渲染 (窗口={eff['window_frames']}帧, 重叠={eff['window_overlap']}帧)")
-            tasks.log(
-                f"执行视频渲染 (子模式={submode}, 底座={effective_ckpt}, 尺寸={target_size}, "
-                f"目标={req.seconds:g}秒 → 对齐 {frames}帧/{frames/24.0:.2f}秒 · {_step_desc}) ..."
-            )
+            if is_rocm_video and is_dub:
+                tasks.log(
+                    f"执行 ROCm 无损配音 (子模式=dub, 源={Path(dub_p).name if dub_p else '源视频'}, "
+                    f"输出={out_path.name}, 底座={effective_ckpt}, {_step_desc}) ..."
+                )
+            else:
+                tasks.log(
+                    f"执行视频渲染 (子模式={submode}, 底座={effective_ckpt}, 尺寸={target_size}, "
+                    f"目标={req.seconds:g}秒 → 对齐 {frames}帧/{frames/24.0:.2f}秒 · {_step_desc}) ..."
+                )
             tasks.log(f"实际随机种子：{actual_seed}" if orig_seed < 0 else f"固定种子：{actual_seed}")
 
         rocm_env = None
@@ -1100,17 +1106,24 @@ def _worker_gen_video(
             rocm_env = _rocm_video_env(eff)
             rocm_env["TELA_VIDEO_PROFILE"] = "1"
             rocm_env["TELA_VIDEO_GPU_EVENTS"] = ""
-        rc = _execute_planned_tela_cmds(
-            plan,
-            cfg,
-            tela_out_path,
-            out_path,
-            is_staged,
-            stage1_log=f"▶ [阶段 1/2] 正在执行一采 + 潜空间二采 (SelfLift → {eff.get('stage2_size', '')}) ...",
-            stage2_log=f"▶ [阶段 2/2] 二采完成（显存已释放），接力执行像素后处理超分 (→ {eff.get('final_size', '')}) ...",
-            video_profile=video_profile if is_rocm_video else None,
-            rocm_video_env=rocm_env,
-        )
+        try:
+            rc = _execute_planned_tela_cmds(
+                plan,
+                cfg,
+                tela_out_path,
+                out_path,
+                is_staged,
+                stage1_log=f"▶ [阶段 1/2] 正在执行一采 + 潜空间二采 (SelfLift → {eff.get('stage2_size', '')}) ...",
+                stage2_log=f"▶ [阶段 2/2] 二采完成（显存已释放），接力执行像素后处理超分 (→ {eff.get('final_size', '')}) ...",
+                video_profile=video_profile if is_rocm_video else None,
+                rocm_video_env=rocm_env,
+            )
+        except BaseException:
+            if is_rocm_video and is_dub:
+                out_path.unlink(missing_ok=True)
+                if is_staged:
+                    tela_out_path.unlink(missing_ok=True)
+            raise
     finally:
         for sf in (*shot_staged_files, *inpaint_temp_files, *inpaint_prompt_files):
             try:
@@ -1130,8 +1143,21 @@ def _worker_gen_video(
                     out_path.unlink()
             except OSError:
                 pass
+        if is_rocm_video and is_dub:
+            out_path.unlink(missing_ok=True)
+            if is_staged:
+                tela_out_path.unlink(missing_ok=True)
         err = tasks.last_tela_error() if tasks is not None else ""
         raise RuntimeError(f"视频生成失败：{err or '请点击上方日志查看详情'}")
+
+    if is_rocm_video and is_dub:
+        dub_out_meta = probe_fn(out_path)
+        if not dub_out_meta.get("probed"):
+            out_path.unlink(missing_ok=True)
+            raise RuntimeError("无法核对 ROCm 无损配音输出视频（ffprobe 读取失败），已清理不完整输出。")
+        if not dub_out_meta.get("has_audio"):
+            out_path.unlink(missing_ok=True)
+            raise RuntimeError("ROCm 无损配音输出缺少新生成的音轨，已清理不完整输出。")
 
     if not is_dub and inpaint_trim_target > 0 and ffmpeg_inp:
         raw_out_meta = probe_fn(out_path)
@@ -1217,6 +1243,17 @@ def _worker_gen_video(
                               inpaint_device_validated=bool(eff.get("device_validated")))
         if isinstance(eff.get("extend"), dict):
             meta_extra["extend"] = eff["extend"]
+        if is_dub:
+            dub_validated = bool(eff.get("video_dub_device_validated"))
+            meta_extra.update(
+                rocm_video_dub=True,
+                video_dub_device_validated=dub_validated,
+                dub_source=str(eff.get("dub_source") or getattr(req, "dub_video", "") or ""),
+                video_copy=str(eff.get("video_copy") or "copy"),
+                dub_audio_mode="generate",
+                dub_note=("Studio 已核对命令与输出注册；视频码流 -c:v copy 的 packet 级无损由引擎校验。"
+                          + ("设备尚未实机验证。" if not dub_validated else "")),
+            )
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
@@ -1282,6 +1319,13 @@ def _worker_gen_video(
     }
     if video_profile:
         res_vid['rocm_video_profile'] = video_profile
+    if is_rocm_video and is_dub:
+        res_vid.update(
+            rocm_video_dub=True,
+            video_dub_device_validated=bool(eff.get("video_dub_device_validated")),
+            dub_source=str(eff.get("dub_source") or getattr(req, "dub_video", "") or ""),
+            video_copy=str(eff.get("video_copy") or "copy"),
+        )
     if meta_extra.get("split_clips"):
         res_vid["split_clips"] = meta_extra["split_clips"]
     app_attr("_record_last_run", _record_last_run)(
