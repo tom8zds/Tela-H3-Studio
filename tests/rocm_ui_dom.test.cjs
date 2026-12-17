@@ -4261,4 +4261,219 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+  test('ROCm visual RefMod capability gates video selector, hides unsupported routes, and preflights audio build', async () => {
+    const refmodCaps = {
+      refmod: true, refmod_build: true, refmod_render: true, refmod_visual: true,
+      refmod_audio: false, refmod_device_validated: false,
+      refmod_formats: ['safetensors'], refmod_dtypes: ['bf16', 'f16', 'f32'],
+      refmod_max_copies: 10, refmod_folder: 'refmods',
+      refmod_supported_routes: ['FL2VA', 'Ref2VA'],
+      refmod_rejected_routes: ['audio_refmod', 'remake', 'inpaint', 'extend', 'dub', 'chained_upscaler'],
+      refmod_cli: 'tela refmod --ref IMAGE[:size] -o NAME',
+      refmod_render_cli: 'tela render --refmod NAME[:strength[:copies]]',
+    };
+    const status = rocmStatus({ caps: refmodCaps });
+    status.models.available_refmods = [
+      { name: 'hero', filename: 'hero.safetensors', concept: 'character', size_mb: 12.5,
+        has_visual: true, has_audio: false, kind: 'image', tokens: 256 },
+      { name: 'la_dama_1mp', filename: 'la_dama_1mp.safetensors', concept: 'character', size_mb: 18.0,
+        has_visual: true, has_audio: false, kind: 'image', tokens: 1024 },
+      { name: 'voice_only', filename: 'voice_only.safetensors', concept: 'audio', size_mb: 4.0,
+        has_visual: false, has_audio: true, kind: 'audio', tokens: 0 },
+    ];
+    status.models.rocm_refmod_supported = true;
+    status.models.rocm_refmod_build_supported = true;
+    status.models.rocm_refmod_render_supported = true;
+    status.models.rocm_refmod_visual = true;
+    status.models.rocm_refmod_ready = true;
+    status.models.rocm_refmod_build_ready = true;
+    status.models.rocm_refmod_available = ['hero', 'la_dama_1mp'];
+    const h = await startHarness(status);
+    try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 150))');
+      }
+      await h.eval('loadStatus()');
+      const res = await h.eval(`(() => {
+        const disp = id => {
+          const el = document.getElementById(id);
+          if (!el) return null;
+          return { hidden: el.classList.contains('hidden'), display: getComputedStyle(el).display };
+        };
+        setTask('video');
+        setMode('pro', false);
+        const contract = rocmRefmodContract();
+        const selVals = id => [...(document.getElementById(id)?.options || [])].map(o => o.value);
+        const selects = {
+          bv: selVals('bvRefmodSel'), pv: selVals('pvRefmodSel'),
+          bi: selVals('biRefmodSel'), pi: selVals('piRefmodSel'),
+        };
+        const modes = {};
+        for (const sub of ['standard', 'fl2va', 'multiref', 'inpaint', 'extend', 'dub', 'shots']) {
+          setVidSubmode(sub);
+          modes[sub] = {
+            b: disp('bVidRefmodWrap'),
+            p: disp('pVidRefmodWrap'),
+          };
+        }
+        setVidSubmode('standard');
+        setTask('image');
+        const imageWraps = { b: disp('bImageRefmodWrap'), p: disp('pImageRefmodWrap') };
+        setTask('swap');
+        const swapWraps = { b: disp('bSwapRefmodWrap'), p: disp('pSwapRefmodWrap') };
+
+        setTask('video');
+        setMode('pro', false);
+        setVidSubmode('standard');
+        state.video.prompt = '一只猫';
+        state.video.aspect = 'custom';
+        state.video.seconds = 1;
+        state.video.refmods = [];
+        const sel = document.getElementById('pvRefmodSel');
+        sel.value = 'hero';
+        addRefmodFromSelect('video', 'pvRefmodSel');
+        setGlobalRefmodStrength('video', 0, 0.65);
+        state.video.refmods.push({ name: 'la_dama_1mp', strength: 0.8, copies: 2 });
+        renderRefmodLists('video');
+        const payload = buildTaskPayload(true);
+        const validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        const pills = [...document.querySelectorAll('#pvRefmodList .pill span.mono')].map(x => x.textContent.trim()).filter(Boolean);
+
+        return {
+          contract, rRender: rocmRefmodRender(), rBuild: rocmRefmodBuild(),
+          htmlClass: document.documentElement.className,
+          selects, modes, imageWraps, swapWraps,
+          payloadRefmods: payload.refmods, validate, pills,
+        };
+      })()`);
+      assert.deepEqual(res.contract, {
+        refmod: true, build: true, render: true, visual: true, audio: false,
+        deviceValidated: false,
+        supportedRoutes: ['FL2VA', 'Ref2VA'],
+        rejectedRoutes: ['audio_refmod', 'remake', 'inpaint', 'extend', 'dub', 'chained_upscaler'],
+      });
+      assert.equal(res.rRender, true);
+      assert.equal(res.rBuild, true);
+      assert.ok(/\brocm-t2v\b/.test(res.htmlClass));
+      assert.ok(/\brocm-refmod\b/.test(res.htmlClass));
+      for (const key of ['bv', 'pv']) {
+        assert.ok(res.selects[key].includes('hero'), JSON.stringify(res.selects[key]));
+        assert.ok(res.selects[key].includes('la_dama_1mp'));
+        assert.ok(!res.selects[key].includes('voice_only'));
+      }
+      for (const sub of ['standard', 'fl2va', 'multiref']) {
+        for (const panel of ['b', 'p']) {
+          assert.equal(res.modes[sub][panel].hidden, false, sub + ' ' + panel);
+          assert.notEqual(res.modes[sub][panel].display, 'none', sub + ' ' + panel);
+        }
+      }
+      for (const sub of ['inpaint', 'extend', 'dub', 'shots']) {
+        for (const panel of ['b', 'p']) {
+          assert.equal(res.modes[sub][panel].hidden, true, sub + ' ' + panel);
+          assert.equal(res.modes[sub][panel].display, 'none', sub + ' ' + panel);
+        }
+      }
+      for (const panel of ['b', 'p']) {
+        assert.equal(res.imageWraps[panel].display, 'none', 'image ' + panel);
+        assert.equal(res.swapWraps[panel].display, 'none', 'swap ' + panel);
+      }
+      assert.deepEqual(res.pills, ['hero', 'la_dama_1mp']);
+      assert.equal(res.validate, '');
+      assert.deepEqual(res.payloadRefmods, [
+        { name: 'hero', strength: 0.65, copies: 1 },
+        { name: 'la_dama_1mp', strength: 0.8, copies: 2 },
+      ]);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+
+      // ROCm build preflight rejects audio concept and audio source before POST /api/refmod.
+      const before = h.state.requests.filter(r => r.path === '/api/refmod').length;
+      const preflight = await h.eval(`(async () => {
+        openRefmodModal('video', { prefillRefs: [{ path: '/mock/a.png', url: '/mock/a.png', name: 'a.png', media_type: 'image' }] });
+        document.getElementById('rmName').value = 'voice_mod';
+        document.getElementById('rmConcept').value = 'audio';
+        await submitBuildRefmod();
+        const conceptToast = document.getElementById('toast').textContent;
+        openRefmodModal('video', { prefillRefs: [{ path: '/mock/a.wav', url: '/mock/a.wav', name: 'a.wav', media_type: 'audio' }] });
+        document.getElementById('rmName').value = 'voice_mod2';
+        document.getElementById('rmConcept').value = 'character';
+        await submitBuildRefmod();
+        const sourceToast = document.getElementById('toast').textContent;
+        return { conceptToast, sourceToast };
+      })()`);
+      assert.match(preflight.conceptToast, /不支持音频 RefMod/);
+      assert.match(preflight.sourceToast, /不支持音频 RefMod/);
+      assert.equal(h.state.requests.filter(r => r.path === '/api/refmod').length, before);
+
+      // A visual module still reaches POST /api/refmod with the expected payload.
+      const visual = await h.eval(`(async () => {
+        const OrigES = window.EventSource;
+        window.EventSource = function () { return { close() {}, onmessage: null }; };
+        try {
+          openRefmodModal('video', { prefillRefs: [{ path: '/mock/a.png', url: '/mock/a.png', name: 'a.png', media_type: 'image' }] });
+          document.getElementById('rmName').value = 'hero_visual';
+          document.getElementById('rmConcept').value = 'character';
+          document.getElementById('rmRetention').value = 'strongly_retained';
+          document.getElementById('rmDtype').value = 'bf16';
+          document.getElementById('rmDesc').value = 'red dress';
+          await submitBuildRefmod();
+          return document.getElementById('toast').textContent;
+        } finally {
+          window.EventSource = OrigES;
+        }
+      })()`);
+      assert.match(visual, /开始编译 RefMod：hero_visual/);
+      const refmodPosts = h.state.requests.filter(r => r.path === '/api/refmod');
+      assert.equal(refmodPosts.length, before + 1);
+      const posted = refmodPosts[refmodPosts.length - 1].body;
+      assert.equal(posted.name, 'hero_visual');
+      assert.deepEqual(posted.ref_items, ['/mock/a.png']);
+      assert.equal(posted.concept, 'character');
+      assert.equal(posted.retention, 'strongly_retained');
+      assert.equal(posted.dtype, 'bf16');
+      assert.equal(posted.description, 'red dress');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm engines without refmod capabilities keep RefMod UI hidden', async () => {
+    const status = rocmStatus();
+    const h = await startHarness(status);
+    try {
+      await h.eval('loadStatus()');
+      const out = await h.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        setVidSubmode('standard');
+        const disp = id => {
+          const el = document.getElementById(id);
+          return el ? { hidden: el.classList.contains('hidden'), display: getComputedStyle(el).display } : null;
+        };
+        return {
+          contract: rocmRefmodContract(),
+          render: rocmRefmodRender(),
+          build: rocmRefmodBuild(),
+          htmlClass: document.documentElement.className,
+          b: disp('bVidRefmodWrap'),
+          p: disp('pVidRefmodWrap'),
+        };
+      })()`);
+      assert.equal(out.contract, null);
+      assert.equal(out.render, false);
+      assert.equal(out.build, false);
+      assert.ok(!/\brocm-refmod\b/.test(out.htmlClass));
+      assert.equal(out.b.hidden, false);
+      assert.equal(out.b.display, 'none');
+      assert.equal(out.p.hidden, false);
+      assert.equal(out.p.display, 'none');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }
