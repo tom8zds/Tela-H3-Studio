@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from studio import app as studio
 from studio.compilers import rocm_pipelines as rp
+from studio.services import generation_runner as gr
 from tests.test_rocm_upscale import FORBIDDEN_FLAGS, VU
 
 
@@ -41,6 +42,7 @@ def validate_native_seedvr2_argv(argv):
     assert argv and argv[0]
     assert argv[1] == "render", argv[:2]
     seen = set()
+    spec_mod_keys = set()
     i = 2
     while i < len(argv):
         key = argv[i]
@@ -61,6 +63,8 @@ def validate_native_seedvr2_argv(argv):
                 assert "=" in tok, f"unknown modifier {tok!r}"
                 mk, mv = tok.split("=", 1)
                 assert mk in SEEDVR2_MODIFIER_KEYS, mk
+                assert mk not in spec_mod_keys, f"duplicate modifier {mk}"
+                spec_mod_keys.add(mk)
                 if mk == "quant":
                     assert mv in {"auto", "int8", "bf16"}
                 elif mk == "color-fix":
@@ -90,6 +94,11 @@ def validate_native_seedvr2_argv(argv):
             assert int(val) >= 0
         i += 2
     assert {"-i", "--upscaler", "-o"} <= seen, seen
+    # Native parser rejects both carriers together: each parameter has at most one carrier.
+    assert not ("--seed" in seen and "seed" in spec_mod_keys), \
+        "seed given twice: --seed and :seed= are mutually exclusive"
+    assert not ("--vae" in seen and "vae" in spec_mod_keys), \
+        "vae given twice: --vae and :vae= are mutually exclusive"
     out = argv[argv.index("-o") + 1]
     assert out.lower().endswith(".mp4")
     assert not (FORBIDDEN_FLAGS & set(argv))
@@ -324,7 +333,8 @@ class RocmSeedVr2UpscaleTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--ffprobe") + 1], self.ffprobe)
         self.assertEqual(argv[argv.index("--crf") + 1], "18")
         self.assertEqual(argv[argv.index("--pix-fmt") + 1], "yuv444p")
-        self.assertEqual(argv[argv.index("--seed") + 1], "42")
+        self.assertNotIn("--seed", argv)
+        self.assertEqual([t for t in spec.split(":") if t.startswith("seed=")], ["seed=42"])
         self.assertEqual(argv[argv.index("--vram-budget") + 1], "8gb")
         self.assertEqual(argv[argv.index("-o") + 1], str(self.out_path))
         for forbidden in ("--preview", "--preview-dir", "--prompt", "--checkpoint", "--gpu-limit", "--spill-dir"):
@@ -374,7 +384,11 @@ class RocmSeedVr2UpscaleTests(unittest.TestCase):
             "seedvr2_3b_bf16.safetensors:x2:quant=bf16:color-fix=adain:batch=9:overlap=4:"
             "tile=256:tile-overlap=32:noise=0:seed=7",
         )
-        self.assertEqual(plan_mods["cmd"][plan_mods["cmd"].index("--seed") + 1], "7")
+        self.assertNotIn("--seed", plan_mods["cmd"])
+        self.assertEqual(
+            [t for t in spec_mods.split(":") if t.startswith("seed=")], ["seed=7"]
+        )
+        self.assertEqual(spec_mods.count("seed=7"), 1)
         eff = plan_mods["effective"]
         self.assertEqual(eff["quant"], "bf16")
         self.assertEqual(eff["color_fix"], "adain")
@@ -392,6 +406,10 @@ class RocmSeedVr2UpscaleTests(unittest.TestCase):
             upscaler=f"seedvr2-3b:x2:vae={str(self.vae_spaces)}",
         )
         self.assertTrue(plan_vae["ok"], plan_vae["conflicts"])
+        validate_native_seedvr2_argv(plan_vae["cmd"])
+        self.assertEqual(plan_vae["cmd"].count("--vae"), 1)
+        spec_vae = plan_vae["cmd"][plan_vae["cmd"].index("--upscaler") + 1]
+        self.assertNotIn("vae=", spec_vae)
         self.assertEqual(plan_vae["cmd"][plan_vae["cmd"].index("--vae") + 1],
                          str(self.vae_spaces).replace("\\", "/"))
         self.assertEqual(plan_vae["effective"]["vae"], str(self.vae_spaces).replace("\\", "/"))
@@ -522,6 +540,105 @@ class RocmSeedVr2UpscaleTests(unittest.TestCase):
         seed_only_plan = self._plan(scan=self._scan(), doc=seed_only_doc, upscaler="relayvsr")
         self._assert_blocked(seed_only_plan, "rocm_video_upscale_engine")
 
+    def test_seedvr2_seed_single_carrier_and_modifier_precedence(self):
+        # The native validator itself must reject dual carriers.
+        base_argv = [
+            "tela", "render", "--device", "0", "-i", str(self.video),
+            "--upscaler", "seedvr2_3b_int8_convrot.safetensors:x2:seed=7",
+            "--models", str(self.models_dir), "--vae", "seedvr2_ema_vae_fp16.safetensors",
+            "--ffmpeg", self.ffmpeg, "--ffprobe", self.ffprobe, "-o", str(self.out_path),
+        ]
+        validate_native_seedvr2_argv(base_argv)
+        with self.assertRaises(AssertionError):
+            validate_native_seedvr2_argv(base_argv[:-2] + ["--seed", "7", "-o", str(self.out_path)])
+        with self.assertRaises(AssertionError):
+            validate_native_seedvr2_argv(
+                base_argv[:7] + ["seedvr2_3b_int8_convrot.safetensors:x2:vae=seedvr2_ema_vae_fp16.safetensors"]
+                + base_argv[8:]
+            )
+
+        # Default -1 (random): neither `--seed` nor `:seed=` is emitted.
+        default_plan = self._plan()
+        self.assertTrue(default_plan["ok"], default_plan["conflicts"])
+        argv = default_plan["cmd"]
+        validate_native_seedvr2_argv(argv)
+        spec = argv[argv.index("--upscaler") + 1]
+        self.assertEqual(spec, "seedvr2_3b_int8_convrot.safetensors:x2")
+        self.assertNotIn("--seed", argv)
+        self.assertEqual([t for t in spec.split(":") if t.startswith("seed=")], [])
+        self.assertEqual(default_plan["effective"]["seed"], -1)
+
+        # Explicit non-negative seed: exactly one carrier, inside the `--upscaler` spec.
+        for seed in (0, 12345, (1 << 64) - 1):
+            with self.subTest(seed=seed):
+                plan = self._plan(seed=seed)
+                self.assertTrue(plan["ok"], plan["conflicts"])
+                argv = plan["cmd"]
+                validate_native_seedvr2_argv(argv)
+                spec = argv[argv.index("--upscaler") + 1]
+                self.assertEqual(spec, f"seedvr2_3b_int8_convrot.safetensors:x2:seed={seed}")
+                self.assertEqual([t for t in spec.split(":") if t.startswith("seed=")],
+                                 [f"seed={seed}"])
+                self.assertNotIn("--seed", argv)
+                self.assertEqual(plan["effective"]["seed"], seed)
+
+        # `:seed=` modifier overrides req.seed and still uses a single carrier.
+        mod_plan = self._plan(upscaler="seedvr2-3b:seed=7", seed=12345)
+        self.assertTrue(mod_plan["ok"], mod_plan["conflicts"])
+        argv = mod_plan["cmd"]
+        validate_native_seedvr2_argv(argv)
+        spec = argv[argv.index("--upscaler") + 1]
+        self.assertEqual(spec, "seedvr2_3b_int8_convrot.safetensors:x2:seed=7")
+        self.assertNotIn("--seed", argv)
+        self.assertEqual(mod_plan["effective"]["seed"], 7)
+
+        # Worker path: `_prepare_worker_seed` resolves random -1 to a non-negative seed,
+        # and the compiled argv carries it only in the spec.
+        with patch.object(studio, "_resolve_runtime_seed", return_value=12345):
+            req = studio.UpscaleReq(
+                input_path=str(self.video), upscaler="seedvr2-3b", scale=2.0, quant="int8",
+                seed=-1, out_name="worker seed.mp4",
+            )
+            run_req, actual_seed, orig_seed = gr._prepare_worker_seed(req, None)
+            self.assertEqual(actual_seed, 12345)
+            self.assertEqual(orig_seed, -1)
+            self.assertEqual(run_req.seed, 12345)
+        scan = self._scan()
+        captured = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append({"cmd": list(cmd), "kwargs": kwargs})
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"upscaled mp4")
+            return 0
+
+        with tempfile.TemporaryDirectory() as root:
+            out_root = Path(root)
+            (out_root / "upscales").mkdir()
+            req = studio.UpscaleReq(
+                input_path=str(self.video), upscaler="seedvr2-3b", scale=2.0, quant="int8",
+                seed=-1, out_name="worker seed.mp4",
+            )
+            with patch.object(studio, "OUTPUT_DIR", out_root), \
+                 patch.object(studio, "_safe_tela_io_dir", return_value=out_root), \
+                 patch.object(studio, "_refresh_doc_if_queued_stale", return_value=self.doc), \
+                 patch.object(studio, "TELA_EXE", self.tela), \
+                 patch.object(studio, "scan_models_directory", return_value=scan), \
+                 patch.object(studio, "find_tool", side_effect=lambda name: self.ffmpeg if name == "ffmpeg" else self.ffprobe), \
+                 patch.object(studio, "probe_media_file", return_value={"probed": True, "width": 1280, "height": 720}), \
+                 patch.object(studio, "_resolve_runtime_seed", return_value=12345), \
+                 patch.object(studio.TASKS, "run_cmd", side_effect=fake_run), \
+                 patch.object(studio.TASKS, "log"), \
+                 patch.object(studio, "_record_last_run"):
+                result = studio._worker_gen_upscale(req, self.cfg, self.doc)
+        self.assertEqual(len(captured), 1)
+        argv = captured[0]["cmd"]
+        validate_native_seedvr2_argv(argv)
+        spec = argv[argv.index("--upscaler") + 1]
+        self.assertEqual(spec, "seedvr2_3b_int8_convrot.safetensors:x2:seed=12345")
+        self.assertEqual([t for t in spec.split(":") if t.startswith("seed=")], ["seed=12345"])
+        self.assertNotIn("--seed", argv)
+        self.assertEqual(result["seed"], 12345)
+
     def test_seedvr2_preview_worker_argv_and_mocked_plan(self):
         scan = self._scan()
         with patch.object(studio, "TELA_EXE", self.tela), \
@@ -596,7 +713,9 @@ class RocmSeedVr2UpscaleTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--vae") + 1], "seedvr2_ema_vae_fp16.safetensors")
         self.assertEqual(argv[argv.index("-i") + 1], str(self.video))
         self.assertEqual(argv[argv.index("--models") + 1], str(self.models_dir).replace("\\", "/"))
-        self.assertEqual(argv[argv.index("--seed") + 1], "42")
+        self.assertNotIn("--seed", argv)
+        self.assertEqual(argv[argv.index("--vae") + 1], "seedvr2_ema_vae_fp16.safetensors")
+        self.assertNotIn("vae=", argv[argv.index("--upscaler") + 1])
         self.assertEqual(meta["kind"], "upscale")
         self.assertEqual(meta["upscaler_family"], "seedvr2")
         self.assertEqual(meta["params"]["color_fix"], "wavelet")

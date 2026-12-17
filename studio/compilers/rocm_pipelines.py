@@ -1563,6 +1563,11 @@ def _compile_rocm_seedvr2_upscale(
         spec_parts.append(f"tile-overlap={tile_overlap_val}")
     if abs(noise_val - 1.0) > 1e-9:
         spec_parts.append(f"noise={noise_val:g}")
+    # Seed carrier: the native SeedVR2 parser rejects `--seed N` together with
+    # `:seed=N`, so a resolved non-negative seed is emitted only once, inside
+    # the `--upscaler` spec (matching upstream `_build_upscaler_cli_spec`).
+    # `-1` (random) emits neither carrier.  A `:seed=N` modifier overrides
+    # `req.seed` when both are given.
     if seed_val >= 0:
         spec_parts.append(f"seed={seed_val}")
     upscaler_spec = ":".join(spec_parts)
@@ -1583,8 +1588,6 @@ def _compile_rocm_seedvr2_upscale(
             cmd += ["--crf", str(crf_val)]
         if pix != "yuv420p":
             cmd += ["--pix-fmt", pix]
-        if seed_val >= 0:
-            cmd += ["--seed", str(seed_val)]
         cmd += ["-o", out_arg]
 
     validated = bool(contract.get("device_validated"))
