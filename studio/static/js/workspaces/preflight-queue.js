@@ -32,7 +32,9 @@ import {
 } from '../components/media-prompt.js';
 import {
   renderUpscaleDrops, syncImgField, syncInpaintField, syncUpscaleField,
-  rocmVideoUpscaleCapability, rocmUpscaleReadyScales, setRocmUpscaleControls,
+  rocmVideoUpscaleCapability, rocmUpscaleReadyScales, rocmUpscaleBf16Allowed, setRocmUpscaleControls,
+  rocmUpscaleRelayImageSupported, rocmUpscaleRelayImageFormats,
+  rocmUpscaleRelayImageModes, rocmUpscaleRelayImageReadyScales,
   rocmSeedVr2ImageSupported, rocmSeedVr2ImageReady, rocmSeedVr2ImageFormats,
   rocmUpscaleInputIsImage, rocmUpscaleIsImagePath, rocmUpscaleImageExt,
 } from './image-upscale.js';
@@ -837,20 +839,53 @@ function _pqValidateUpscale() {
     if (imageInput) {
       const isSeed = low.includes('seedvr2');
       const seedImageSupported = rocmSeedVr2ImageSupported();
+      const relayImageSupported = rocmUpscaleRelayImageSupported();
       const relayImageMsg = 'ROCm RelayVSR 独立超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），不支持图片；图片超分请改用 SeedVR2 3B 或 CUDA 版。';
-      if (!isSeed && !seedImageSupported) return relayImageMsg;
-      if (isSeed && low.includes('7b')) return 'ROCm 独立图像超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。';
-      if (!seedImageSupported) return '当前 ROCm 引擎仅支持视频输入的超分（未声明 SeedVR2 3B 静态图像超分能力 seedvr2_image）；图片请更新引擎或使用 CUDA 版。';
-      const ext = rocmUpscaleImageExt(rawInput);
-      const formats = rocmSeedVr2ImageFormats();
-      if (ext && !formats.includes(ext)) {
-        return `当前 ROCm 引擎不支持该图像格式（.${ext}）；SeedVR2 3B 图像超分仅支持 ${formats.map(f => f.toUpperCase()).join(' / ')}。`;
+      if (isSeed) {
+        if (low.includes('7b')) return 'ROCm 独立图像超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。';
+        if (!seedImageSupported) {
+          return relayImageSupported
+            ? '当前 ROCm 引擎未声明 SeedVR2 3B 静态图像超分能力（seedvr2_image）；可改用 RelayVSR 图像超分。'
+            : '当前 ROCm 引擎仅支持视频输入的超分（未声明 SeedVR2 3B 静态图像超分能力 seedvr2_image）；图片请更新引擎或使用 CUDA 版。';
+        }
+        const ext = rocmUpscaleImageExt(rawInput);
+        const formats = rocmSeedVr2ImageFormats();
+        if (ext && !formats.includes(ext)) {
+          return `当前 ROCm 引擎不支持该图像格式（.${ext}）；SeedVR2 3B 图像超分仅支持 ${formats.map(f => f.toUpperCase()).join(' / ')}。`;
+        }
+        if (!rocmSeedVr2ImageReady()) return '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。';
+        if (Number(u.scale || 2) !== 2) return 'ROCm SeedVR2 3B 仅支持 2× 超分倍率，请设为 2×。';
+        const q = String(u.quant || 'int8').toLowerCase();
+        if (q === 'bf16' && !rocmSeedVr2Bf16Allowed()) return '预压制 INT8 的 SeedVR2 权重不支持 BF16，请使用 INT8。';
+        return '';
       }
-      if (!rocmSeedVr2ImageReady()) return '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。';
-      if (!isSeed) return relayImageMsg;
-      if (Number(u.scale || 2) !== 2) return 'ROCm SeedVR2 3B 仅支持 2× 超分倍率，请设为 2×。';
+      if (!relayImageSupported) {
+        if (seedImageSupported) {
+          const ext = rocmUpscaleImageExt(rawInput);
+          const formats = rocmSeedVr2ImageFormats();
+          if (ext && !formats.includes(ext)) {
+            return `当前 ROCm 引擎不支持该图像格式（.${ext}）；SeedVR2 3B 图像超分仅支持 ${formats.map(f => f.toUpperCase()).join(' / ')}。`;
+          }
+          if (!rocmSeedVr2ImageReady()) return '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。';
+        }
+        return relayImageMsg;
+      }
+      const ext = rocmUpscaleImageExt(rawInput);
+      const formats = rocmUpscaleRelayImageFormats();
+      if (ext && !formats.includes(ext)) {
+        return `当前 ROCm 引擎不支持该图像格式（.${ext}）；RelayVSR 图像超分仅支持 ${formats.map(f => f.toUpperCase()).join(' / ')}。`;
+      }
+      const scale = (low.includes('relayvsr-x4') || low.includes('relayvsr_x4')
+        || low.includes(':x4') || low.includes('_x4')) ? 4 : 2;
+      const modes = rocmUpscaleRelayImageModes();
+      if (!modes.includes(scale)) return `当前 ROCm 引擎未声明 RelayVSR ×${scale} 图像超分倍率。`;
+      if (!rocmUpscaleRelayImageReadyScales().includes(scale)) {
+        return `缺少 RelayVSR ×${scale} 主权重或 VAE，未下载前不可用。`;
+      }
       const q = String(u.quant || 'int8').toLowerCase();
-      if (q === 'bf16' && !rocmSeedVr2Bf16Allowed()) return '预压制 INT8 的 SeedVR2 权重不支持 BF16，请使用 INT8。';
+      if (q === 'bf16' && !rocmUpscaleBf16Allowed(scale)) {
+        return '预压制 INT8 的 RelayVSR 权重不支持 BF16，请使用 INT8。';
+      }
       return '';
     }
     if (!/\.(mp4|mov|mkv|webm|avi)$/i.test(rawInput)) {
