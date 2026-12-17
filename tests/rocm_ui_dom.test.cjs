@@ -2088,4 +2088,249 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+
+  test('ROCm lossless dub controls, hint, payload and validation follow video_dub capability', async () => {
+    const status = rocmStatus({ caps: { video_dub: true, video_dub_device_validated: false } });
+    const h = await startHarness(status);
+    try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 120))');
+      }
+      const pre = await h.eval(`(() => (setTask('video'), {
+        helpers: { dub: rocmVideoDub(), validated: rocmVideoDubValidated(), gfx11: rocmGfx11(), t2v: rocmT2V() },
+        b: { disabled: document.querySelector('#bVidSubSeg .seg-item[data-val="dub"]').disabled, title: document.querySelector('#bVidSubSeg .seg-item[data-val="dub"]').title },
+        p: { disabled: document.querySelector('#pVidSubSeg .seg-item[data-val="dub"]').disabled, title: document.querySelector('#pVidSubSeg .seg-item[data-val="dub"]').title },
+      }))()`);
+      assert.deepEqual(pre.helpers, { dub: true, validated: false, gfx11: true, t2v: true });
+      assert.equal(pre.b.disabled, false);
+      assert.equal(pre.p.disabled, false);
+      assert.equal(pre.p.title, '');
+      assert.equal(pre.b.title, '');
+
+      const box = await h.click('#bVidSubSeg .seg-item[data-val="dub"]');
+      assert.match(box.text, /无损配音/);
+      const res = await h.eval(`(() => {
+        setTask('video');
+        const out = {};
+        out.submode = state.video.submode;
+        out.hintB = document.getElementById('bVidSubmodeHint').textContent;
+        out.hintP = document.getElementById('pVidSubmodeHint').textContent;
+        out.boxes = {
+          bvDubHidden: document.getElementById('bv-dub-box').classList.contains('hidden'),
+          pvDubHidden: document.getElementById('pv-dub-box').classList.contains('hidden'),
+          bvStdHidden: document.getElementById('bv-std-box').classList.contains('hidden'),
+          pvStdHidden: document.getElementById('pv-std-box').classList.contains('hidden'),
+        };
+        state.video.prompt = '雨夜街道的环境声与脚步，旁白清晰';
+        state.video.dubPath = '/mock/uploads/voice clip with space.mp4';
+        state.video.dubName = 'voice clip with space.mp4';
+        state.video.audioMode = 'generate';
+        out.payload = buildTaskPayload(true);
+        out.payloadBeg = { sampler: out.payload.sampler, steps: out.payload.steps, shift: out.payload.shift, cfg: out.payload.cfg };
+        setMode('pro', false);
+        out.payloadPro = buildTaskPayload(true);
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '/mock/uploads/clip.mov';
+        out.validateMov = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '/mock/uploads/clip.M4V';
+        out.validateM4v = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '/mock/uploads/clip.avi';
+        out.validateExt = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '/mock/uploads/clip.webm';
+        out.validateWebm = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '';
+        out.validateEmpty = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '/mock/uploads/clip.mp4';
+        for (const mode of ['none', 'forced', 'auto', 'custom_file']) {
+          state.video.audioMode = mode;
+          out['validateAudio_' + mode] = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        }
+        state.video.audioMode = 'generate';
+        state.video.prompt = '   ';
+        out.validatePrompt = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.prompt = '雨声';
+        // Accelerated probes are not part of the dub contract; switching keeps lora none and sampling defaults.
+        out.accel = { mode: rocmAcceleration.mode, route: rocmAcceleration.route };
+        setVidSubmode('standard');
+        out.std = {
+          submode: state.video.submode,
+          hint: document.getElementById('pVidSubmodeHint').textContent,
+          payload: buildTaskPayload(true),
+        };
+        return out;
+      })()`);
+      assert.equal(res.submode, 'dub');
+      assert.match(res.hintB, /视频无损配音 · 24 fps · -c:v copy/);
+      assert.match(res.hintB, /32kHz 双声道音轨/);
+      assert.match(res.hintB, /该能力尚未在真实 gfx1100 设备上实机验证。/);
+      assert.equal(res.hintP, res.hintB);
+      assert.deepEqual(res.boxes, { bvDubHidden: false, pvDubHidden: false, bvStdHidden: true, pvStdHidden: true });
+      assert.equal(res.payload.video_submode, 'dub');
+      assert.equal(res.payload.dub_video, '/mock/uploads/voice clip with space.mp4');
+      assert.equal(res.payload.audio_mode, 'generate');
+      assert.equal(res.payload.prompt, '雨夜街道的环境声与脚步，旁白清晰');
+      assert.equal(res.payload.lora, 'none');
+      assert.ok(!res.payload.rocm_video_preset || res.payload.rocm_video_preset === '');
+      assert.equal(res.payload.prompt_neg, '');
+      assert.deepEqual(res.payloadBeg, { sampler: 'auto', steps: 0, shift: '', cfg: 1 });
+      assert.equal(res.payloadPro.video_submode, 'dub');
+      assert.equal(res.payloadPro.dub_video, '/mock/uploads/voice clip with space.mp4');
+      assert.equal(res.payloadPro.audio_mode, 'generate');
+      assert.equal(res.payloadPro.lora, 'none');
+      assert.equal(res.payloadPro.prompt_neg, '');
+      assert.equal(res.payloadPro.sampler, 'euler');
+      assert.equal(res.payloadPro.steps, 25);
+      assert.equal(res.payloadPro.shift, '6/3');
+      assert.equal(res.payloadPro.cfg, 1);
+      assert.equal(res.validate, '');
+      assert.equal(res.validateMov, '');
+      assert.equal(res.validateM4v, '');
+      assert.equal(res.validateExt, 'ROCm 无损配音仅支持本地 MP4/MOV 源视频（.mp4/.mov/.m4v）。');
+      assert.equal(res.validateWebm, 'ROCm 无损配音仅支持本地 MP4/MOV 源视频（.mp4/.mov/.m4v）。');
+      assert.equal(res.validateEmpty, '无损配音模式请先上传待配音原视频 (--dub)');
+      for (const mode of ['none', 'forced', 'auto']) {
+        assert.equal(res['validateAudio_' + mode], '无损配音需要生成新音轨，请将音频模式设为 AI 生成音轨 (generate)。', mode);
+      }
+      assert.equal(res['validateAudio_custom_file'], '无损配音需要生成新音轨，请将音频模式设为 AI 生成音轨 (generate)。');
+      assert.equal(res.validatePrompt, '请先输入画面与声音描述');
+      assert.equal(res.std.submode, 'standard');
+      assert.equal(res.std.payload.video_submode, 'standard');
+      assert.equal(res.std.payload.dub_video, '');
+      assert.match(res.std.hint, /FL2VA · 上传首帧生成视频/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm dub gate rejects legacy engines and non-gfx1100 while leaving other submodes usable', async () => {
+    const status = rocmStatus();
+    const h = await startHarness(status);
+    try {
+      const legacy = await h.eval(`(() => {
+        setTask('video');
+        const btn = sel => {
+          const el = document.querySelector(sel);
+          return { disabled: el.disabled, title: el.title, text: el.textContent };
+        };
+        const out = {
+          helpers: { dub: rocmVideoDub(), validated: rocmVideoDubValidated() },
+          hint: rocmVideoHint('dub'),
+          bDub: btn('#bVidSubSeg .seg-item[data-val="dub"]'),
+          pDub: btn('#pVidSubSeg .seg-item[data-val="dub"]'),
+          bStd: btn('#bVidSubSeg .seg-item[data-val="standard"]'),
+          bFl: btn('#bVidSubSeg .seg-item[data-val="fl2va"]'),
+          bMulti: btn('#bVidSubSeg .seg-item[data-val="multiref"]'),
+        };
+        state.video.submode = 'dub';
+        state.video.dubPath = '/mock/uploads/clip.mp4';
+        state.video.prompt = 'Ambient soundscape';
+        state.video.audioMode = 'generate';
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        setVidSubmode('dub');
+        out.hintAfter = document.getElementById('pVidSubmodeHint').textContent;
+        return out;
+      })()`);
+      assert.deepEqual(legacy.helpers, { dub: false, validated: false });
+      assert.equal(legacy.hint, '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
+      assert.equal(legacy.bDub.disabled, true);
+      assert.equal(legacy.pDub.disabled, true);
+      assert.equal(legacy.bDub.title, '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
+      assert.equal(legacy.pDub.title, legacy.bDub.title);
+      assert.equal(legacy.bStd.disabled, false);
+      assert.equal(legacy.bFl.disabled, false);
+      assert.equal(legacy.bMulti.disabled, false);
+      assert.equal(legacy.validate, '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
+      assert.equal(legacy.hintAfter, legacy.hint);
+
+      // Eligible capsule but wrong GPU architecture -> still disabled with readable reason.
+      Object.assign(status.env.doctor.capabilities, { video_dub: true, video_dub_device_validated: false });
+      status.env.doctor.gpu_arch = 'gfx1030';
+      await h.eval('loadStatus()');
+      const wrongArch = await h.eval(`(() => {
+        setTask('video');
+        const b = document.querySelector('#bVidSubSeg .seg-item[data-val="dub"]');
+        const p = document.querySelector('#pVidSubSeg .seg-item[data-val="dub"]');
+        state.video.submode = 'dub';
+        state.video.dubPath = '/mock/uploads/clip.mp4';
+        state.video.prompt = 'Ambient soundscape';
+        state.video.audioMode = 'generate';
+        return {
+          dub: rocmVideoDub(), hint: rocmVideoHint('dub'),
+          b: { disabled: b.disabled, title: b.title },
+          p: { disabled: p.disabled, title: p.title },
+          stdDisabled: document.querySelector('#pVidSubSeg .seg-item[data-val="standard"]').disabled,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+        };
+      })()`);
+      assert.equal(wrongArch.dub, false);
+      assert.equal(wrongArch.hint, '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
+      assert.deepEqual(wrongArch.b, { disabled: true, title: wrongArch.hint });
+      assert.deepEqual(wrongArch.p, { disabled: true, title: wrongArch.hint });
+      assert.equal(wrongArch.stdDisabled, false);
+      assert.equal(wrongArch.validate, wrongArch.hint);
+
+      // Real engine cap video_dub_device_validated=true removes the unvalidated warning.
+      status.env.doctor.gpu_arch = 'gfx1100';
+      status.env.doctor.capabilities.video_dub_device_validated = true;
+      await h.eval('loadStatus()');
+      const validated = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('dub');
+        return {
+          dub: rocmVideoDub(), val: rocmVideoDubValidated(),
+          hint: document.getElementById('pVidSubmodeHint').textContent,
+          bTitle: document.querySelector('#bVidSubSeg .seg-item[data-val="dub"]').title,
+          disabled: document.querySelector('#bVidSubSeg .seg-item[data-val="dub"]').disabled,
+        };
+      })()`);
+      assert.equal(validated.dub, true);
+      assert.equal(validated.val, true);
+      assert.match(validated.hint, /视频无损配音 · 24 fps · -c:v copy/);
+      assert.ok(!/尚未在真实 gfx1100/.test(validated.hint));
+      assert.equal(validated.bTitle, '');
+      assert.equal(validated.disabled, false);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('CUDA backend keeps upstream lossless dub entry and audio modes unchanged', async () => {
+    const h = await startHarness(cudaStatus());
+    try {
+      const res = await h.eval(`(() => {
+        setTask('video');
+        const out = {
+          dub: rocmVideoDub(),
+          bDisabled: document.querySelector('#bVidSubSeg .seg-item[data-val="dub"]').disabled,
+          pDisabled: document.querySelector('#pVidSubSeg .seg-item[data-val="dub"]').disabled,
+        };
+        setVidSubmode('dub');
+        out.hint = document.getElementById('pVidSubmodeHint').textContent;
+        state.video.prompt = 'Ambient soundscape';
+        state.video.dubPath = '/mock/uploads/clip.mp4';
+        state.video.audioMode = 'forced';
+        out.payload = buildTaskPayload(true);
+        out.validateForced = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.dubPath = '';
+        out.validateEmpty = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        return out;
+      })()`);
+      assert.equal(res.dub, false);
+      assert.equal(res.bDisabled, false);
+      assert.equal(res.pDisabled, false);
+      assert.match(res.hint, /适用：上传已有视频进行无损画质 AI 配音/);
+      assert.equal(res.payload.video_submode, 'dub');
+      assert.equal(res.payload.dub_video, '/mock/uploads/clip.mp4');
+      assert.equal(res.payload.audio_mode, 'forced');
+      assert.equal(res.validateForced, '');
+      assert.equal(res.validateEmpty, '无损配音模式请先上传待配音原视频 (--dub)');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }

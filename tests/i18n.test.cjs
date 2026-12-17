@@ -1976,3 +1976,34 @@ test('video inpaint copy has English and Traditional Chinese entries', async () 
   assert.equal(f.i18n.text(keys[1]), en[keys[1]]);
   assert.equal(f.i18n.text(keys[2]), en[keys[2]]);
 });
+
+test('ROCm lossless dub messages translate in en and stay symmetric across zh-CN/zh-TW',async()=>{
+  const f=await fixture('en');
+  const en=JSON.parse(read('studio/static/locales/en.json'));
+  const zhCn=JSON.parse(read('studio/static/locales/zh-CN.json'));
+  const zhTw=JSON.parse(read('studio/static/locales/zh-TW.json'));
+  const expected={
+    '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。':
+      'The current ROCm engine does not support lossless video dubbing (a gfx1100 engine declaring video_dub is required).',
+    '视频无损配音 · 24 fps · -c:v copy 无损复用原视频画面，仅重新生成 32kHz 双声道音轨（替换原音轨）。':
+      'Lossless video dubbing · 24 fps · -c:v copy reuses source video frames losslessly and only regenerates a 32kHz stereo audio track (replacing the original audio).',
+    '该能力尚未在真实 gfx1100 设备上实机验证。':
+      'This capability has not yet been device-validated on a real gfx1100.',
+    'ROCm 无损配音仅支持本地 MP4/MOV 源视频（.mp4/.mov/.m4v）。':
+      'ROCm lossless dubbing only supports local MP4/MOV source videos (.mp4/.mov/.m4v).',
+    '无损配音需要生成新音轨，请将音频模式设为 AI 生成音轨 (generate)。':
+      'Lossless dubbing generates a new audio track; set the audio mode to AI-generated audio (generate).',
+  };
+  for(const [zh,translated] of Object.entries(expected)){
+    assert.equal(en[zh],translated);
+    assert.ok(Object.hasOwn(zhCn,zh),zh);
+    assert.ok(Object.hasOwn(zhTw,zh),zh);
+    assert.equal(f.i18n.text(zh),translated,zh);
+    assert.equal(zhCn[zh],zh);
+    assert.notEqual(zhTw[zh],zh);
+  }
+  assert.equal(f.i18n.text('视频无损配音'),'Lossless video dubbing');
+  assert.equal(f.i18n.text('引擎不支持视频无损配音'),'engine does not support lossless video dubbing');
+  assert.equal(f.i18n.text('该能力尚未在真实'),'This capability has not yet been');
+  assert.equal(f.i18n.text('请将音频模式设为'),'set the audio mode to');
+});

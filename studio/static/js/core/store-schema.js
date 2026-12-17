@@ -382,6 +382,13 @@ export function rocmVideoExtendReason() {
   if (arch !== 'gfx1100') return 'ROCm 视频续写仅支持 gfx1100，当前设备：' + (arch || '未知') + '。';
   return '';
 }
+export function rocmVideoDub() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  return rocmT2V() && caps?.video_dub === true && rocmGfx11();
+}
+export function rocmVideoDubValidated() {
+  return _rocmAppStatus()?.env?.doctor?.capabilities?.video_dub_device_validated === true;
+}
 export function rocmSwapAllowedAttention() {
   const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
   const allowed = ['bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled'];
@@ -557,6 +564,11 @@ export function rocmVideoHint(sub) {
   if (sub === 'multiref' && rocmVideoGuide()) return 'Ref2VA · 9 张图片和 1 段视频以内。<Video 1> 仅参考画面，输出音频可选生成或静音。';
   if (sub === 'multiref') return 'Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。';
   if (sub === 'fl2va') return 'FL2VA · 可单独上传首帧、尾帧，或同时上传两张。图片按目标画幅居中裁切。';
+  if (sub === 'dub') {
+    if (!rocmVideoDub()) return '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。';
+    const base = '视频无损配音 · 24 fps · -c:v copy 无损复用原视频画面，仅重新生成 32kHz 双声道音轨（替换原音轨）。';
+    return rocmVideoDubValidated() ? base : base + '该能力尚未在真实 gfx1100 设备上实机验证。';
+  }
   return _rocmAppStatus()?.env?.doctor?.capabilities?.image_to_video
     ? 'FL2VA · 上传首帧生成视频，留空使用文字。支持生成声音或静音。'
     : 'ROCm · FL2VA / Ref2VA INT4 · Euler · 24 fps · H.264';
@@ -855,15 +867,20 @@ export function setRocmVideoControls(initial) {
   document.documentElement?.classList?.toggle('rocm-t2v', active);
   document.documentElement?.classList?.toggle('rocm-i2v', active && caps.image_to_video === true);
   syncRocmVideoAttention(document.getElementById('pvAttnQuant'));
+  const dubOk = caps.video_dub === true && rocmGfx11();
   const enabled = { standard: true, fl2va: caps.video_keyframes === true, multiref: caps.reference_to_video === true,
     inpaint: rocmVideoInpaint(),
-    extend: !!rocmVideoExtendCapability() };
+    extend: !!rocmVideoExtendCapability(),
+    dub: dubOk };
   const segBtns = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bVidSubSeg .seg-item,#pVidSubSeg .seg-item')] : [];
   for (const btn of segBtns) {
     btn.disabled = active && !enabled[btn.dataset?.val];
     if (btn.dataset?.val === 'extend') btn.title = active && !enabled.extend ? rocmVideoExtendReason() : '';
     if (btn.dataset?.val === 'standard') btn.textContent = active && !caps.image_to_video ? '文生视频' : '文生 / 单图';
+    if (btn.dataset?.val === 'dub' && active) {
+      btn.title = dubOk ? '' : _rocmI18nText('当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
+    }
   }
   const extCap = active ? rocmVideoExtendCapability() : null;
   const softRejected = Array.isArray(extCap?.rejected_modifiers) && extCap.rejected_modifiers.includes(':soft');
@@ -1750,6 +1767,8 @@ Object.assign(globalThis, {
   rocmVideoGuide,
   rocmVideoExtendCapability,
   rocmVideoExtendReason,
+  rocmVideoDub,
+  rocmVideoDubValidated,
   rocmSwapAllowedAttention,
   ROCM_SWAP_ENGINE_ORDER,
   ROCM_SWAP_ENGINE_LABELS,

@@ -6,7 +6,7 @@
 import {
   state, DEFAULT_STEP, SchemaMigrator, saveWorkspacePrefs,
   rocmImageEngine, rocmCanvas, rocmSamplingParams, rocmVideoInpaint, rocmVideoInpaintReason,
-  rocmVideoExtendCapability, rocmVideoExtendReason,
+  rocmVideoExtendCapability, rocmVideoExtendReason, rocmVideoDub,
   setRocmVideoControls, setRocmSwapControls, ensureRocmDom,
 } from '../core/store-schema.js';
 import {
@@ -837,6 +837,16 @@ function _pqValidateVideo() {
     if (state.video.facefix && !state.video.maskPath) return '开启局部精修 (--facefix) 请同时上传黑白遮罩 (--mask)';
   }
   if (vsub === 'extend' && !state.video.extendPath) return '视频续写模式请先上传前续视频片段 (--extend)';
+  if (vsub === 'dub' && rocmImageEngine()) {
+    if (!rocmVideoDub()) return '当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。';
+    if (!state.video.dubPath) return '无损配音模式请先上传待配音原视频 (--dub)';
+    if (!/\.(mp4|mov|m4v)$/i.test(String(state.video.dubPath || '').trim())) {
+      return 'ROCm 无损配音仅支持本地 MP4/MOV 源视频（.mp4/.mov/.m4v）。';
+    }
+    if (state.video.audioMode !== 'generate') {
+      return '无损配音需要生成新音轨，请将音频模式设为 AI 生成音轨 (generate)。';
+    }
+  }
   if (vsub === 'dub' && !state.video.dubPath) return '无损配音模式请先上传待配音原视频 (--dub)';
   if (vsub === 'shots') {
     if (!(state.video.shots || []).some(s => (s.prompt || '').trim())) return '请至少填写第 1 镜的分镜提示词';
