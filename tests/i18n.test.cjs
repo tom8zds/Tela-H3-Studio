@@ -1955,3 +1955,24 @@ test('ROCm single route configures accelerated LightX, CZX and Taylor without ke
   run(`state.video.submode='standard';appStatus.env.doctor.gpu_arch='gfx1030';syncRocmAcceleration()`);
   assert.doesNotMatch(get('pvRocmAccel').innerHTML,/fast:|sol:/);
 });
+
+
+test('video inpaint copy has English and Traditional Chinese entries', async () => {
+  const load = locale => JSON.parse(read('studio/static/locales/' + locale + '.json'));
+  const en = load('en'), cn = load('zh-CN'), tw = load('zh-TW');
+  assert.deepEqual(Object.keys(tw).sort(), Object.keys(cn).sort());
+  const keys = [
+    '当前 ROCm 设备不是 gfx1100，视频局部重绘不可用；其他工作流不受影响。',
+    '当前 ROCm 引擎未声明视频局部重绘能力（video_inpaint），请更新 gfx1100 引擎。',
+    'ROCm · 视频局部重绘：基于原视频底板（--canvas）与遮罩（--mask）局部替换，保留原音轨或选择 AI 生成、静音。',
+    'ROCm 视频局部重绘不支持 FaceFix，请关闭局部精修。',
+  ];
+  for (const key of keys) {
+    assert.ok(en[key] && !/[㐀-鿿]/.test(en[key]), key);
+    assert.equal(cn[key], key);
+    assert.ok(tw[key] && tw[key] !== key, key);
+  }
+  const f = await fixture('en');
+  assert.equal(f.i18n.text(keys[1]), en[keys[1]]);
+  assert.equal(f.i18n.text(keys[2]), en[keys[2]]);
+});

@@ -517,7 +517,22 @@ export function setRocmSwapControls(initial) {
     setRocmSwapModeClass(target);
   }
 }
+export function rocmVideoInpaint() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  return rocmImageEngine() && rocmGfx11() && caps?.video_inpaint === true;
+}
+export function rocmVideoInpaintReason() {
+  if (!rocmImageEngine()) return '';
+  if (!rocmGfx11()) return '当前 ROCm 设备不是 gfx1100，视频局部重绘不可用；其他工作流不受影响。';
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  if (caps?.video_inpaint !== true) return '当前 ROCm 引擎未声明视频局部重绘能力（video_inpaint），请更新 gfx1100 引擎。';
+  return '';
+}
 export function rocmVideoHint(sub) {
+  if (sub === 'inpaint') {
+    if (rocmImageEngine() && !rocmVideoInpaint()) return rocmVideoInpaintReason();
+    if (rocmImageEngine()) return 'ROCm · 视频局部重绘：基于原视频底板（--canvas）与遮罩（--mask）局部替换，保留原音轨或选择 AI 生成、静音。';
+  }
   if (sub === 'multiref' && rocmVideoGuide()) return 'Ref2VA · 9 张图片和 1 段视频以内。<Video 1> 仅参考画面，输出音频可选生成或静音。';
   if (sub === 'multiref') return 'Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。';
   if (sub === 'fl2va') return 'FL2VA · 可单独上传首帧、尾帧，或同时上传两张。图片按目标画幅居中裁切。';
@@ -614,8 +629,10 @@ export function syncRocmAcceleration() {
   const active = rocmT2V();
   const tea = active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('tea');
   const inferRole = typeof globalThis.inferVideoTargetRoleJs === 'function' ? globalThis.inferVideoTargetRoleJs() : 'fl2va';
-  const fl = active && ['standard', 'fl2va'].includes(state.video.submode || 'standard') && inferRole === 'fl2va';
-  const ref = active && state.video.submode === 'multiref' && (document.getElementById('pvCkpt')?.value === 'auto' || inferRole === 'ref2va');
+  const inpaintMode = active && state.video.submode === 'inpaint';
+  if (inpaintMode && a.mode !== 'off') return selectRocmAcceleration('off', false);
+  const fl = active && !inpaintMode && ['standard', 'fl2va'].includes(state.video.submode || 'standard') && inferRole === 'fl2va';
+  const ref = active && !inpaintMode && state.video.submode === 'multiref' && (document.getElementById('pvCkpt')?.value === 'auto' || inferRole === 'ref2va');
   const files = fl && caps.video_lightx2v_fl2va_8step ? (status?.models?.rocm_lightx2v || []) : [];
   const turbo = rocmAdapter(a.mode);
   if ((!active && a.mode !== 'off') || ((turbo || a.mode === 'czx15') && !(rocmPika(a.mode) ? ref : fl))) return selectRocmAcceleration('off', false);
@@ -623,24 +640,28 @@ export function syncRocmAcceleration() {
   if (attention?.options) syncRocmVideoAttention(attention);
   const options = [['off', '原生采样']];
   const staged = rocmGfx11() && Array.isArray(caps.video_attention) && ['ck-int8-tiled', 'ck-sol-tiled'].every(v => caps.video_attention.includes(v));
-  if (fl && caps.video_czx15 === true) {
+  if (inpaintMode) {
+    // Video inpaint runs the default Euler schedule only.
+  } else if (fl && caps.video_czx15 === true) {
     options.push(['czx15', 'CZX · FL2VA · 15 步渐进曲线']);
     if (staged && caps.video_czx15_fast === true) options.push(['fast:czx15', 'CZX · 15 步快速版（实验性）']);
   }
-  if (tea) options.push(['tea', 'TeaCache']);
-  if (active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('taylor')) options.push(['taylor', 'Taylor']);
-  for (const file of files) {
-    const suffix = /_768p_/i.test(file) ? ' · 768p' : '';
-    options.push([file, 'LightX2V · FL2VA · 8 步' + suffix]);
-    if (rocmGfx11() && status?.env?.doctor?.tela_caps?.rocm_ck_sol_tiled === true)
-      options.push(['sol:' + file, 'LightX2V · SOL · 8 步' + suffix]);
-    if (rocmGfx11() && caps.video_lightx_fast === true)
-      options.push(['fast:' + file, 'LightX2V · 8 步快速版（实验性）' + suffix]);
-  }
-  if (ref && caps.video_pika_ref2va_6step) {
-    for (const file of status?.models?.rocm_pika || []) {
-      options.push([file, 'Pika Flex · Ref2VA · 6 步']);
-      if (staged && caps.video_pika_fast === true) options.push(['fast:' + file, 'Pika Flex · Ref2VA · 6 步快速版（实验性）']);
+  if (!inpaintMode) {
+    if (tea) options.push(['tea', 'TeaCache']);
+    if (active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('taylor')) options.push(['taylor', 'Taylor']);
+    for (const file of files) {
+      const suffix = /_768p_/i.test(file) ? ' · 768p' : '';
+      options.push([file, 'LightX2V · FL2VA · 8 步' + suffix]);
+      if (rocmGfx11() && status?.env?.doctor?.tela_caps?.rocm_ck_sol_tiled === true)
+        options.push(['sol:' + file, 'LightX2V · SOL · 8 步' + suffix]);
+      if (rocmGfx11() && caps.video_lightx_fast === true)
+        options.push(['fast:' + file, 'LightX2V · 8 步快速版（实验性）' + suffix]);
+    }
+    if (ref && caps.video_pika_ref2va_6step) {
+      for (const file of status?.models?.rocm_pika || []) {
+        options.push([file, 'Pika Flex · Ref2VA · 6 步']);
+        if (staged && caps.video_pika_fast === true) options.push(['fast:' + file, 'Pika Flex · Ref2VA · 6 步快速版（实验性）']);
+      }
     }
   }
   // A restored/missing adapter must stay explicit so the compiler can
@@ -672,6 +693,9 @@ export function syncRocmAcceleration() {
   }
 }
 export function rocmSamplingParams() {
+  if (rocmImageEngine() && state.video.submode === 'inpaint' && rocmVideoInpaint()) {
+    return { lora: 'none', lora_mode: 'auto', lora_strength: 1, step_cache: 'off', step_cache_thresh: null };
+  }
   if (!rocmT2V()) return {};
   const a = rocmAcceleration;
   const turbo = rocmAdapter(a.mode);
@@ -707,6 +731,98 @@ export function restoreRocmAcceleration(p) {
   const prefix = ['lightx-fast', 'czx15-fast', 'pika-fast'].includes(p.rocm_video_preset) ? 'fast:' : p.rocm_lightx_sol === true ? 'sol:' : '';
   selectRocmAcceleration(czx ? prefix + 'czx15' : turbo ? prefix + file : rocmCache(p.step_cache) ? p.step_cache : 'off', false);
 }
+export function syncRocmVideoInpaintGate() {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const active = rocmT2V();
+  const rocm = rocmImageEngine();
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities || {};
+  const supported = rocmVideoInpaint();
+  const reason = rocmVideoInpaintReason();
+  const sub = state.video.submode || 'standard';
+  const isInp = rocm && sub === 'inpaint';
+  const inpaintBlocked = rocm && !supported;
+  const inpaintBtns = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('#bVidSubSeg .seg-item[data-val="inpaint"],#pVidSubSeg .seg-item[data-val="inpaint"]')] : [];
+  for (const btn of inpaintBtns) {
+    if (rocm) {
+      btn.disabled = !supported;
+      if (!supported && reason) btn.title = reason;
+      else btn.removeAttribute?.('title');
+    } else {
+      btn.disabled = false;
+      btn.removeAttribute?.('title');
+    }
+  }
+  if (isInp) {
+    if (state.video.diffDiffusion !== 'off') state.video.diffDiffusion = 'off';
+    state.video.facefix = false;
+    if (!['generate', 'forced', 'none', 'auto', 'canvas'].includes(state.video.audioMode)) {
+      state.video.audioMode = 'generate';
+    }
+  }
+  const sound = !!caps.video_audio;
+  const audioAllowed = new Set(isInp && supported ? ['generate', 'forced', 'none', 'auto', 'canvas'] : ['generate', 'none']);
+  for (const id of ['bVidAudio', 'pVidAudio']) {
+    const el = document.getElementById(id);
+    if (!el || !el.options) continue;
+    for (const opt of el.options) {
+      if (!rocm || !active) {
+        opt.disabled = false;
+        continue;
+      }
+      if (!audioAllowed.has(opt.value)) opt.disabled = true;
+      else if (opt.value === 'none') opt.disabled = false;
+      else if (opt.value === 'generate') opt.disabled = !sound;
+      else opt.disabled = false;
+    }
+  }
+  if (rocm && active && !audioAllowed.has(state.video.audioMode)) {
+    const fallback = sound ? 'generate' : 'none';
+    if (typeof globalThis.syncVidField === 'function') {
+      globalThis.syncVidField('audio', fallback, { silent: true });
+    } else {
+      state.video.audioMode = fallback;
+      for (const id of ['bVidAudio', 'pVidAudio']) {
+        const el = document.getElementById(id);
+        if (el) el.value = fallback;
+      }
+    }
+  }
+  for (const prefix of ['bv', 'pv']) {
+    const cb = document.getElementById(prefix + 'Facefix');
+    if (!cb) continue;
+    if (rocm) {
+      cb.checked = false;
+      cb.disabled = true;
+      if (cb.dataset) cb.dataset.rocmDisabled = '1';
+      cb.title = inpaintBlocked ? reason : 'ROCm 视频局部重绘不支持 FaceFix，请关闭局部精修。';
+    } else if (cb.dataset?.rocmDisabled) {
+      cb.disabled = false;
+      delete cb.dataset.rocmDisabled;
+      cb.removeAttribute?.('title');
+    }
+  }
+  const dd = document.getElementById('pvDiffDiff');
+  if (dd) {
+    if (rocm) {
+      for (const opt of dd.options || []) {
+        if (opt.value === 'on') opt.disabled = true;
+        else if (dd.dataset?.rocmDiffDisabled) opt.disabled = false;
+      }
+      if (isInp) {
+        if (dd.value !== 'off') dd.value = 'off';
+        if (dd.dataset) dd.dataset.rocmDiffDisabled = '1';
+      }
+    } else if (dd.dataset?.rocmDiffDisabled) {
+      for (const opt of dd.options || []) opt.disabled = false;
+      delete dd.dataset.rocmDiffDisabled;
+    }
+  }
+  for (const id of ['bVidSubmodeHint', 'pVidSubmodeHint']) {
+    const el = document.getElementById(id);
+    if (el && active && sub === 'inpaint') el.textContent = rocmVideoHint('inpaint');
+  }
+}
 export function setRocmVideoControls(initial) {
   if (typeof document === 'undefined' || !document.getElementById) return;
   const active = rocmT2V();
@@ -714,7 +830,8 @@ export function setRocmVideoControls(initial) {
   document.documentElement?.classList?.toggle('rocm-t2v', active);
   document.documentElement?.classList?.toggle('rocm-i2v', active && caps.image_to_video === true);
   syncRocmVideoAttention(document.getElementById('pvAttnQuant'));
-  const enabled = { standard: true, fl2va: caps.video_keyframes === true, multiref: caps.reference_to_video === true };
+  const enabled = { standard: true, fl2va: caps.video_keyframes === true, multiref: caps.reference_to_video === true,
+    inpaint: rocmVideoInpaint() };
   const segBtns = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bVidSubSeg .seg-item,#pVidSubSeg .seg-item')] : [];
   for (const btn of segBtns) {
@@ -747,10 +864,12 @@ export function setRocmVideoControls(initial) {
     }
   }
   if (!active && rocmAcceleration.mode === 'off') {
+    syncRocmVideoInpaintGate();
     for (const prefix of ['b', 'p']) document.getElementById(prefix + 'vRocmAccelBox')?.classList?.add('hidden');
     return;
   }
   syncRocmAcceleration();
+  syncRocmVideoInpaintGate();
   if (!active) return;
   if (initial) {
     // Avoid the upstream 36k-token default on the first short-clip render.
@@ -765,6 +884,7 @@ export function setRocmVideoControls(initial) {
       if (el) el.value = val;
     }
   }
+  syncRocmVideoInpaintGate();
   for (const id of ['bVidSubmodeHint', 'pVidSubmodeHint']) {
     const el = document.getElementById(id);
     if (el) el.textContent = rocmVideoHint(state.video.submode || 'standard');
@@ -1584,6 +1704,9 @@ Object.assign(globalThis, {
   rocmImageEngine,
   rocmCanvas,
   rocmT2V,
+  rocmVideoInpaint,
+  rocmVideoInpaintReason,
+  syncRocmVideoInpaintGate,
   rocmVideoGuide,
   rocmSwapAllowedAttention,
   ROCM_SWAP_ENGINE_ORDER,

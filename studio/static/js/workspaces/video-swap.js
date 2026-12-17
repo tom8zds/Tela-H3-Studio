@@ -511,6 +511,7 @@ export function setVidSubmode(sub) {
   Object.keys(map).forEach(k => _vsToggleIds(['bv-' + k + '-box', 'pv-' + k + '-box'], map[k] !== sub));
   _vsToggleIds(['bVidPromptCard', 'pVidPromptWrap'], sub === 'shots');
   updateVidRefmodVisibility();
+  if (typeof globalThis.syncRocmVideoInpaintGate === 'function') globalThis.syncRocmVideoInpaintGate();
   if (sub === 'shots') setShotsMode(state.video.shotsMode || 'frames', { silent: true });
   if (!expertOverride) {
     const wantRefCkpt = sub === 'multiref' || sub === 'inpaint' || (sub === 'shots' && state.video.shotsMode === 'refmod');

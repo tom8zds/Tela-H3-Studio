@@ -141,7 +141,7 @@ export function syncInpaintField(kind, field, val) {
   else if (field === 'maskGrow') st.maskGrow = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskFeather') st.maskFeather = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskInvert') st.maskInvert = !!val;
-  else if (field === 'facefix') st.facefix = kind === 'image' && rocmImageEngine() ? false : !!val;
+  else if (field === 'facefix') st.facefix = (kind === 'image' || kind === 'video') && rocmImageEngine() ? false : !!val;
   else if (field === 'diffDiffusion') st.diffDiffusion = val || 'auto';
 
   const px = kind === 'video' ? ['bv', 'pv'] : ['bi', 'pi'];

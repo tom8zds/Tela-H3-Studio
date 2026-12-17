@@ -1647,4 +1647,207 @@ if (!CHROME) {
   });
 
 
+
+  test('ROCm video inpaint enables gfx1100 capability, prepares payload and submits through page flow', async () => {
+    const status = rocmStatus({ caps: { video_inpaint: true, video_inpaint_device_validated: false } });
+    const h = await startHarness(status);
+    try {
+      const gated = await h.eval(`(() => {
+        setTask('video');
+        return {
+          supported: rocmVideoInpaint(),
+          reason: rocmVideoInpaintReason(),
+          pDisabled: document.querySelector('#pVidSubSeg [data-val="inpaint"]').disabled,
+          bDisabled: document.querySelector('#bVidSubSeg [data-val="inpaint"]').disabled,
+        };
+      })()`);
+      assert.equal(gated.supported, true);
+      assert.equal(gated.reason, '');
+      assert.equal(gated.pDisabled, false);
+      assert.equal(gated.bDisabled, false);
+
+      const inpaintUi = await h.eval(`(() => {
+        setVidSubmode('inpaint');
+        syncVidField('audio', 'forced', { silent: true });
+        state.video.canvasPath = '/mock/uploads/canvas clip.mp4';
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        state.video.prompt = '把背景替换为海边';
+        syncInpaintField('video', 'denoise', 0.72);
+        syncInpaintField('video', 'maskGrow', 4);
+        syncInpaintField('video', 'maskFeather', 8);
+        syncInpaintField('video', 'maskInvert', true);
+        syncInpaintField('video', 'facefix', true);
+        const aud = [...document.getElementById('pVidAudio').options].map(o => ({ v: o.value, d: o.disabled }));
+        const dd = document.getElementById('pvDiffDiff');
+        return {
+          hint: document.getElementById('pVidSubmodeHint').textContent,
+          boxVisible: !document.getElementById('pv-inp-box').classList.contains('hidden'),
+          state: {
+            submode: state.video.submode,
+            diffDiffusion: state.video.diffDiffusion,
+            facefix: state.video.facefix,
+            audioMode: state.video.audioMode,
+          },
+          facefixDisabled: document.getElementById('bvFacefix').disabled && document.getElementById('pvFacefix').disabled,
+          facefixChecked: document.getElementById('bvFacefix').checked || document.getElementById('pvFacefix').checked,
+          diffValue: dd.value,
+          diffOnDisabled: [...dd.options].find(o => o.value === 'on').disabled,
+          audio: aud,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.match(inpaintUi.hint, /ROCm · 视频局部重绘/);
+      assert.equal(inpaintUi.boxVisible, true);
+      assert.deepEqual(inpaintUi.state, {
+        submode: 'inpaint', diffDiffusion: 'off', facefix: false, audioMode: 'forced',
+      });
+      assert.equal(inpaintUi.facefixDisabled, true);
+      assert.equal(inpaintUi.facefixChecked, false);
+      assert.equal(inpaintUi.diffValue, 'off');
+      assert.equal(inpaintUi.diffOnDisabled, true);
+      assert.equal(inpaintUi.audio.find(o => o.v === 'generate').d, false);
+      assert.equal(inpaintUi.audio.find(o => o.v === 'forced').d, false);
+      assert.equal(inpaintUi.audio.find(o => o.v === 'none').d, false);
+      assert.equal(inpaintUi.audio.find(o => o.v === 'custom_file').d, true);
+      assert.equal(inpaintUi.validate, '');
+      const pl = inpaintUi.payload;
+      assert.equal(pl.video_submode, 'inpaint');
+      assert.equal(pl.canvas_path, '/mock/uploads/canvas clip.mp4');
+      assert.equal(pl.mask_path, '/mock/uploads/mask image.png');
+      assert.equal(pl.mask_invert, true);
+      assert.equal(pl.mask_grow, 4);
+      assert.equal(pl.mask_feather, 8);
+      assert.equal(pl.denoise, 0.72);
+      assert.equal(pl.diff_diffusion, 'off');
+      assert.equal(pl.facefix, false);
+      assert.equal(pl.audio_mode, 'forced');
+      assert.equal(pl.lora, 'none');
+      assert.equal(pl.lora_mode, 'auto');
+      assert.equal(pl.step_cache, 'off');
+      assert.equal(pl.sampler, 'euler');
+      assert.equal(pl.knots, '');
+      assert.deepEqual(pl.refmods, []);
+      assert.equal(pl.dwd_adapter, '');
+      assert.equal(pl.rocm_video_preset, '');
+
+      // Submit through the same page flow: fresh preview-cmd then /api/generate/video.
+      await h.eval(`renderModelReadiness({ ready: true, reasons: [] })`);
+      const before = h.state.requests.length;
+      await h.eval('submitGeneration(true)');
+      let genReq = null;
+      for (let i = 0; i < 30; i++) {
+        genReq = h.state.requests.slice(before).find(r => r.path === '/api/generate/video' && r.method === 'POST');
+        if (genReq) break;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      assert.ok(genReq, 'page submit did not reach /api/generate/video');
+      assert.equal(genReq.body.video_submode, 'inpaint');
+      assert.equal(genReq.body.diff_diffusion, 'off');
+      assert.equal(genReq.body.facefix, false);
+      assert.equal(genReq.body.audio_mode, 'forced');
+      const preReq = h.state.requests.slice(before).find(r => r.path === '/api/preview-cmd' && r.method === 'POST');
+      assert.ok(preReq, 'page submit did not run fresh /api/preview-cmd');
+      assert.equal(preReq.body.task, 'video');
+      assert.equal(preReq.body.params.video_submode, 'inpaint');
+      assert.equal(preReq.body.params.diff_diffusion, 'off');
+      assert.equal(preReq.body.params.canvas_path, '/mock/uploads/canvas clip.mp4');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm video inpaint disables old engines and non-gfx1100 with readable reasons', async () => {
+    const status = rocmStatus({ caps: { video_inpaint: false } });
+    const h = await startHarness(status);
+    try {
+      const old = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('inpaint');
+        return {
+          supported: rocmVideoInpaint(),
+          reason: rocmVideoInpaintReason(),
+          hint: document.getElementById('pVidSubmodeHint').textContent,
+          disabled: [...document.querySelectorAll('#bVidSubSeg .seg-item[data-val="inpaint"],#pVidSubSeg .seg-item[data-val="inpaint"]')].map(b => ({ disabled: b.disabled, title: b.title })),
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.equal(old.supported, false);
+      assert.match(old.reason, /video_inpaint/);
+      assert.match(old.hint, /video_inpaint/);
+      assert.ok(old.disabled.length >= 2 && old.disabled.every(b => b.disabled && /video_inpaint/.test(b.title)));
+      assert.match(old.validate, /video_inpaint/);
+      assert.equal(old.payload.video_submode, 'inpaint');
+      assert.equal(old.payload.diff_diffusion, 'off');
+      await h.eval(`renderModelReadiness({ ready: true, reasons: [] })`);
+      const reqCount = h.state.requests.length;
+      await h.eval('submitGeneration(true)');
+      await new Promise(r => setTimeout(r, 250));
+      assert.equal(h.state.requests.slice(reqCount).filter(r => r.path === '/api/generate/video').length, 0);
+
+      // gfx1100 is required even if an engine advertises video_inpaint.
+      const st = h.state.status;
+      st.env.doctor.gpu_arch = 'gfx1030';
+      st.env.doctor.capabilities.video_inpaint = true;
+      await h.eval('loadStatus()');
+      const nonGfx = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('inpaint');
+        return {
+          supported: rocmVideoInpaint(),
+          reason: rocmVideoInpaintReason(),
+          hint: document.getElementById('pVidSubmodeHint').textContent,
+          disabled: [...document.querySelectorAll('#pVidSubSeg .seg-item[data-val="inpaint"]')].map(b => b.disabled),
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+        };
+      })()`);
+      assert.equal(nonGfx.supported, false);
+      assert.match(nonGfx.reason, /gfx1100/);
+      assert.match(nonGfx.hint, /gfx1100/);
+      assert.ok(nonGfx.disabled.every(Boolean));
+      assert.match(nonGfx.validate, /gfx1100/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('CUDA video inpaint controls and payload stay upstream after ROCm gating', async () => {
+    const h = await startHarness(cudaStatus());
+    try {
+      const out = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('inpaint');
+        state.video.canvasPath = '/cuda/canvas.mp4';
+        state.video.maskPath = '/cuda/mask.png';
+        state.video.prompt = 'replace sky';
+        syncVidField('audio', 'custom_file', { silent: true });
+        syncInpaintField('video', 'diffDiffusion', 'auto');
+        syncInpaintField('video', 'facefix', true);
+        const dd = document.getElementById('pvDiffDiff');
+        const aud = [...document.getElementById('pVidAudio').options].map(o => ({ v: o.value, d: o.disabled }));
+        return {
+          inpaintDisabled: document.querySelector('#pVidSubSeg [data-val="inpaint"]').disabled,
+          diffOnDisabled: [...dd.options].find(o => o.value === 'on').disabled,
+          diffValue: dd.value,
+          facefixDisabled: document.getElementById('bvFacefix').disabled || document.getElementById('pvFacefix').disabled,
+          facefix: state.video.facefix,
+          audio: aud,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.equal(out.inpaintDisabled, false);
+      assert.equal(out.diffOnDisabled, false);
+      assert.equal(out.diffValue, 'auto');
+      assert.equal(out.facefixDisabled, false);
+      assert.equal(out.facefix, true);
+      assert.equal(out.audio.find(o => o.v === 'custom_file').d, false);
+      assert.equal(out.validate, '');
+      assert.equal(out.payload.diff_diffusion, 'auto');
+      assert.equal(out.payload.facefix, true);
+      assert.equal(out.payload.audio_mode, 'custom_file');
+      assert.equal(out.payload.video_submode, 'inpaint');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }

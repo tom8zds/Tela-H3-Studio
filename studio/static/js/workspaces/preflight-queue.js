@@ -5,7 +5,7 @@
 
 import {
   state, DEFAULT_STEP, SchemaMigrator, saveWorkspacePrefs,
-  rocmImageEngine, rocmCanvas, rocmSamplingParams,
+  rocmImageEngine, rocmCanvas, rocmSamplingParams, rocmVideoInpaint, rocmVideoInpaintReason,
   setRocmVideoControls, setRocmSwapControls, ensureRocmDom,
 } from '../core/store-schema.js';
 import {
@@ -693,9 +693,11 @@ function _pqBuildVideoPayload(forSubmit = false) {
     mask_grow: vsub === 'inpaint' ? Math.round(numOr(state.video.maskGrow, 0)) : 0,
     mask_feather: vsub === 'inpaint' ? Math.round(numOr(state.video.maskFeather, 0)) : 0,
     denoise: vsub === 'inpaint' ? (Number(state.video.denoise) || 0.85) : 0.85,
-    diff_diffusion: vsub === 'inpaint' ? (state.video.diffDiffusion || 'auto') : 'auto',
-    facefix: vsub === 'inpaint' ? !!state.video.facefix : false,
-    refmods: (vsub !== 'dub' && (vsub !== 'shots' || isShotsRefmod)) ? _normalizeRefmodItems(state.video.refmods) : [],
+    diff_diffusion: vsub === 'inpaint'
+      ? (rocmImageEngine() ? 'off' : (state.video.diffDiffusion || 'auto'))
+      : 'auto',
+    facefix: vsub === 'inpaint' && !rocmImageEngine() ? !!state.video.facefix : false,
+    refmods: (vsub !== 'dub' && vsub !== 'inpaint' && (vsub !== 'shots' || isShotsRefmod)) ? _normalizeRefmodItems(state.video.refmods) : [],
     shots: cleanShots,
     shots_follow_first: state.video.shotsFollowFirst !== false,
     shots_split_export: !!state.video.shotsSplitExport,
@@ -719,7 +721,9 @@ function _pqBuildVideoPayload(forSubmit = false) {
     window_overlap: isPro ? Math.round(numOr(document.getElementById('pvWinO').value, 39)) : 39,
     window_blend: isPro ? document.getElementById('pvWinBlend').value : 'auto',
     window_rope: isPro ? document.getElementById('pvWinRope').value : 'local',
-    audio_mode: state.video.audioMode,
+    audio_mode: vsub === 'inpaint' && rocmImageEngine()
+      && !['generate', 'forced', 'none', 'auto', 'canvas'].includes(state.video.audioMode)
+      ? 'generate' : state.video.audioMode,
     seed: isPro ? Math.round(numOr(document.getElementById('pvSeed').value, -1)) : -1,
     out_name: state.video.outName || '',
     batch_count: Number(state.video.batchCount) || 1,
@@ -735,7 +739,13 @@ function _pqBuildVideoPayload(forSubmit = false) {
     ..._pqSharedV0521Fields('pv', isPro),
     extra_args: isPro ? document.getElementById('pvExtra').value : '',
     expert_override: isPro && expertOverride,
-    ...rocmSamplingParams()
+    ...rocmSamplingParams(),
+    ...(vsub === 'inpaint' && rocmImageEngine() ? {
+      lora: 'none', lora_mode: 'auto', lora_strength: 1, lora2: '', extra_loras: [], dwd_adapter: '',
+      step_cache: 'off', step_cache_thresh: null, step_cache_alpha: null,
+      rocm_video_preset: '', rocm_lightx_sol: false, rocm_vae_ck: false, rocm_lora_wmma: false,
+      sampler: 'euler', knots: '', spark_mode: 'off', facefix: false, refmods: [],
+    } : {})
   };
 }
 
@@ -811,7 +821,8 @@ function _pqValidateVideo() {
   if (vsub === 'fl2va' && !state.video.firstPath && !state.video.lastPath) return '首尾帧模式请至少上传起始首帧或结束尾帧图';
   if (vsub === 'multiref' && !(state.video.multiItems || []).length && !(state.video.refmods || []).length) return '多参合拍模式请先添加至少 1 个参考素材或 RefMod';
   if (vsub === 'inpaint') {
-    if (!state.video.canvasPath) return '局部重绘模式请先上传原视频底板 (--canvas)';
+    if (rocmImageEngine() && !rocmVideoInpaint()) return rocmVideoInpaintReason() || '当前 ROCm 引擎未声明视频局部重绘能力（video_inpaint），请更新 gfx1100 引擎。';
+    if (!state.video.canvasPath || state.video.canvasPath === '<canvas_video>') return '局部重绘模式请先上传原视频底板 (--canvas)';
     if (state.video.facefix && !state.video.maskPath) return '开启局部精修 (--facefix) 请同时上传黑白遮罩 (--mask)';
   }
   if (vsub === 'extend' && !state.video.extendPath) return '视频续写模式请先上传前续视频片段 (--extend)';
