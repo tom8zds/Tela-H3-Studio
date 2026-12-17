@@ -571,6 +571,16 @@ def _rocm_video_env(eff: dict[str, Any]) -> dict[str, str]:
 _ROCM_UPSCALE_MODEL = "relayvsr"
 _ROCM_UPSCALE_QUANT_MODES = ("auto", "int8", "bf16")
 _ROCM_UPSCALE_PIX_FMTS = ("yuv420p", "yuv444p")
+_ROCM_SEEDVR2_MODEL = "seedvr2-3b"
+_ROCM_SEEDVR2_SCALES = (2,)
+_ROCM_SEEDVR2_QUANT_MODES = ("auto", "int8", "bf16")
+_ROCM_SEEDVR2_COLOR_FIX_MODES = ("lab", "wavelet", "adain", "off")
+_ROCM_SEEDVR2_WEIGHTS = ("int8_convrot", "bf16")
+_ROCM_SEEDVR2_ALIASES = ("seedvr2", "seedvr2-3b", "seedvr2_3b")
+_ROCM_SEEDVR2_7B_ALIASES = ("seedvr2-7b", "seedvr2_7b", "seedvr2-7b-sharp", "seedvr2_7b_sharp")
+_ROCM_SEEDVR2_MODIFIERS = (
+    "vae", "quant", "color-fix", "batch", "overlap", "tile", "tile-overlap", "noise", "seed",
+)
 
 _ROCM_DUB_SOURCE_EXTS = (".mp4", ".mov", ".m4v")
 _ROCM_DUB_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
@@ -663,12 +673,81 @@ def _rocm_round_to_32(value: float) -> int:
     return int(scaled) * 32
 
 
-def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the standalone RelayVSR video capability only when every contract flag matches.
+def _rocm_str_list(raw: Any, default: tuple[str, ...]) -> list[str]:
+    if isinstance(raw, list):
+        out: list[str] = []
+        for value in raw:
+            if not isinstance(value, str):
+                continue
+            item = value.strip().lower()
+            if item and item not in out:
+                out.append(item)
+        if out:
+            return out
+    return list(default)
 
-    Legacy engines report ``capabilities.upscale=false`` and no ``video_upscale``
-    object.  A capability advertising chained, image or SeedVR2 support is not
-    the standalone RelayVSR contract this compiler can execute.
+
+def _rocm_seedvr2_contract(vu: dict[str, Any] | None) -> dict[str, Any] | None:
+    """SeedVR2 3B standalone video contract declared by the ROCm engine doctor.
+
+    Requires ``video_upscale.seedvr2=true``, ``seedvr2_models`` containing
+    ``seedvr2-3b`` and ``seedvr2_scales`` containing ``2``.  Older relay-only
+    engines omit these fields or report ``seedvr2=false``.
+    """
+    if not isinstance(vu, dict) or vu.get("seedvr2") is not True:
+        return None
+    raw_models = vu.get("seedvr2_models")
+    if not isinstance(raw_models, list):
+        return None
+    models = [str(v).strip().lower() for v in raw_models if isinstance(v, str) and v.strip()]
+    if _ROCM_SEEDVR2_MODEL not in models:
+        return None
+    raw_scales = vu.get("seedvr2_scales")
+    scales: list[int] = []
+    if isinstance(raw_scales, list):
+        for value in raw_scales:
+            if isinstance(value, bool):
+                continue
+            try:
+                iv = int(value)
+            except (TypeError, ValueError):
+                continue
+            if iv in _ROCM_SEEDVR2_SCALES and iv not in scales:
+                scales.append(iv)
+    if 2 not in scales:
+        return None
+    return {
+        "models": models,
+        "scales": scales,
+        "weights": _rocm_str_list(vu.get("seedvr2_weights"), _ROCM_SEEDVR2_WEIGHTS),
+        "quant": _rocm_str_list(vu.get("seedvr2_quant"), _ROCM_SEEDVR2_QUANT_MODES),
+        "color_fix": _rocm_str_list(vu.get("seedvr2_color_fix"), _ROCM_SEEDVR2_COLOR_FIX_MODES),
+        "device_validated": vu.get("seedvr2_device_validated") is True,
+    }
+
+
+def _rocm_relay_upscale_supported(vu: dict[str, Any] | None) -> bool:
+    """Whether ``video_upscale`` advertises the standalone RelayVSR route."""
+    if not isinstance(vu, dict):
+        return False
+    seedvr2_flag = vu.get("seedvr2")
+    if seedvr2_flag is True:
+        if _rocm_seedvr2_contract(vu) is None:
+            return False
+    elif seedvr2_flag is not False:
+        return False
+    models = vu.get("models")
+    return isinstance(models, list) and _ROCM_UPSCALE_MODEL in models
+
+
+def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the standalone ROCm video upscale capability contract.
+
+    Legacy engines report only RelayVSR (``seedvr2=false`` and ``models``
+    containing ``relayvsr``).  Engines with ``seedvr2=true`` must declare the
+    3B video contract (``seedvr2_models`` includes ``seedvr2-3b`` and
+    ``seedvr2_scales`` includes ``2``).  Chained or image upscaling remains
+    outside the standalone ROCm contract.
     """
     caps = doc.get("capabilities") if isinstance(doc, dict) else None
     if not isinstance(caps, dict):
@@ -678,12 +757,18 @@ def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None
         return None
     if vu.get("available") is not True or vu.get("target") != "video":
         return None
-    models = vu.get("models")
-    if not isinstance(models, list) or _ROCM_UPSCALE_MODEL not in models:
-        return None
     if vu.get("standalone") is not True:
         return None
-    if vu.get("chained") is not False or vu.get("image") is not False or vu.get("seedvr2") is not False:
+    if vu.get("chained") is not False or vu.get("image") is not False:
+        return None
+    if vu.get("seedvr2") is True:
+        if _rocm_seedvr2_contract(vu) is not None:
+            return vu
+        return None
+    if vu.get("seedvr2") is not False:
+        return None
+    models = vu.get("models")
+    if not isinstance(models, list) or _ROCM_UPSCALE_MODEL not in models:
         return None
     return vu
 
@@ -787,6 +872,778 @@ def _rocm_upscale_asset_token(rec: dict[str, Any], records: list[dict[str, Any]]
     return str(resolved or filename).replace("\\", "/")
 
 
+def _rocm_split_upscaler_modifiers(raw: str) -> tuple[str, list[str]]:
+    """Split `model[:modifier...]` while leaving a Windows drive-letter colon intact."""
+    text = str(raw or "").strip()
+    if not text:
+        return "", []
+    offset = 2 if len(text) >= 2 and text[1] == ":" and text[0].isalpha() else 0
+    tail = text[offset:]
+    if ":" not in tail:
+        return text, []
+    merged: list[str] = []
+    for part in tail.split(":"):
+        if merged and re.search(r"=[A-Za-z]$", merged[-1]) and (part.startswith("\\") or part.startswith("/")):
+            merged[-1] = merged[-1] + ":" + part
+        else:
+            merged.append(part)
+    if len(merged) == 1:
+        return text, []
+    return text[:offset] + merged[0], merged[1:]
+
+
+def _rocm_seedvr2_record_variant(rec: dict[str, Any]) -> str:
+    variant = str(rec.get("variant") or "").strip().lower()
+    if variant in ("3b", "7b"):
+        return variant
+    name = str(rec.get("filename") or "").replace("\\", "/").lower()
+    if "7b" in name:
+        return "7b"
+    if "3b" in name or "seedvr2" in name:
+        return "3b"
+    return ""
+
+
+def _rocm_match_seedvr2_record(scan: dict[str, Any], raw_base: str) -> dict[str, Any] | None:
+    raw_norm = str(raw_base or "").strip().replace("\\", "/")
+    raw_low = raw_norm.lower()
+    raw_name = Path(raw_norm).name.lower() if raw_norm else ""
+    for rec in scan.get("available_upscalers") or []:
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("family") or "").lower() != "seedvr2":
+            continue
+        if rec.get("compatible") is False:
+            continue
+        fn = str(rec.get("filename") or "").replace("\\", "/").lower()
+        ap = str(rec.get("abs_path") or "").replace("\\", "/").lower()
+        if raw_low and (
+            raw_low == fn
+            or raw_low == ap
+            or raw_name == Path(fn).name
+            or (ap and raw_name == Path(ap).name)
+        ):
+            return rec
+    return None
+
+
+def _rocm_seedvr2_checkpoint(scan: dict[str, Any], variant: str = "3b") -> dict[str, Any] | None:
+    for rec in scan.get("available_upscalers") or []:
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("family") or "").lower() != "seedvr2":
+            continue
+        if rec.get("compatible") is False:
+            continue
+        if _rocm_seedvr2_record_variant(rec) == variant:
+            return rec
+    return None
+
+
+def _rocm_seedvr2_vae(scan: dict[str, Any]) -> dict[str, Any] | None:
+    for rec in scan.get("available_upscaler_vaes") or []:
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("family") or "").lower() == "seedvr2":
+            return rec
+    return None
+
+
+def _rocm_match_seedvr2_vae(scan: dict[str, Any], value: str) -> dict[str, Any] | None:
+    raw_norm = str(value or "").strip().replace("\\", "/")
+    raw_low = raw_norm.lower()
+    raw_name = Path(raw_norm).name.lower() if raw_norm else ""
+    for rec in scan.get("available_upscaler_vaes") or []:
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("family") or "").lower() != "seedvr2":
+            continue
+        fn = str(rec.get("filename") or "").replace("\\", "/").lower()
+        ap = str(rec.get("abs_path") or "").replace("\\", "/").lower()
+        if raw_low and (
+            raw_low == fn
+            or raw_low == ap
+            or raw_name == Path(fn).name
+            or (ap and raw_name == Path(ap).name)
+        ):
+            return rec
+    return None
+
+
+def _rocm_seedvr2_explicit_record(path_value: str) -> dict[str, Any] | None:
+    raw = str(path_value or "").strip()
+    if not raw:
+        return None
+    try:
+        candidate = Path(raw)
+        if not candidate.is_file():
+            return None
+    except OSError:
+        return None
+    name = candidate.name.lower()
+    variant = "7b" if "7b" in name else "3b"
+    if "int8" in name:
+        precision = "int8"
+        supports_bf16 = False
+    else:
+        precision = "bf16"
+        supports_bf16 = True
+    return {
+        "filename": candidate.name,
+        "abs_path": str(raw).replace("\\", "/"),
+        "family": "seedvr2",
+        "variant": variant,
+        "precision": precision,
+        "supports_bf16_optout": supports_bf16,
+        "compatible": True,
+        "from_fallback": False,
+        "folder": "diffusion_models",
+        "_explicit_path": True,
+    }
+
+
+def _rocm_seedvr2_asset_token(rec: dict[str, Any], records: list[dict[str, Any]]) -> str:
+    if rec.get("_explicit_path"):
+        return str(rec.get("abs_path") or rec.get("filename") or "").replace("\\", "/")
+    return _rocm_upscale_asset_token(rec, records)
+
+
+def _rocm_upscale_failure_plan(
+    conflicts: list[dict[str, Any]],
+    doc: dict[str, Any],
+    *,
+    family: str = "",
+    spec: str = "",
+    summary: str = "",
+    effective_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    message = summary or (conflicts[0]["message"] if conflicts else "ROCm 独立视频超分配置无效。")
+    eff: dict[str, Any] = {
+        "upscaler": spec,
+        "spec": spec,
+        "upscaler_family": family,
+        "scale": 2.0,
+        "gpu_limit": 0,
+        "gpu_device": int(doc.get("gpu_device") or 0),
+        "gpu_count": int(doc.get("gpu_count") or 1),
+    }
+    if effective_extra:
+        eff.update(effective_extra)
+    return {
+        "ok": False,
+        "cmd": [],
+        "cmd_display": "",
+        "effective": eff,
+        "vram_plan": {"level": "err", "summary": message},
+        "conflicts": conflicts,
+        "model_conflicts": [],
+        "has_errors": True,
+        "has_hard_errors": True,
+        "has_warnings": False,
+    }
+
+
+def _rocm_seedvr2_int_value(raw: Any) -> tuple[int | None, bool]:
+    """Parse an integer request/modifier value without bool/float coercion."""
+    if isinstance(raw, bool) or raw is None:
+        return None, False
+    if isinstance(raw, int):
+        return raw, True
+    text = str(raw).strip()
+    if not text or not re.fullmatch(r"[+-]?\d+", text):
+        return None, False
+    try:
+        return int(text, 10), True
+    except ValueError:
+        return None, False
+
+
+def _rocm_seedvr2_float_value(raw: Any) -> tuple[float | None, bool]:
+    if isinstance(raw, bool) or raw is None:
+        return None, False
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None, False
+    if not math.isfinite(value):
+        return None, False
+    return value, True
+
+
+def _compile_rocm_seedvr2_upscale(
+    req: 'UpscaleReq',
+    cfg: dict[str, Any],
+    doc: dict[str, Any],
+    vu: dict[str, Any],
+    scan: dict[str, Any],
+    raw_up: str,
+    base_raw: str,
+    mod_tokens: list[str],
+    conflicts: list[dict[str, Any]],
+    *,
+    out_path_str: str = "<auto>",
+    is_preview: bool = False,
+) -> dict[str, Any]:
+    """Standalone ROCm SeedVR2 3B video upscale compiler.
+
+    Only video ×2 with the SeedVR2 3B checkpoint + EMA VAE is accepted.  7B
+    weights, image inputs, non-×2 scales and RelayVSR-only modifiers are
+    reported as standard hard conflicts and never produce a command.
+    """
+
+    def require(ok: Any, cid: str, detail: str, layer: str = "L0",
+                fix_label: str = "", fix_patch: dict[str, Any] | None = None) -> None:
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer=layer, severity="error", hard=True,
+                          message=detail, fix_label=fix_label, fix_patch=fix_patch)
+
+    contract = _rocm_seedvr2_contract(vu)
+    if contract is None:
+        require(
+            False,
+            "rocm_video_upscale_engine",
+            "当前 ROCm 引擎未声明 SeedVR2 3B 视频超分能力（需要 video_upscale.seedvr2=true、seedvr2_models 含 seedvr2-3b、seedvr2_scales 含 2）；请更新引擎或改用 RelayVSR。",
+            fix_label="改用 RelayVSR",
+            fix_patch={"upscaler": "relayvsr", "scale": 2.0},
+        )
+        return _rocm_upscale_failure_plan(conflicts, doc, family="seedvr2")
+
+    base_low = str(base_raw or "").strip().lower()
+    base_norm_low = str(base_raw or "").replace("\\", "/").lower()
+    base_name_low = Path(base_norm_low).name if base_norm_low else ""
+
+    # Parse `:x2`, `:quant=...`, `:vae=...` and SeedVR2 modifiers from the upscaler spec.
+    mods: dict[str, str] = {}
+    scale_mod: float | None = None
+    scale_seen = False
+    for token in mod_tokens:
+        tok = str(token or "").strip()
+        if not tok:
+            require(False, "rocm_video_upscale_modifier", "SeedVR2 --upscaler 修饰符不能为空。",
+                    fix_label="移除空修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")})
+            continue
+        if "=" not in tok:
+            if tok[:1].lower() == "x" and len(tok) > 1:
+                if scale_seen:
+                    require(False, "rocm_video_upscale_scale", "SeedVR2 倍率修饰符重复。",
+                            fix_label="移除重复倍率", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")})
+                    continue
+                scale_seen = True
+                try:
+                    scale_mod = float(tok[1:])
+                except ValueError:
+                    scale_mod = float("nan")
+                if not math.isfinite(scale_mod):
+                    require(False, "rocm_video_upscale_scale",
+                            f"SeedVR2 3B 仅支持 2× 超分倍率，当前倍率修饰符无效：{tok}。",
+                            fix_label="设为 2×", fix_patch={"scale": 2.0})
+                    scale_mod = None
+                continue
+            require(
+                False,
+                "rocm_video_upscale_modifier",
+                f"未知的 SeedVR2 修饰符：{tok}；可用：x2、vae=、quant=、color-fix=、batch=、overlap=、tile=、tile-overlap=、noise=、seed=。",
+                fix_label="移除未知修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        key_raw, value_raw = tok.split("=", 1)
+        key = key_raw.strip().lower().replace("_", "-")
+        value = value_raw.strip()
+        if not key or not value:
+            require(False, "rocm_video_upscale_modifier",
+                    f"SeedVR2 修饰符格式无效：{tok}（键和值不能为空）。",
+                    fix_label="修正修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")})
+            continue
+        if key in ("detail", "interval"):
+            require(
+                False,
+                "rocm_video_upscale_unsupported_field",
+                f"SeedVR2 3B 不支持 RelayVSR 修饰符 `{key}`；请移除该修饰符。",
+                fix_label="移除该修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        if key not in _ROCM_SEEDVR2_MODIFIERS:
+            require(
+                False,
+                "rocm_video_upscale_modifier",
+                f"未知的 SeedVR2 修饰符 `{key}={value}`；可用：x2、vae=、quant=、color-fix=、batch=、overlap=、tile=、tile-overlap=、noise=、seed=。",
+                fix_label="移除未知修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        if key in mods:
+            require(False, "rocm_video_upscale_modifier", f"重复的 SeedVR2 修饰符：{key}。",
+                    fix_label="移除重复修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")})
+            continue
+        mods[key] = value
+
+    # Scale: ROCm SeedVR2 3B is ×2 only.
+    raw_scale = scale_mod if scale_mod is not None else (req.scale if req.scale is not None else 2.0)
+    try:
+        scale_float = float(raw_scale)
+    except (TypeError, ValueError):
+        scale_float = float("nan")
+    scale_ok = math.isfinite(scale_float) and abs(scale_float - 2.0) < 1e-6
+    if not scale_ok:
+        shown_scale = scale_mod if scale_mod is not None else (req.scale if req.scale is not None else 2.0)
+        require(
+            False,
+            "rocm_video_upscale_scale",
+            f"ROCm SeedVR2 3B 独立视频超分仅支持 2× 倍率，当前倍率：{shown_scale}；不支持 1×/4× 等其他倍率。",
+            fix_label="设为 2×", fix_patch={"scale": 2.0},
+        )
+    scale_val = 2.0
+
+    # Quantization.
+    q_raw = mods.get("quant", req.quant if req.quant is not None else "int8")
+    q_low = str(q_raw).strip().lower() or "auto"
+    allowed_quant = [q for q in contract["quant"] if q in _ROCM_UPSCALE_QUANT_MODES]
+    if not allowed_quant:
+        allowed_quant = list(_ROCM_UPSCALE_QUANT_MODES)
+    if q_low not in _ROCM_UPSCALE_QUANT_MODES or q_low not in allowed_quant:
+        require(
+            False,
+            "rocm_video_upscale_quant",
+            f"当前 ROCm 引擎不支持 SeedVR2 权重精度 {q_low}；可用：{'、'.join(allowed_quant)}。",
+            fix_label="切回 INT8", fix_patch={"quant": "int8"},
+        )
+        q_low = "int8"
+
+    # Color fix.
+    cf_raw = mods.get("color-fix", req.color_fix if req.color_fix is not None else "lab")
+    cf = str(cf_raw).strip().lower() or "lab"
+    if cf == "none":
+        cf = "off"
+    allowed_cf = [c for c in contract["color_fix"] if c in _ROCM_SEEDVR2_COLOR_FIX_MODES]
+    if not allowed_cf:
+        allowed_cf = list(_ROCM_SEEDVR2_COLOR_FIX_MODES)
+    if cf not in _ROCM_SEEDVR2_COLOR_FIX_MODES or cf not in allowed_cf:
+        require(
+            False,
+            "rocm_video_upscale_color_fix",
+            f"当前 ROCm 引擎不支持 SeedVR2 色彩校正 {cf}；可用：{'、'.join(allowed_cf)}。",
+            fix_label="恢复 lab", fix_patch={"color_fix": "lab"},
+        )
+        cf = "lab"
+
+    # Batch (0 = auto or 4n+1).
+    batch_raw = mods.get("batch", req.batch_size if req.batch_size is not None else 0)
+    batch_val, batch_ok = _rocm_seedvr2_int_value(batch_raw)
+    if not batch_ok or batch_val is None or (batch_val != 0 and (batch_val < 1 or (batch_val - 1) % 4 != 0)):
+        require(
+            False,
+            "rocm_video_upscale_batch",
+            f"SeedVR2 时序 batch 必须为 0（自动）或 4n+1（1、5、9、13…），当前：{batch_raw}。",
+            fix_label="设为自动 (0)", fix_patch={"batch_size": 0},
+        )
+        batch_val = 0
+
+    # Temporal latent overlap (>= 0).
+    overlap_raw = mods.get("overlap", req.overlap if req.overlap is not None else 2)
+    overlap_val, overlap_ok = _rocm_seedvr2_int_value(overlap_raw)
+    if not overlap_ok or overlap_val is None or overlap_val < 0:
+        require(
+            False,
+            "rocm_video_upscale_overlap",
+            f"SeedVR2 潜空间重叠帧 overlap 必须为不小于 0 的整数，当前：{overlap_raw}。",
+            fix_label="恢复默认 2", fix_patch={"overlap": 2},
+        )
+        overlap_val = 2
+
+    # Spatial tile (0 = auto or multiple of 16 >= 64).
+    tile_raw = mods.get("tile", req.tile if req.tile is not None else 0)
+    tile_val, tile_ok = _rocm_seedvr2_int_value(tile_raw)
+    if not tile_ok or tile_val is None or (tile_val != 0 and (tile_val < 64 or tile_val % 16 != 0)):
+        require(
+            False,
+            "rocm_video_upscale_tile",
+            f"SeedVR2 空域分块 tile 必须为 0（自动）或 ≥64 且为 16 的倍数，当前：{tile_raw}。",
+            fix_label="设为自动 (0)", fix_patch={"tile": 0},
+        )
+        tile_val = 0
+
+    # Tile overlap (multiple of 8 >= 0).
+    tile_overlap_raw = mods.get("tile-overlap", req.tile_overlap if req.tile_overlap is not None else 64)
+    tile_overlap_val, tile_overlap_ok = _rocm_seedvr2_int_value(tile_overlap_raw)
+    if not tile_overlap_ok or tile_overlap_val is None or tile_overlap_val < 0 or tile_overlap_val % 8 != 0:
+        require(
+            False,
+            "rocm_video_upscale_tile_overlap",
+            f"SeedVR2 分块重叠 tile-overlap 必须为 ≥0 且为 8 的倍数，当前：{tile_overlap_raw}。",
+            fix_label="恢复默认 64", fix_patch={"tile_overlap": 64},
+        )
+        tile_overlap_val = 64
+
+    # Input noise scale [0, 2].
+    noise_raw = mods.get("noise", req.noise if req.noise is not None else 1.0)
+    noise_val, noise_ok = _rocm_seedvr2_float_value(noise_raw)
+    if not noise_ok or noise_val is None or not (0.0 <= noise_val <= 2.0):
+        require(
+            False,
+            "rocm_video_upscale_noise",
+            f"SeedVR2 输入注入噪点 noise 需为 0–2 之间的数字，当前：{noise_raw}。",
+            fix_label="恢复默认 1.0", fix_patch={"noise": 1.0},
+        )
+        noise_val = 1.0
+
+    # Seed: -1 (random) from request, or non-negative integer (uint64 range).
+    if "seed" in mods:
+        seed_val, seed_ok = _rocm_seedvr2_int_value(mods["seed"])
+        if not seed_ok or seed_val is None or seed_val < 0 or seed_val > (1 << 64) - 1:
+            require(
+                False,
+                "rocm_video_upscale_seed",
+                f"SeedVR2 随机种子需为非负整数（0–{((1 << 64) - 1)}），当前：{mods['seed']}。",
+                fix_label="恢复随机 (-1)", fix_patch={"seed": -1},
+            )
+            seed_val = -1
+    else:
+        seed_raw = req.seed if req.seed is not None else -1
+        seed_val_int, seed_ok = _rocm_seedvr2_int_value(seed_raw)
+        if not seed_ok or seed_val_int is None or seed_val_int < -1 or seed_val_int > (1 << 64) - 1:
+            require(
+                False,
+                "rocm_video_upscale_seed",
+                "随机种子需为 -1 或非负整数。",
+                fix_label="恢复随机 (-1)", fix_patch={"seed": -1},
+            )
+            seed_val = -1
+        else:
+            seed_val = seed_val_int
+
+    # RelayVSR-only request fields must stay at defaults for SeedVR2.
+    try:
+        detail_val = float(1.0 if req.detail is None else req.detail)
+    except (TypeError, ValueError):
+        detail_val = float("nan")
+    if not math.isfinite(detail_val) or abs(detail_val - 1.0) > 1e-6:
+        require(
+            False,
+            "rocm_video_upscale_unsupported_field",
+            f"SeedVR2 3B 不支持 RelayVSR 参数 detail（当前：{req.detail}）；请恢复默认值 1.0。",
+            fix_label="恢复默认", fix_patch={"detail": 1.0},
+        )
+    interval_raw = req.interval if req.interval is not None else 15
+    interval_int, interval_ok = _rocm_seedvr2_int_value(interval_raw)
+    if not interval_ok or interval_int is None or interval_int != 15:
+        require(
+            False,
+            "rocm_video_upscale_unsupported_field",
+            f"SeedVR2 3B 不支持 RelayVSR 参数 interval（当前：{interval_raw}）；请恢复默认值 15。",
+            fix_label="恢复默认", fix_patch={"interval": 15},
+        )
+
+    # Resolve 3B checkpoint / reject 7B aliases or filenames.
+    matched_rec = _rocm_match_seedvr2_record(scan, base_raw)
+    alias_3b = base_low in _ROCM_SEEDVR2_ALIASES
+    alias_7b = base_low in _ROCM_SEEDVR2_7B_ALIASES
+    matched_variant = _rocm_seedvr2_record_variant(matched_rec) if matched_rec else ""
+    want_7b = alias_7b or matched_variant == "7b" or ("7b" in base_name_low and "seedvr2" in base_norm_low)
+    if want_7b:
+        require(
+            False,
+            "rocm_video_upscale_engine",
+            "ROCm 独立视频超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp（seedvr2-7b）；请改用 SeedVR2 3B。",
+            fix_label="改用 SeedVR2 3B", fix_patch={"upscaler": "seedvr2-3b", "scale": 2.0},
+        )
+        ckpt_rec = matched_rec if matched_variant == "7b" else None
+    else:
+        ckpt_rec = matched_rec if matched_variant == "3b" else None
+        if ckpt_rec is None and alias_3b:
+            ckpt_rec = _rocm_seedvr2_checkpoint(scan, "3b")
+        if ckpt_rec is None and ("seedvr2" in base_norm_low or "seedvr2" in base_name_low):
+            explicit = _rocm_seedvr2_explicit_record(base_raw)
+            if explicit is not None:
+                ckpt_rec = explicit
+        if ckpt_rec is None and Path(base_raw).is_file():
+            explicit = _rocm_seedvr2_explicit_record(base_raw)
+            if explicit is not None and _rocm_seedvr2_record_variant(explicit) == "3b":
+                ckpt_rec = explicit
+        if ckpt_rec is None:
+            require(
+                False,
+                "upscaler_ckpt_missing",
+                "未检测到 `SeedVR2 3B` 超分模型权重，请在「模型管家」一键下载配套超分包。",
+                layer="L1",
+                fix_label="改用 RelayVSR", fix_patch={"upscaler": "relayvsr", "scale": 2.0},
+            )
+
+    # Resolve EMA VAE (stock scan match or explicit `:vae=` override).
+    vae_rec: dict[str, Any] | None = None
+    vae_override_token = ""
+    if "vae" in mods:
+        vae_value = str(mods["vae"]).strip()
+        vae_rec = _rocm_match_seedvr2_vae(scan, vae_value)
+        if vae_rec is None:
+            try:
+                vae_path = Path(vae_value)
+                if vae_path.is_file():
+                    vae_rec = {
+                        "filename": vae_path.name,
+                        "abs_path": str(vae_value).replace("\\", "/"),
+                        "family": "seedvr2",
+                        "upscale_factor": 2,
+                        "from_fallback": True,
+                        "_explicit_path": True,
+                    }
+            except OSError:
+                vae_rec = None
+        if vae_rec is not None:
+            normalized_vae = str(vae_value).replace("\\", "/")
+            if ("/" in normalized_vae or vae_rec.get("_explicit_path")):
+                vae_override_token = normalized_vae
+        if vae_rec is None:
+            require(
+                False,
+                "upscaler_vae_missing",
+                f"指定的 SeedVR2 EMA VAE 不存在或未被识别：{vae_value}；请在「模型管家」补全配套 `SeedVR2 3D EMA VAE`。",
+                layer="L1",
+                fix_label="改用自动匹配 VAE", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+    else:
+        vae_rec = _rocm_seedvr2_vae(scan)
+        if ckpt_rec is not None and not want_7b and vae_rec is None:
+            require(
+                False,
+                "upscaler_vae_missing",
+                "已检测到超分模型，但缺少配套 `SeedVR2 3D EMA VAE`，请在「模型管家」补全对应 VAE。",
+                layer="L1",
+                fix_label="改用 RelayVSR", fix_patch={"upscaler": "relayvsr", "scale": 2.0},
+            )
+
+    # Pre-quantized INT8 weights cannot opt out to BF16.
+    if (ckpt_rec is not None and not want_7b and q_low == "bf16" and q_low in allowed_quant):
+        if "bf16" not in contract["weights"]:
+            require(
+                False,
+                "rocm_video_upscale_quant",
+                "当前 ROCm 引擎未声明 SeedVR2 BF16 权重支持（seedvr2_weights）。",
+                fix_label="切回 INT8", fix_patch={"quant": "int8"},
+            )
+        precision = str(ckpt_rec.get("precision") or "").lower()
+        if precision == "int8" or (precision not in ("bf16", "fp16") and not ckpt_rec.get("supports_bf16_optout")):
+            require(
+                False,
+                "upscaler_prequant_no_bf16",
+                "预压制 INT8 超分权重不支持 `:quant=bf16` 回退。",
+                fix_label="切回 INT8", fix_patch={"quant": "int8"},
+            )
+
+    # Input must be a video (no images for ROCm standalone SeedVR2).
+    in_raw = str(req.input_path or "").strip()
+    if not in_raw:
+        if not is_preview:
+            require(False, "upscale_input_missing", "请先选择要超分的输入视频或图片文件。",
+                    fix_label="选择视频输入", fix_patch={"input_path": ""})
+        in_arg = "<input_video>"
+    else:
+        if not _is_video_path(in_raw):
+            require(
+                False,
+                "rocm_video_upscale_input",
+                "ROCm SeedVR2 3B 独立视频超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），不支持图片或其他文件；图片超分请使用 CUDA 版。",
+                fix_label="改用视频输入", fix_patch={"input_path": ""},
+            )
+        elif not is_preview and not Path(in_raw).is_file():
+            require(False, "upscale_input_not_found", f"找不到输入文件：{in_raw}",
+                    fix_label="重新选择视频输入", fix_patch={"input_path": ""})
+        if in_raw.startswith("--"):
+            require(False, "rocm_video_upscale_input", "输入视频路径不能以 -- 开头。",
+                    fix_label="重新选择视频输入", fix_patch={"input_path": ""})
+        in_arg = in_raw
+
+    out_raw = str(out_path_str or "").strip()
+    validate_out = bool(out_raw and out_raw != "<auto>")
+    if validate_out:
+        out_arg = out_raw
+        if Path(out_arg).suffix.lower() != ".mp4":
+            require(False, "rocm_video_upscale_output", "ROCm 独立视频超分输出必须为新的 .mp4 文件。",
+                    fix_label="改用 .mp4 输出")
+        if in_raw and in_raw == out_arg:
+            require(False, "rocm_video_upscale_output", "输出路径不能与输入视频相同。",
+                    fix_label="更换输出路径")
+    else:
+        out_arg = "outputs/upscales/preview.mp4" if is_preview else "outputs/upscales/output.mp4"
+
+    extra_raw = str(req.extra_args or "").strip()
+    if extra_raw:
+        tokens = parse_extra_cli_args(extra_raw) or extra_raw.split()
+        token_text = " ".join(tokens)
+        require(
+            False,
+            "rocm_video_upscale_extra",
+            f"ROCm SeedVR2 3B 独立视频超分不支持附加 CLI 参数（{token_text}）；--preview / --prompt / --checkpoint 等不兼容参数不会被传给引擎。",
+            fix_label="清空附加参数", fix_patch={"extra_args": ""},
+        )
+
+    crf_raw = req.crf if req.crf is not None else 16
+    crf_val_int, crf_ok = _rocm_seedvr2_int_value(crf_raw)
+    if not crf_ok or crf_val_int is None or not (0 <= crf_val_int <= 51):
+        require(False, "rocm_video_upscale_format", "CRF 需为 0–51 的整数。",
+                fix_label="恢复默认 16", fix_patch={"crf": 16})
+        crf_val = 16
+    else:
+        crf_val = crf_val_int
+
+    pix = str(req.pix_fmt or "yuv420p").strip().lower()
+    allowed_pix_raw = vu.get("pix_fmt")
+    allowed_pix = ([str(x).lower() for x in allowed_pix_raw if isinstance(x, str)]
+                   if isinstance(allowed_pix_raw, list) and allowed_pix_raw else list(_ROCM_UPSCALE_PIX_FMTS))
+    if pix not in _ROCM_UPSCALE_PIX_FMTS or pix not in allowed_pix:
+        require(
+            False,
+            "rocm_video_upscale_format",
+            f"当前 ROCm 引擎不支持像素格式 {pix}；仅支持 yuv420p / yuv444p。",
+            fix_label="恢复 yuv420p", fix_patch={"pix_fmt": "yuv420p"},
+        )
+        pix = "yuv420p"
+
+    gpu_limit_raw = req.gpu_limit if req.gpu_limit is not None else cfg.get("gpu_limit", 0)
+    try:
+        gpu_limit = int(gpu_limit_raw or 0)
+    except (TypeError, ValueError):
+        gpu_limit = 0
+    if gpu_limit != 0:
+        require(
+            False,
+            "rocm_video_upscale_gpu_limit",
+            "ROCm 独立视频超分不支持 --gpu-limit，请关闭 GPU 占用上限。",
+            fix_label="关闭 GPU 上限", fix_patch={"gpu_limit": 0},
+        )
+        gpu_limit = 0
+
+    ffmpeg = app_attr("find_tool", _find_tool)("ffmpeg")
+    ffprobe = app_attr("find_tool", _find_tool)("ffprobe")
+    require(bool(ffmpeg), "rocm_video_upscale_ffmpeg", "请安装包含 libx264 与 AAC 的 FFmpeg。",
+            fix_label="安装 FFmpeg")
+    require(bool(ffprobe), "rocm_video_upscale_ffprobe", "需要 ffprobe 读取并核对输入/输出视频。",
+            fix_label="安装 ffprobe")
+
+    policy = cfg.get("vram_policy", "auto")
+    mode = cfg.get("vram_budget_mode", "recommended")
+    vram_budget = ""
+    if mode == "custom" and cfg.get("vram_budget_custom_gb"):
+        vram_budget = _format_vram_budget_gb(float(cfg["vram_budget_custom_gb"]))
+    elif mode == "low" or policy == "low_vram":
+        vram_budget = compute_vram_budget_presets(float(doc.get("vram_total_gb") or 0))["low_flag"]
+    if vram_budget and vu.get("vram_budget") is False:
+        require(False, "rocm_video_upscale_vram_budget", "当前 ROCm 引擎不支持 --vram-budget。",
+                fix_label="关闭显存预算")
+
+    models_dir = str(cfg.get("models_dir") or "")
+    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc)
+    ckpt_token = _rocm_seedvr2_asset_token(ckpt_rec, scan.get("available_upscalers") or []) if ckpt_rec else ""
+    if ckpt_rec is not None and not ckpt_rec.get("_explicit_path"):
+        raw_token = str(base_raw or "").replace("\\", "/")
+        abs_norm = str(ckpt_rec.get("abs_path") or "").replace("\\", "/")
+        if raw_token and (
+            raw_token.startswith("/")
+            or re.match(r"^[A-Za-z]:/", raw_token)
+            or (abs_norm and raw_token.lower() == abs_norm.lower())
+        ):
+            ckpt_token = raw_token
+    if not ckpt_token:
+        if base_low in _ROCM_SEEDVR2_ALIASES:
+            ckpt_token = "seedvr2-3b"
+        else:
+            ckpt_token = str(base_raw or "").replace("\\", "/")
+    vae_token = vae_override_token or (_rocm_seedvr2_asset_token(vae_rec, []) if vae_rec else "")
+
+    spec_parts = [ckpt_token, "x2"]
+    if q_low == "bf16":
+        spec_parts.append("quant=bf16")
+    if cf != "lab":
+        spec_parts.append(f"color-fix={cf}")
+    if batch_val > 0:
+        spec_parts.append(f"batch={batch_val}")
+    if overlap_val != 2:
+        spec_parts.append(f"overlap={overlap_val}")
+    if tile_val != 0:
+        spec_parts.append(f"tile={tile_val}")
+    if tile_val != 0 or tile_overlap_val != 64:
+        spec_parts.append(f"tile-overlap={tile_overlap_val}")
+    if abs(noise_val - 1.0) > 1e-9:
+        spec_parts.append(f"noise={noise_val:g}")
+    if seed_val >= 0:
+        spec_parts.append(f"seed={seed_val}")
+    upscaler_spec = ":".join(spec_parts)
+
+    ram_flags = compute_ram_budget_flags(cfg, spill_dir_supported=False)
+    dev_flags = app_attr("_device_cli_flags", _device_cli_flags)(doc, cfg)
+    models_args = (["--models", models_dir.replace("\\", "/")] if models_dir and not extra_roots else [])
+    cmd: list[str] = []
+    if not conflicts:
+        cmd = [str(_tela_exe()), "render", *dev_flags, "-i", in_arg, "--upscaler", upscaler_spec, *models_args]
+        if vae_token:
+            cmd += ["--vae", vae_token]
+        if vram_budget:
+            cmd += ["--vram-budget", vram_budget]
+        cmd += ram_flags
+        cmd += ["--ffmpeg", str(ffmpeg or "ffmpeg"), "--ffprobe", str(ffprobe or "ffprobe")]
+        if crf_val != 16:
+            cmd += ["--crf", str(crf_val)]
+        if pix != "yuv420p":
+            cmd += ["--pix-fmt", pix]
+        if seed_val >= 0:
+            cmd += ["--seed", str(seed_val)]
+        cmd += ["-o", out_arg]
+
+    validated = bool(contract.get("device_validated"))
+    summary = (
+        f"ROCm 独立视频超分 (SeedVR2 3B ×2 · {'已实机验证' if validated else '未实机验证'})"
+        + (f" · 显存预算 {vram_budget}" if vram_budget else "")
+    )
+    if conflicts:
+        summary = conflicts[0]["message"]
+    eff = {
+        "upscaler": upscaler_spec,
+        "upscaler_spec": upscaler_spec,
+        "spec": upscaler_spec,
+        "upscaler_family": "seedvr2",
+        "scale": scale_val,
+        "quant": q_low,
+        "color_fix": cf,
+        "batch": batch_val,
+        "batch_size": batch_val,
+        "overlap": overlap_val,
+        "tile": tile_val,
+        "tile_overlap": tile_overlap_val,
+        "noise": noise_val,
+        "vae": vae_token,
+        "seed": seed_val,
+        "crf": crf_val,
+        "pix_fmt": pix,
+        "gpu_limit": gpu_limit,
+        "gpu_device": int(doc.get("gpu_device") or 0),
+        "gpu_count": int(doc.get("gpu_count") or 1),
+        "vram_budget": vram_budget,
+        "device_validated": validated,
+        "seedvr2_device_validated": validated,
+        "model": "seedvr2-3b",
+        "rocm_video_upscale": True,
+        "rocm_seedvr2": True,
+    }
+    return {
+        "ok": not conflicts,
+        "cmd": cmd,
+        "cmd_display": _format_cmd_display(cmd) if cmd else "",
+        "effective": eff,
+        "vram_plan": {
+            "level": "err" if conflicts else "ok",
+            "summary": summary,
+            "vram_total_gb": float(doc.get("vram_total_gb") or 0.0),
+            "vram_free_gb": float(doc.get("vram_free_gb") or 0.0),
+            "vram_budget": vram_budget,
+            "commit_tight": False,
+            "use_window": False,
+        },
+        "conflicts": conflicts,
+        "model_conflicts": [],
+        "has_errors": bool(conflicts),
+        "has_hard_errors": bool(conflicts),
+        "has_warnings": False,
+    }
+
+
 def _compile_rocm_upscale(
     req: 'UpscaleReq',
     cfg: dict[str, Any],
@@ -795,12 +1652,12 @@ def _compile_rocm_upscale(
     out_path_str: str = "<auto>",
     is_preview: bool = False,
 ) -> dict[str, Any]:
-    """Standalone ROCm RelayVSR video upscale compiler (`tela render -i VIDEO --upscaler ... -o NEW.mp4`).
+    """Standalone ROCm RelayVSR/SeedVR2 video upscale compiler (`tela render -i VIDEO --upscaler ... -o NEW.mp4`).
 
     The ROCm standalone whitelist rejects `--preview`, `--preview-dir`, `--prompt`,
     `--checkpoint`, `--gpu-limit`, `--spill-dir` and every chained-generation flag.
-    This compiler emits only flags accepted by the native RelayVSR contract and
-    reports conflicts with readable messages instead of passing unsupported options.
+    This compiler emits only flags accepted by the native contract and reports
+    conflicts with readable messages instead of passing unsupported options.
     """
     conflicts: list[dict[str, Any]] = []
 
@@ -811,14 +1668,14 @@ def _compile_rocm_upscale(
     vu = _rocm_video_upscale_capability(doc)
     if not vu:
         require(False, "rocm_workflow_missing",
-                "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 独立超分能力）；CUDA 版超分不受影响。")
+                "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 或 SeedVR2 独立超分能力）；CUDA 版超分不受影响。")
         return {
             "ok": False,
             "cmd": [],
             "cmd_display": "",
             "effective": {"upscaler": "", "upscaler_family": "", "scale": 2.0, "gpu_limit": 0,
                           "gpu_device": int(doc.get("gpu_device") or 0), "gpu_count": int(doc.get("gpu_count") or 1)},
-            "vram_plan": {"level": "err", "summary": "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 独立超分能力）；CUDA 版超分不受影响。"},
+            "vram_plan": {"level": "err", "summary": "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 或 SeedVR2 独立超分能力）；CUDA 版超分不受影响。"},
             "conflicts": conflicts,
             "model_conflicts": [],
             "has_errors": True,
@@ -841,10 +1698,23 @@ def _compile_rocm_upscale(
     low_up = raw_up.lower() or "relayvsr"
     if low_up in ("", "off", "none"):
         low_up = "relayvsr"
-    is_seedvr2 = "seedvr2" in low_up
+    base_raw, up_mods = _rocm_split_upscaler_modifiers(raw_up)
+    base_low = base_raw.lower()
+    seed_probe = _rocm_match_seedvr2_record(scan, base_raw)
+    is_seedvr2 = bool(
+        seed_probe is not None
+        or "seedvr2" in base_low
+        or "seedvr2" in raw_up.replace("\\", "/").lower()
+    )
     if is_seedvr2:
+        return _compile_rocm_seedvr2_upscale(
+            req, cfg, doc, vu, scan, raw_up, base_raw, up_mods, conflicts,
+            out_path_str=out_path_str, is_preview=is_preview,
+        )
+    if not _rocm_relay_upscale_supported(vu):
         require(False, "rocm_video_upscale_engine",
-                "ROCm 独立视频超分仅支持 RelayVSR（relayvsr / relayvsr-x2 / relayvsr-x4 或已安装的 RelayVSR 权重）；SeedVR2 请使用 CUDA 版。")
+                "当前 ROCm 引擎未声明 RelayVSR 独立视频超分能力（video_upscale.models 需包含 relayvsr）；可改用 SeedVR2 3B 或更新引擎。")
+        return _rocm_upscale_failure_plan(conflicts, doc, family="relayvsr")
 
     matched_by_name: dict[str, Any] | None = None
     raw_norm = raw_up.replace("\\", "/").lower()
@@ -3156,16 +4026,41 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
     scan["swap_engine_status"] = swap_status
     scan["ready_for_swap"] = bool(ready_engines)
     vu = _rocm_video_upscale_capability({"capabilities": caps})
-    up_scales = _rocm_upscale_capability_scales(vu) if vu else []
+    relay_supported = _rocm_relay_upscale_supported(vu)
+    up_scales = _rocm_upscale_capability_scales(vu) if relay_supported else []
     ready_scales = [
         scale for scale in (2, 4)
-        if vu is not None and scale in up_scales
+        if vu is not None and relay_supported and scale in up_scales
         and _rocm_relayvsr_checkpoint(scan, scale) is not None
         and _rocm_relayvsr_vae(scan, scale) is not None
     ]
     scan["rocm_upscale_supported_scales"] = up_scales
     scan["rocm_upscale_ready_scales"] = ready_scales
-    scan["ready_for_upscale"] = bool(ready_scales)
+    seed_contract = _rocm_seedvr2_contract(vu)
+    seed_supported = seed_contract is not None
+    seed_ckpt_rec = _rocm_seedvr2_checkpoint(scan, "3b") if seed_supported else None
+    seed_vae_rec = _rocm_seedvr2_vae(scan) if seed_supported else None
+    seed_missing: list[str] = []
+    if not seed_supported:
+        seed_missing.append("capabilities.seedvr2")
+    else:
+        if seed_ckpt_rec is None:
+            seed_missing.append("checkpoint:seedvr2-3b")
+        if seed_vae_rec is None:
+            seed_missing.append("vae:seedvr2_ema_vae")
+    seed_ready = bool(seed_supported and seed_ckpt_rec is not None and seed_vae_rec is not None)
+    scan["rocm_seedvr2_supported"] = seed_supported
+    scan["rocm_seedvr2_models"] = ["seedvr2-3b"] if seed_supported else []
+    scan["rocm_seedvr2_scales"] = list(seed_contract["scales"]) if seed_contract else []
+    scan["rocm_seedvr2_quant"] = list(seed_contract["quant"]) if seed_contract else []
+    scan["rocm_seedvr2_weights"] = list(seed_contract["weights"]) if seed_contract else []
+    scan["rocm_seedvr2_color_fix"] = list(seed_contract["color_fix"]) if seed_contract else []
+    scan["rocm_seedvr2_device_validated"] = bool(seed_contract and seed_contract.get("device_validated"))
+    scan["rocm_seedvr2_missing"] = seed_missing
+    scan["rocm_seedvr2_ready"] = seed_ready
+    scan["ready_for_seedvr2_3b"] = seed_ready
+    scan["ready_for_seedvr2_7b"] = False
+    scan["ready_for_upscale"] = bool(ready_scales or seed_ready)
     inpaint_supported = _rocm_video_inpaint_supported(caps, gpu_arch)
     inpaint_missing: list[str] = []
     if inpaint_supported:

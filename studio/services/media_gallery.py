@@ -404,7 +404,7 @@ def _preview_render_plan(req: PreviewCmdReq, cfg: dict[str, Any], doc: dict[str,
             if task_kind == "swap":
                 detail = "当前 ROCm 引擎不支持视频换人工作流（需要支持 Viggle Remake Swap / remake-swap 的 gfx1100 ROCm 引擎）；CUDA 版换人不受影响。"
             elif task_kind == "upscale":
-                detail = "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 独立超分能力）；CUDA 版超分不受影响。"
+                detail = "当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 或 SeedVR2 独立超分能力）；CUDA 版超分不受影响。"
             else:
                 detail = f"当前 ROCm 引擎不支持 {task_kind} 工作流。"
             conflicts = []
@@ -1301,6 +1301,10 @@ def get_studio_status() -> dict[str, Any]:
             scan["ready_for_swap"] = False
             scan["ready_for_upscale"] = False
             scan["rocm_upscale_ready_scales"] = []
+            scan["rocm_seedvr2_ready"] = False
+            scan["ready_for_seedvr2_3b"] = False
+            if "ffmpeg" not in scan.get("rocm_seedvr2_missing", []):
+                scan.setdefault("rocm_seedvr2_missing", []).append("ffmpeg")
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):
@@ -1317,6 +1321,10 @@ def get_studio_status() -> dict[str, Any]:
             scan["ready_for_swap"] = False
             scan["ready_for_upscale"] = False
             scan["rocm_upscale_ready_scales"] = []
+            scan["rocm_seedvr2_ready"] = False
+            scan["ready_for_seedvr2_3b"] = False
+            if "hip_device" not in scan.get("rocm_seedvr2_missing", []):
+                scan.setdefault("rocm_seedvr2_missing", []).append("hip_device")
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):
