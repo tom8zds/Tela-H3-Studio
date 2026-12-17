@@ -2007,3 +2007,32 @@ test('ROCm lossless dub messages translate in en and stay symmetric across zh-CN
   assert.equal(f.i18n.text('该能力尚未在真实'),'This capability has not yet been');
   assert.equal(f.i18n.text('请将音频模式设为'),'set the audio mode to');
 });
+
+test('ROCm SeedVR2 messages translate in en and stay symmetric across zh-CN/zh-TW',async()=>{
+  const f=await fixture('en');
+  const en=JSON.parse(read('studio/static/locales/en.json'));
+  const zhCn=JSON.parse(read('studio/static/locales/zh-CN.json'));
+  const zhTw=JSON.parse(read('studio/static/locales/zh-TW.json'));
+  const expected={
+    '当前 ROCm 引擎未声明 SeedVR2 3B 独立视频超分能力（video_upscale.seedvr2 / seedvr2_models / seedvr2_scales），请更新引擎或改用 RelayVSR。':
+      'The current ROCm engine does not declare SeedVR2 3B standalone video upscaling (video_upscale.seedvr2 / seedvr2_models / seedvr2_scales); update the engine or switch to RelayVSR.',
+    'ROCm 独立视频超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。':
+      'ROCm standalone video upscaling only supports SeedVR2 3B, not SeedVR2 7B Sharp; switch to SeedVR2 3B.',
+    '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。':
+      'SeedVR2 3B main weights or EMA VAE are missing; unavailable until downloaded.',
+    'ROCm SeedVR2 3B 仅支持 2× 超分倍率，请设为 2×。':
+      'ROCm SeedVR2 3B only supports 2× upscaling; set scale to 2×.',
+    '预压制 INT8 的 SeedVR2 权重不支持 BF16，请使用 INT8。':
+      'Pre-quantized INT8 SeedVR2 weights do not support BF16; use INT8.',
+    '当前 ROCm 引擎未声明 RelayVSR 独立视频超分能力（video_upscale.models 需包含 relayvsr）；可改用 SeedVR2 3B 或更新引擎。':
+      'The current ROCm engine does not declare standalone RelayVSR video upscaling (video_upscale.models must include relayvsr); switch to SeedVR2 3B or update the engine.',
+  };
+  for(const [zh,translated] of Object.entries(expected)){
+    assert.equal(en[zh],translated);
+    assert.ok(Object.hasOwn(zhCn,zh),zh);
+    assert.ok(Object.hasOwn(zhTw,zh),zh);
+    assert.equal(f.i18n.text(zh),translated,zh);
+    assert.equal(zhCn[zh],zh);
+    assert.notEqual(zhTw[zh],zh);
+  }
+});

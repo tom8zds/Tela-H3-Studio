@@ -248,6 +248,7 @@ export function syncUpscaleField(field, val) {
   const isRelay = !upLow.includes('seedvr2');
   const isRelayX4 = isRelay && (upLow.includes('relayvsr-x4') || upLow.includes('relayvsr_x4'));
   if (isRelay) u.scale = isRelayX4 ? 4 : 2;
+  else if (rocmImageEngine()) u.scale = 2;
   [['bUpEngine', 'puEngine', u.upscaler], ['bUpScale', 'puScale', String(u.scale)], ['bUpQuant', 'puQuant', u.quant]].forEach(([a, b, v]) => {
     const ea = document.getElementById(a), eb = document.getElementById(b);
     if (ea) ea.value = v;
@@ -268,6 +269,7 @@ export function syncUpscaleField(field, val) {
   document.getElementById('bUpSeedRow')?.classList.toggle('hidden', isRelay);
   document.getElementById('puRelayOptsRow')?.classList.toggle('hidden', !isRelay);
   document.getElementById('puSeedOptsRow')?.classList.toggle('hidden', isRelay);
+  if (rocmImageEngine() && typeof setRocmUpscaleControls === 'function') setRocmUpscaleControls(false);
   invokeAction('schedulePreview');
 }
 
@@ -275,14 +277,90 @@ function _iuUpscaleAppStatus() {
   return (typeof globalThis !== 'undefined' ? globalThis.appStatus : null);
 }
 
+function _rocmStrList(raw, fallback) {
+  if (Array.isArray(raw)) {
+    const out = raw.map(v => String(v ?? '').trim().toLowerCase()).filter(Boolean);
+    if (out.length) return out;
+  }
+  return [...fallback];
+}
+
+export function rocmUpscaleSeedVr2Contract(vu) {
+  if (!vu || vu.seedvr2 !== true) return null;
+  const models = _rocmStrList(vu.seedvr2_models, []);
+  if (!models.includes('seedvr2-3b')) return null;
+  const scales = [];
+  for (const raw of (Array.isArray(vu.seedvr2_scales) ? vu.seedvr2_scales : [])) {
+    if (typeof raw === 'boolean') continue;
+    const n = Number(raw);
+    if (n === 2 && !scales.includes(n)) scales.push(n);
+  }
+  if (!scales.includes(2)) return null;
+  return {
+    models,
+    scales,
+    weights: _rocmStrList(vu.seedvr2_weights, ['int8_convrot', 'bf16']),
+    quant: _rocmStrList(vu.seedvr2_quant, ['auto', 'int8', 'bf16']),
+    color_fix: _rocmStrList(vu.seedvr2_color_fix, ['lab', 'wavelet', 'adain', 'off']),
+    device_validated: vu.seedvr2_device_validated === true,
+  };
+}
+
 export function rocmVideoUpscaleCapability() {
   if (!rocmImageEngine()) return null;
   const vu = _iuUpscaleAppStatus()?.env?.doctor?.capabilities?.video_upscale;
   if (!vu || vu.available !== true || vu.target !== 'video'
-      || !Array.isArray(vu.models) || !vu.models.includes('relayvsr')
-      || vu.standalone !== true || vu.chained !== false || vu.image !== false
-      || vu.seedvr2 !== false) return null;
+      || vu.standalone !== true || vu.chained !== false || vu.image !== false) return null;
+  if (vu.seedvr2 === true) return rocmUpscaleSeedVr2Contract(vu) ? vu : null;
+  if (vu.seedvr2 !== false) return null;
+  if (!Array.isArray(vu.models) || !vu.models.includes('relayvsr')) return null;
   return vu;
+}
+export function rocmUpscaleRelaySupported() {
+  const vu = rocmVideoUpscaleCapability();
+  if (!vu || vu.seedvr2 !== false && vu.seedvr2 !== true) return false;
+  return Array.isArray(vu.models) && vu.models.includes('relayvsr');
+}
+export function rocmSeedVr2Supported() {
+  return !!rocmUpscaleSeedVr2Contract(rocmVideoUpscaleCapability());
+}
+function _rocmSeedVr2Variant(rec) {
+  const v = String(rec?.variant || '').trim().toLowerCase();
+  if (v === '3b' || v === '7b') return v;
+  const fn = String(rec?.filename || '').toLowerCase();
+  if (fn.includes('7b')) return '7b';
+  if (fn.includes('3b') || fn.includes('seedvr2')) return '3b';
+  return '';
+}
+function _rocmSeedVr2AssetStatus() {
+  const m = _iuUpscaleAppStatus()?.models || {};
+  const ckpts = (m.available_upscalers || []).filter(u => String(u?.family || '').toLowerCase() === 'seedvr2'
+    && u?.compatible !== false && _rocmSeedVr2Variant(u) === '3b');
+  const vaes = (m.available_upscaler_vaes || []).filter(v => String(v?.family || '').toLowerCase() === 'seedvr2');
+  return { ckpts, vaes };
+}
+export function rocmSeedVr2Ready() {
+  const contract = rocmUpscaleSeedVr2Contract(rocmVideoUpscaleCapability());
+  if (!contract || !contract.scales.includes(2)) return false;
+  const m = _iuUpscaleAppStatus()?.models || {};
+  if (Array.isArray(m.available_upscalers) || Array.isArray(m.available_upscaler_vaes)) {
+    const st = _rocmSeedVr2AssetStatus();
+    return st.ckpts.length > 0 && st.vaes.length > 0;
+  }
+  if (typeof m.rocm_seedvr2_ready === 'boolean') return m.rocm_seedvr2_ready;
+  if (typeof m.ready_for_seedvr2_3b === 'boolean') return m.ready_for_seedvr2_3b;
+  return false;
+}
+export function rocmSeedVr2Bf16Allowed() {
+  const contract = rocmUpscaleSeedVr2Contract(rocmVideoUpscaleCapability());
+  if (!contract) return false;
+  if (!contract.quant.includes('bf16') || !contract.weights.includes('bf16')) return false;
+  const rec = _rocmSeedVr2AssetStatus().ckpts[0];
+  if (!rec) return false;
+  const prec = String(rec.precision || '').toLowerCase();
+  if (prec === 'int8') return false;
+  if (prec === 'bf16' || prec === 'fp16') return true;
+  return rec.supports_bf16_optout === true;
 }
 function _rocmUpscaleCapScales(vu) {
   const out = [];
@@ -294,7 +372,7 @@ function _rocmUpscaleCapScales(vu) {
   return out;
 }
 export function rocmUpscaleSupportedScales() {
-  return _rocmUpscaleCapScales(rocmVideoUpscaleCapability());
+  return rocmUpscaleRelaySupported() ? _rocmUpscaleCapScales(rocmVideoUpscaleCapability()) : [];
 }
 function _rocmUpscaleScaleOf(rec, key) {
   const n = Number(rec?.[key]);
@@ -353,6 +431,10 @@ export function setRocmUpscaleControls(initial) {
   if (typeof document === 'undefined' || !document.getElementById) return;
   const active = rocmImageEngine();
   const vu = active ? rocmVideoUpscaleCapability() : null;
+  const relaySupported = !!vu && rocmUpscaleRelaySupported();
+  const seedContract = vu ? rocmUpscaleSeedVr2Contract(vu) : null;
+  const seedSupported = !!seedContract;
+  const seedReady = seedSupported && rocmSeedVr2Ready();
   const sup = vu ? rocmUpscaleSupportedScales() : [];
   const ready = vu ? rocmUpscaleReadyScales() : [];
   const x4Ready = ready.includes(4);
@@ -372,14 +454,26 @@ export function setRocmUpscaleControls(initial) {
   if (vu) {
     let target = String(u.upscaler || 'relayvsr').trim().toLowerCase();
     if (target === 'relayvsr-x2' || target === 'relayvsr_x2') target = 'relayvsr';
-    if (!['relayvsr', 'relayvsr-x4'].includes(target)) target = 'relayvsr';
-    if (target === 'relayvsr-x4' && !x4Ready) target = 'relayvsr';
-    if (target === 'relayvsr' && !sup.includes(2) && x4Ready) target = 'relayvsr-x4';
+    if (target === 'seedvr2' || target === 'seedvr2_3b') target = 'seedvr2-3b';
+    if (target.includes('seedvr2')) {
+      if (!(target === 'seedvr2-3b' && seedSupported && seedReady)) {
+        target = relaySupported ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
+      }
+    } else if (!['relayvsr', 'relayvsr-x4'].includes(target)) {
+      target = relaySupported ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
+    }
+    if (target === 'relayvsr-x4' && (!relaySupported || !x4Ready)) target = sup.includes(2) ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
+    if (target === 'relayvsr' && !relaySupported) target = seedReady ? 'seedvr2-3b' : 'relayvsr';
+    if (target === 'relayvsr' && relaySupported && !sup.includes(2) && x4Ready) target = 'relayvsr-x4';
+    if (target === 'seedvr2-3b' && !(seedSupported && seedReady)) target = 'relayvsr';
     u.upscaler = target;
-    u.scale = target === 'relayvsr-x4' ? 4 : 2;
-    const allowedQuant = Array.isArray(vu.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16'];
+    const isSeed = target === 'seedvr2-3b';
+    u.scale = isSeed ? 2 : (target === 'relayvsr-x4' ? 4 : 2);
+    const allowedQuant = isSeed
+      ? (seedContract?.quant?.length ? seedContract.quant : ['auto', 'int8', 'bf16'])
+      : (Array.isArray(vu.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16']);
     const q = String(u.quant || 'int8').toLowerCase();
-    const bf16Ok = rocmUpscaleBf16Allowed(u.scale);
+    const bf16Ok = isSeed ? rocmSeedVr2Bf16Allowed() : rocmUpscaleBf16Allowed(u.scale);
     // The select exposes int8/bf16 only; capability-only "auto" normalizes to the
     // executable default while the compiler still accepts explicit auto overrides.
     if (q === 'bf16' && allowedQuant.includes('bf16') && bf16Ok) u.quant = 'bf16';
@@ -402,15 +496,27 @@ export function setRocmUpscaleControls(initial) {
       if (!vu) {
         dis = true;
         title = '当前 ROCm 引擎不支持独立视频超分';
-      } else if (v.includes('seedvr2')) {
+      } else if (v.includes('7b')) {
         dis = true;
-        title = 'ROCm 独立超分仅支持 RelayVSR';
+        title = seedSupported
+          ? 'ROCm 独立视频超分仅支持 SeedVR2 3B，不支持 7B Sharp'
+          : (relaySupported ? 'ROCm 独立超分仅支持 RelayVSR' : 'ROCm 独立视频超分仅支持 SeedVR2 3B');
+      } else if (v.includes('seedvr2')) {
+        dis = !(seedSupported && seedReady);
+        if (dis) {
+          if (!seedSupported) title = relaySupported ? 'ROCm 独立超分仅支持 RelayVSR' : '当前 ROCm 引擎未声明 SeedVR2 3B 超分能力';
+          else title = '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用';
+        }
       } else if (v === 'relayvsr-x4') {
-        dis = !sup.includes(4) || !x4Ready;
-        if (dis) title = !sup.includes(4) ? '当前 ROCm 引擎未声明 ×4 倍率' : '缺少 RelayVSR ×4 主权重或 VAE，未下载前不可用';
+        dis = !relaySupported || !sup.includes(4) || !x4Ready;
+        if (dis) {
+          title = !relaySupported
+            ? '当前 ROCm 引擎未声明 RelayVSR 超分能力'
+            : (!sup.includes(4) ? '当前 ROCm 引擎未声明 ×4 倍率' : '缺少 RelayVSR ×4 主权重或 VAE，未下载前不可用');
+        }
       } else if (v === 'relayvsr' || v === 'relayvsr-x2') {
-        dis = !sup.includes(2);
-        if (dis) title = '当前 ROCm 引擎未声明 ×2 倍率';
+        dis = !relaySupported || !sup.includes(2);
+        if (dis) title = !relaySupported ? '当前 ROCm 引擎未声明 RelayVSR 超分能力' : '当前 ROCm 引擎未声明 ×2 倍率';
       }
       const orig = _rocmUpscaleOrig.get(opt) || { title: '' };
       opt.disabled = dis;
@@ -424,8 +530,13 @@ export function setRocmUpscaleControls(initial) {
     const sel = document.getElementById(id);
     if (!sel) continue;
     _rocmUpscaleSaveOrig(sel);
-    const allowedAllowed = Array.isArray(vu?.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16'];
-    const bf16Ok = vu ? rocmUpscaleBf16Allowed(u.scale) : false;
+    const isSeed = String(u.upscaler || '').toLowerCase().includes('seedvr2');
+    const allowedAllowed = vu
+      ? (isSeed
+        ? (seedContract?.quant?.length ? seedContract.quant : ['auto', 'int8', 'bf16'])
+        : (Array.isArray(vu.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16']))
+      : ['auto', 'int8', 'bf16'];
+    const bf16Ok = vu ? (isSeed ? rocmSeedVr2Bf16Allowed() : rocmUpscaleBf16Allowed(u.scale)) : false;
     for (const opt of [...(sel.options || [])]) {
       _rocmUpscaleSaveOrig(opt);
       const v = String(opt.value || '').toLowerCase();
@@ -499,6 +610,11 @@ registerActions({
 if (typeof globalThis !== 'undefined') {
   Object.assign(globalThis, {
     rocmVideoUpscaleCapability,
+    rocmUpscaleRelaySupported,
+    rocmUpscaleSeedVr2Contract,
+    rocmSeedVr2Supported,
+    rocmSeedVr2Ready,
+    rocmSeedVr2Bf16Allowed,
     rocmUpscaleSupportedScales,
     rocmUpscaleReadyScales,
     rocmUpscaleBf16Allowed,

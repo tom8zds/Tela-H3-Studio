@@ -2627,4 +2627,247 @@ if (!CHROME) {
     } finally { await noModes.close(); }
   });
 
+  test('ROCm SeedVR2 3B is gated by capability, 3B weights/VAE and video-only inputs', async () => {
+    const seedVu = {
+      available: true, target: 'video', models: ['relayvsr', 'seedvr2-3b'],
+      aliases: ['relayvsr', 'relayvsr-x2', 'relayvsr-x4', 'seedvr2', 'seedvr2-3b'],
+      scales: [2, 4], weights: ['int8_convrot', 'bf16'], quant: ['auto', 'int8', 'bf16'],
+      standalone: true, chained: false, image: false, seedvr2: true,
+      seedvr2_models: ['seedvr2-3b'], seedvr2_scales: [2],
+      seedvr2_weights: ['int8_convrot', 'bf16'], seedvr2_quant: ['auto', 'int8', 'bf16'],
+      seedvr2_color_fix: ['lab', 'wavelet', 'adain', 'off'], seedvr2_device_validated: false,
+      preserve_fps: true, preserve_audio: true, audio_codec: 'aac', output_format: 'mp4',
+      pix_fmt: ['yuv420p', 'yuv444p'], vram_budget: true, device_validated: false,
+      cli: 'tela render -i VIDEO --upscaler seedvr2-3b -o NEW.mp4',
+    };
+    const relayCkpt = {
+      filename: 'relayvsr_x2_lightx2v_int8_convrot.safetensors', family: 'relayvsr',
+      scale_factor: 2, precision: 'int8', compatible: true,
+    };
+    const relayVae = {
+      filename: 'relayvsr_flash_vae_x2_fp32.safetensors', family: 'relayvsr', upscale_factor: 2,
+    };
+    const seedCkpt = {
+      filename: 'seedvr2_3b_int8_convrot.safetensors', family: 'seedvr2', variant: '3b',
+      scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true,
+    };
+    const seedVae = {
+      filename: 'seedvr2_ema_vae_fp16.safetensors', family: 'seedvr2', upscale_factor: 2,
+    };
+    const status = rocmStatus();
+    status.env.doctor.capabilities.video_upscale = seedVu;
+    status.models.available_upscalers = [relayCkpt, seedCkpt];
+    status.models.available_upscaler_vaes = [relayVae, seedVae];
+    status.models.rocm_upscale_supported_scales = [2, 4];
+    status.models.rocm_upscale_ready_scales = [2];
+    status.models.rocm_seedvr2_supported = true;
+    status.models.rocm_seedvr2_ready = true;
+    status.models.ready_for_seedvr2_3b = true;
+    status.models.ready_for_seedvr2_7b = false;
+    const h = await startHarness(status);
+    try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 150))');
+      }
+      await h.eval('loadStatus()');
+      const res = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        const helpers = {
+          cap: !!rocmVideoUpscaleCapability(),
+          relay: rocmUpscaleRelaySupported(),
+          seedSupported: rocmSeedVr2Supported(),
+          seedReady: rocmSeedVr2Ready(),
+          seedBf16: rocmSeedVr2Bf16Allowed(),
+          sup: rocmUpscaleSupportedScales(),
+          ready: rocmUpscaleReadyScales(),
+        };
+        // Preseed invalid 7B state: must coerce back to RelayVSR without breaking defaults.
+        state.upscale.upscaler = 'seedvr2-7b';
+        state.upscale.scale = 4;
+        state.upscale.quant = 'bf16';
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        setRocmUpscaleControls(false);
+        const coerced = {
+          upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant,
+        };
+        // Enable SeedVR2 3B and carry upstream modifier fields in the payload.
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.scale = 2;
+        state.upscale.quant = 'int8';
+        state.upscale.colorFix = 'wavelet';
+        state.upscale.batchSize = 5;
+        state.upscale.overlap = 0;
+        state.upscale.tile = 512;
+        state.upscale.tileOverlap = 64;
+        state.upscale.noise = 0.5;
+        setRocmUpscaleControls(false);
+        const engSnap = id => {
+          const el = document.getElementById(id);
+          return {
+            disabled: el.disabled, value: el.value,
+            opts: [...el.options].map(o => ({ v: o.value, d: o.disabled, t: o.title })),
+          };
+        };
+        const quantSnap = id => {
+          const el = document.getElementById(id);
+          return { value: el.value, opts: [...el.options].map(o => ({ v: o.value, d: o.disabled, t: o.title })) };
+        };
+        const out = {
+          helpers, coerced,
+          state: {
+            upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant,
+          },
+          bEngine: engSnap('bUpEngine'), pEngine: engSnap('puEngine'),
+          bQuant: quantSnap('bUpQuant'), pQuant: quantSnap('puQuant'),
+          bScale: { disabled: document.getElementById('bUpScale').disabled, value: document.getElementById('bUpScale').value },
+          pScale: { disabled: document.getElementById('puScale').disabled, value: document.getElementById('puScale').value },
+          rows: {
+            bRelayHidden: document.getElementById('bUpRelayRow').classList.contains('hidden'),
+            bSeedHidden: document.getElementById('bUpSeedRow').classList.contains('hidden'),
+            pRelayHidden: document.getElementById('puRelayOptsRow').classList.contains('hidden'),
+            pSeedHidden: document.getElementById('puSeedOptsRow').classList.contains('hidden'),
+          },
+          payload: buildTaskPayload(true),
+          validateVideo: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+        state.upscale.inputPath = '/mock/clip.png';
+        out.validateImage = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        state.upscale.upscaler = 'seedvr2-7b';
+        out.validate7b = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.upscaler = 'seedvr2-3b';
+        return out;
+      })()`);
+      assert.deepEqual(res.helpers, {
+        cap: true, relay: true, seedSupported: true, seedReady: true,
+        seedBf16: false, sup: [2, 4], ready: [2],
+      });
+      assert.deepEqual(res.coerced, { upscaler: 'relayvsr', scale: 2, quant: 'int8' });
+      assert.deepEqual(res.state, { upscaler: 'seedvr2-3b', scale: 2, quant: 'int8' });
+      const bOpts = Object.fromEntries(res.bEngine.opts.map(o => [o.v, o]));
+      assert.equal(bOpts.relayvsr.d, false);
+      assert.equal(bOpts['relayvsr-x4'].d, true);
+      assert.equal(bOpts['seedvr2-3b'].d, false);
+      assert.equal(bOpts['seedvr2-7b'].d, true);
+      assert.match(bOpts['seedvr2-7b'].t, /7B Sharp/);
+      assert.equal(res.bEngine.value, 'seedvr2-3b');
+      assert.equal(res.pEngine.opts.find(o => o.v === 'seedvr2-3b').d, false);
+      assert.equal(res.pEngine.opts.find(o => o.v === 'seedvr2-7b').d, true);
+      assert.equal(res.bQuant.opts.find(o => o.v === 'bf16').d, true);
+      assert.match(res.bQuant.opts.find(o => o.v === 'bf16').t, /当前超分权重不支持 BF16/);
+      assert.deepEqual(res.bScale, { disabled: true, value: '2' });
+      assert.deepEqual(res.pScale, { disabled: true, value: '2' });
+      assert.deepEqual(res.rows, { bRelayHidden: true, bSeedHidden: false, pRelayHidden: true, pSeedHidden: false });
+      assert.equal(res.payload.upscaler, 'seedvr2-3b');
+      assert.equal(res.payload.scale, 2);
+      assert.equal(res.payload.quant, 'int8');
+      assert.equal(res.payload.color_fix, 'wavelet');
+      assert.equal(res.payload.batch_size, 5);
+      assert.equal(res.payload.overlap, 0);
+      assert.equal(res.payload.tile, 512);
+      assert.equal(res.payload.tile_overlap, 64);
+      assert.equal(res.payload.noise, 0.5);
+      assert.equal(res.validateVideo, '');
+      assert.match(res.validateImage, /仅支持视频输入/);
+      assert.match(res.validate7b, /仅支持 SeedVR2 3B/);
+
+      // BF16 weights unlock the bf16 option and pass through the payload.
+      status.models.available_upscalers = [relayCkpt, {
+        ...seedCkpt, filename: 'seedvr2_3b_bf16.safetensors', precision: 'bf16', supports_bf16_optout: true,
+      }];
+      await h.eval('loadStatus()');
+      const bf16 = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.scale = 2;
+        state.upscale.quant = 'bf16';
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        setRocmUpscaleControls(false);
+        const bfOpt = [...document.getElementById('bUpQuant').options].find(o => o.value === 'bf16');
+        return {
+          allowed: rocmSeedVr2Bf16Allowed(),
+          quant: state.upscale.quant,
+          bfDisabled: bfOpt.disabled,
+          payload: buildTaskPayload(true),
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.equal(bf16.allowed, true);
+      assert.equal(bf16.quant, 'bf16');
+      assert.equal(bf16.bfDisabled, false);
+      assert.equal(bf16.payload.quant, 'bf16');
+      assert.equal(bf16.validate, '');
+
+      // Missing EMA VAE disables SeedVR2 3B with a readable title and blocks validation.
+      status.models.available_upscaler_vaes = [relayVae];
+      status.models.rocm_seedvr2_ready = false;
+      status.models.ready_for_seedvr2_3b = false;
+      await h.eval('loadStatus()');
+      const missing = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        setRocmUpscaleControls(false);
+        const seedOpt = [...document.getElementById('puEngine').options].find(o => o.value === 'seedvr2-3b');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant };
+        state.upscale.upscaler = 'seedvr2-3b';
+        return {
+          ready: rocmSeedVr2Ready(),
+          optDisabled: seedOpt.disabled,
+          optTitle: seedOpt.title,
+          coerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.equal(missing.ready, false);
+      assert.equal(missing.optDisabled, true);
+      assert.match(missing.optTitle, /缺少 SeedVR2 3B 主权重或 EMA VAE/);
+      assert.equal(missing.coerced.upscaler, 'relayvsr');
+      assert.match(missing.validate, /缺少 SeedVR2 3B 主权重或 EMA VAE/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+
+    // SeedVR2-only engine: RelayVSR options close and the default selects SeedVR2 3B.
+    const seedOnlyStatus = rocmStatus();
+    seedOnlyStatus.env.doctor.capabilities.video_upscale = { ...seedVu, models: ['seedvr2-3b'] };
+    seedOnlyStatus.models.available_upscalers = [seedCkpt];
+    seedOnlyStatus.models.available_upscaler_vaes = [seedVae];
+    seedOnlyStatus.models.rocm_seedvr2_ready = true;
+    seedOnlyStatus.models.ready_for_seedvr2_3b = true;
+    const h2 = await startHarness(seedOnlyStatus);
+    try {
+      await h2.eval('loadStatus()');
+      const res = await h2.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        setRocmUpscaleControls(false);
+        const eng = document.getElementById('puEngine');
+        return {
+          relay: rocmUpscaleRelaySupported(),
+          seedReady: rocmSeedVr2Ready(),
+          sup: rocmUpscaleSupportedScales(),
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          relayOptDisabled: [...eng.options].find(o => o.value === 'relayvsr').disabled,
+          seedOptDisabled: [...eng.options].find(o => o.value === 'seedvr2-3b').disabled,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.equal(res.relay, false);
+      assert.equal(res.seedReady, true);
+      assert.deepEqual(res.sup, []);
+      assert.deepEqual(res.state, { upscaler: 'seedvr2-3b', scale: 2 });
+      assert.equal(res.relayOptDisabled, true);
+      assert.equal(res.seedOptDisabled, false);
+      assert.equal(res.validate, '');
+      assert.equal(h2.exceptions.length, 0, JSON.stringify(h2.exceptions));
+    } finally { await h2.close(); }
+  });
+
 }
