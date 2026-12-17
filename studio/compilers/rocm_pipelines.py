@@ -585,6 +585,12 @@ _ROCM_SEEDVR2_IMAGE_FORMATS = ("png", "jpg", "jpeg", "webp")
 _ROCM_SEEDVR2_IMAGE_MODIFIERS = (
     "vae", "quant", "color-fix", "tile", "tile-overlap", "noise", "seed",
 )
+_ROCM_RELAYVSR_IMAGE_FORMATS = ("png", "jpg", "jpeg", "webp")
+_ROCM_RELAYVSR_IMAGE_MODES = (2, 4)
+_ROCM_RELAYVSR_IMAGE_MODIFIER_KEYS = ("quant", "detail", "interval", "vae", "seed")
+_ROCM_RELAYVSR_IMAGE_MODIFIERS = (
+    "x2", "x4", "quant", "detail", "interval", "vae", "seed",
+)
 _ROCM_SEEDVR2_IMAGE_INPUT_EXTS = (
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif",
     ".ppm", ".pgm", ".pbm", ".avif",
@@ -796,6 +802,93 @@ def _rocm_seedvr2_image_contract(vu: dict[str, Any] | None) -> dict[str, Any] | 
     }
 
 
+def _rocm_relayvsr_image_contract(vu: dict[str, Any] | None) -> dict[str, Any] | None:
+    """RelayVSR still-image contract declared under ``video_upscale``.
+
+    The image-capable engine switches the legacy ``image`` flag to ``true`` and
+    additionally declares ``relayvsr_image=true`` plus formats/modes/modifiers.
+    Legacy relay-only engines keep ``image=false`` and are rejected with a
+    readable conflict.  A declared ``image_supported_models`` list must include
+    ``relayvsr``.
+    """
+    if not isinstance(vu, dict):
+        return None
+    if vu.get("image") is not True or vu.get("relayvsr_image") is not True:
+        return None
+    raw_models = vu.get("image_supported_models")
+    if isinstance(raw_models, list):
+        models = [str(v).strip().lower() for v in raw_models if isinstance(v, str) and v.strip()]
+        if _ROCM_UPSCALE_MODEL not in models:
+            return None
+    raw_formats = vu.get("relayvsr_image_formats")
+    formats: list[str] = []
+    if isinstance(raw_formats, list):
+        for value in raw_formats:
+            if not isinstance(value, str):
+                continue
+            fmt = value.strip().lower().lstrip(".")
+            if fmt in _ROCM_RELAYVSR_IMAGE_FORMATS and fmt not in formats:
+                formats.append(fmt)
+    if not formats:
+        return None
+    raw_modes = vu.get("relayvsr_image_modes")
+    modes: list[int] = []
+    if isinstance(raw_modes, list):
+        for value in raw_modes:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int) and value in _ROCM_RELAYVSR_IMAGE_MODES:
+                if value not in modes:
+                    modes.append(value)
+                continue
+            if isinstance(value, str):
+                token = value.strip().lower()
+                if token in ("x2", "2") and 2 not in modes:
+                    modes.append(2)
+                elif token in ("x4", "4") and 4 not in modes:
+                    modes.append(4)
+    if not modes:
+        return None
+    modes.sort()
+    raw_modifiers = vu.get("relayvsr_image_modifiers")
+    modifiers: list[str] = []
+    if isinstance(raw_modifiers, list):
+        for value in raw_modifiers:
+            if not isinstance(value, str):
+                continue
+            mod = value.strip().lower().replace("_", "-")
+            if mod in _ROCM_RELAYVSR_IMAGE_MODIFIERS and mod not in modifiers:
+                modifiers.append(mod)
+        if not modifiers:
+            modifiers = list(_ROCM_RELAYVSR_IMAGE_MODIFIERS)
+    else:
+        modifiers = list(_ROCM_RELAYVSR_IMAGE_MODIFIERS)
+    return {
+        "formats": formats,
+        "modes": modes,
+        "modifiers": modifiers,
+        "device_validated": vu.get("relayvsr_image_device_validated") is True,
+        "single_frame": vu.get("relayvsr_image_single_frame") is not False,
+        "no_audio": vu.get("relayvsr_image_no_audio") is not False,
+        "cli": str(vu.get("relayvsr_image_cli") or ""),
+    }
+
+
+def _rocm_relayvsr_image_input_ext(path: str) -> str:
+    """Return the lower-case supported RelayVSR image extension (no dot)."""
+    return _rocm_seedvr2_image_input_ext(path)
+
+
+def _rocm_relayvsr_image_route_supported(vu: dict[str, Any] | None) -> bool:
+    """Whether RelayVSR image requests are executable on this engine contract."""
+    if _rocm_relayvsr_image_contract(vu) is None:
+        return False
+    models = vu.get("models") if isinstance(vu, dict) else None
+    if isinstance(models, list) and _ROCM_UPSCALE_MODEL not in models:
+        return False
+    return True
+
+
 def _rocm_seedvr2_image_input_ext(path: str) -> str:
     """Return the lower-case image extension (no dot) for an image-like path."""
     raw = str(path or "").strip()
@@ -825,11 +918,13 @@ def _rocm_relay_upscale_supported(vu: dict[str, Any] | None) -> bool:
 def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Return the standalone ROCm video upscale capability contract.
 
-    Legacy engines report only RelayVSR (``seedvr2=false`` and ``models``
-    containing ``relayvsr``).  Engines with ``seedvr2=true`` must declare the
-    3B video contract (``seedvr2_models`` includes ``seedvr2-3b`` and
-    ``seedvr2_scales`` includes ``2``).  Chained or image upscaling remains
-    outside the standalone ROCm contract.
+    Legacy engines report ``image=false`` (RelayVSR-only, optionally with
+    ``seedvr2_image=true`` for SeedVR2 3B still images).  Image-capable engines
+    report ``image=true`` together with ``relayvsr_image=true`` and a valid
+    ``relayvsr_image_*`` contract (formats + x2/x4 modes); ``image=true``
+    without that contract stays rejected like the pre-image engines.  Engines
+    with ``seedvr2=true`` must declare the 3B video contract.  Chained upscaling
+    remains outside the standalone ROCm contract.
     """
     caps = doc.get("capabilities") if isinstance(doc, dict) else None
     if not isinstance(caps, dict):
@@ -841,7 +936,18 @@ def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None
         return None
     if vu.get("standalone") is not True:
         return None
-    if vu.get("chained") is not False or vu.get("image") is not False:
+    if vu.get("chained") is not False:
+        return None
+    image_flag = vu.get("image")
+    if image_flag is False:
+        pass
+    elif image_flag is True:
+        if _rocm_relayvsr_image_contract(vu) is None:
+            # Mixed/new engine with image=true but an incomplete relayvsr_image
+            # declaration must not take down a valid SeedVR2 contract.
+            if vu.get("seedvr2") is not True or _rocm_seedvr2_contract(vu) is None:
+                return None
+    else:
         return None
     if vu.get("seedvr2") is True:
         if _rocm_seedvr2_contract(vu) is not None:
@@ -1908,6 +2014,629 @@ def _compile_rocm_seedvr2_upscale(
     }
 
 
+def _compile_rocm_relayvsr_image_upscale(
+    req: 'UpscaleReq',
+    cfg: dict[str, Any],
+    doc: dict[str, Any],
+    vu: dict[str, Any],
+    scan: dict[str, Any],
+    raw_up: str,
+    base_raw: str,
+    mod_tokens: list[str],
+    conflicts: list[dict[str, Any]],
+    *,
+    out_path_str: str = "<auto>",
+    is_preview: bool = False,
+) -> dict[str, Any]:
+    """Standalone ROCm RelayVSR still-image upscale compiler.
+
+    Accepts PNG/JPEG/WebP still images with RelayVSR x2/x4 (aliases, weight
+    filename/path plus `:x2|:x4`, `:quant=`, `:detail=`, `:interval=`, `:vae=`
+    and `:seed=` modifiers) only when the engine declares the RelayVSR image
+    contract.  Still images need no ffmpeg/ffprobe and never emit video-only
+    flags such as `--crf`/`--pix-fmt`.
+    """
+
+    def require(ok: Any, cid: str, detail: str, layer: str = "L0",
+                fix_label: str = "", fix_patch: dict[str, Any] | None = None) -> None:
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer=layer, severity="error", hard=True,
+                          message=detail, fix_label=fix_label, fix_patch=fix_patch)
+
+    contract = _rocm_relayvsr_image_contract(vu)
+    if contract is None:
+        require(
+            False,
+            "rocm_video_upscale_input",
+            "当前 ROCm 引擎仅支持视频输入的超分（未声明 RelayVSR 静态图像超分能力 image/relayvsr_image）；图片超分请更新引擎或改用 SeedVR2 3B / CUDA 版。",
+            fix_label="改用视频输入", fix_patch={"input_path": ""},
+        )
+        return _rocm_upscale_failure_plan(
+            conflicts, doc, family="relayvsr", spec=str(raw_up or ""),
+            effective_extra={"target": "image", "image": True},
+        )
+    if not _rocm_relayvsr_image_route_supported(vu):
+        require(
+            False,
+            "rocm_video_upscale_engine",
+            "当前 ROCm 引擎未声明 RelayVSR 独立图像超分能力（video_upscale.models 需包含 relayvsr）；可改用 SeedVR2 3B 或更新引擎。",
+            fix_label="改用 SeedVR2 3B", fix_patch={"upscaler": "seedvr2-3b", "scale": 2.0},
+        )
+        return _rocm_upscale_failure_plan(
+            conflicts, doc, family="relayvsr", spec=str(raw_up or ""),
+            effective_extra={"target": "image", "image": True},
+        )
+
+    raw_norm = str(raw_up or "").replace("\\", "/")
+    base_norm = str(base_raw or "").replace("\\", "/")
+    base_norm_low = base_norm.lower()
+    base_name_low = Path(base_norm_low).name if base_norm_low else ""
+    base_low = base_norm_low.strip()
+    if not base_low:
+        base_low = "relayvsr"
+        base_norm_low = "relayvsr"
+
+    # Parse `:x2|:x4` and keyed RelayVSR modifiers from the upscaler spec.
+    mods: dict[str, str] = {}
+    scale_mod: int | None = None
+    scale_mod_seen = False
+    declared_modifiers = set(contract["modifiers"])
+    allowed_keys = {k for k in _ROCM_RELAYVSR_IMAGE_MODIFIER_KEYS if k in declared_modifiers}
+    modifier_help = "、".join(contract["modifiers"])
+    for token in mod_tokens:
+        tok = str(token or "").strip()
+        if not tok:
+            require(
+                False, "rocm_video_upscale_modifier",
+                "RelayVSR --upscaler 修饰符不能为空。",
+                fix_label="移除空修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        if "=" not in tok:
+            low = tok.lower()
+            if low[:1] == "x" and len(low) > 1:
+                if scale_mod_seen:
+                    require(
+                        False, "rocm_video_upscale_scale",
+                        "RelayVSR 倍率修饰符重复。",
+                        fix_label="移除重复倍率", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+                    )
+                    continue
+                scale_mod_seen = True
+                if low not in ("x2", "x4"):
+                    require(
+                        False, "rocm_video_upscale_scale",
+                        f"RelayVSR 图像超分仅支持 ×2 或 ×4，当前倍率修饰符无效：{tok}。",
+                        fix_label="设为 ×2 或 ×4",
+                    )
+                    continue
+                scale_mod = int(low[1:])
+                continue
+            require(
+                False, "rocm_video_upscale_modifier",
+                f"未知的 RelayVSR 修饰符：{tok}；可用：{modifier_help}。",
+                fix_label="移除未知修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        key_raw, value_raw = tok.split("=", 1)
+        key = key_raw.strip().lower().replace("_", "-")
+        value = value_raw.strip()
+        if not key or not value:
+            require(
+                False, "rocm_video_upscale_modifier",
+                f"RelayVSR 修饰符格式无效：{tok}（键和值不能为空）。",
+                fix_label="修正修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        if key not in _ROCM_RELAYVSR_IMAGE_MODIFIER_KEYS:
+            require(
+                False, "rocm_video_upscale_modifier",
+                f"未知的 RelayVSR 修饰符 `{key}={value}`；可用：{modifier_help}。",
+                fix_label="移除未知修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        if key not in allowed_keys:
+            require(
+                False, "rocm_video_upscale_modifier",
+                f"当前 ROCm 引擎的图像超分不支持修饰符 `{key}`；可用：{modifier_help}。",
+                fix_label="移除该修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        if key in mods:
+            require(
+                False, "rocm_video_upscale_modifier",
+                f"重复的 RelayVSR 修饰符：{key}。",
+                fix_label="移除重复修饰符", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+            continue
+        mods[key] = value
+
+    # Requested scale (2 or 4).
+    raw_scale_req = req.scale if req.scale is not None else 2.0
+    try:
+        req_scale_float = float(raw_scale_req)
+    except (TypeError, ValueError):
+        req_scale_float = float("nan")
+    scale_ok = (
+        math.isfinite(req_scale_float)
+        and abs(req_scale_float - round(req_scale_float)) < 1e-6
+        and int(round(req_scale_float)) in _ROCM_RELAYVSR_IMAGE_MODES
+    )
+    if scale_ok:
+        req_scale = int(round(req_scale_float))
+    else:
+        req_scale = 2
+        require(
+            False, "rocm_video_upscale_scale",
+            f"ROCm RelayVSR 图像超分仅支持 2× 或 4×，当前倍率：{raw_scale_req}。",
+            fix_label="设为 2×", fix_patch={"scale": 2.0},
+        )
+
+    # Match a scanned RelayVSR checkpoint by filename/path.
+    matched_by_name: dict[str, Any] | None = None
+    for rec in scan.get("available_upscalers") or []:
+        if not isinstance(rec, dict) or str(rec.get("family") or "").lower() != "relayvsr":
+            continue
+        if rec.get("compatible") is False:
+            continue
+        fn = str(rec.get("filename") or "").replace("\\", "/").lower()
+        ap = str(rec.get("abs_path") or "").replace("\\", "/").lower()
+        if base_norm_low and (
+            base_norm_low == fn
+            or base_norm_low == ap
+            or base_name_low == Path(fn).name
+            or (ap and base_name_low == Path(ap).name)
+        ):
+            matched_by_name = rec
+            break
+
+    base_constraint: int | None = None
+    if matched_by_name is not None:
+        base_constraint = _rocm_upscale_record_scale(matched_by_name, "scale_factor")
+    elif base_low in ("relayvsr-x4", "relayvsr_x4"):
+        base_constraint = 4
+    elif base_low in ("relayvsr-x2", "relayvsr_x2"):
+        base_constraint = 2
+    elif base_low in ("relayvsr", "relayvsr-x2", "relayvsr_x2", "relayvsr-x4", "relayvsr_x4"):
+        base_constraint = None
+    else:
+        require(
+            False, "rocm_video_upscale_engine",
+            f"不支持的超分引擎或模型：{raw_up}；ROCm 图像超分仅支持 RelayVSR（relayvsr / relayvsr-x2 / relayvsr-x4 / 权重文件名）与 SeedVR2 3B。",
+            fix_label="改用 RelayVSR", fix_patch={"upscaler": "relayvsr", "scale": 2.0},
+        )
+        return _rocm_upscale_failure_plan(
+            conflicts, doc, family="relayvsr", spec=str(raw_up or ""),
+            effective_extra={"target": "image", "image": True},
+        )
+
+    want_scale = 2
+    if base_constraint is not None:
+        if scale_mod is not None and scale_mod != base_constraint:
+            require(
+                False, "rocm_video_upscale_scale",
+                f"所选 RelayVSR 模型固定为 ×{base_constraint}，与倍率修饰符 x{scale_mod} 不一致；请选择匹配的倍率。",
+                fix_label=f"设为 ×{base_constraint}", fix_patch={"scale": float(base_constraint)},
+            )
+        want_scale = base_constraint
+        if scale_mod is None and scale_ok and req_scale != base_constraint:
+            if base_low in ("relayvsr-x4", "relayvsr_x4"):
+                detail = "RelayVSR ×4 固定为 4×，请将倍率设为 4×。"
+            elif base_low in ("relayvsr-x2", "relayvsr_x2"):
+                detail = "RelayVSR ×2 固定为 2×，4× 请选择 RelayVSR ×4。"
+            else:
+                detail = f"所选 RelayVSR 权重为 ×{base_constraint}，与请求倍率 ×{req_scale} 不一致；请选择匹配的引擎和倍率。"
+            require(False, "rocm_video_upscale_scale", detail,
+                    fix_label=f"设为 ×{base_constraint}", fix_patch={"scale": float(base_constraint)})
+    elif scale_mod is not None:
+        want_scale = scale_mod
+    else:
+        want_scale = 4 if (scale_ok and req_scale == 4) else 2
+
+    if want_scale not in contract["modes"]:
+        require(
+            False, "rocm_video_upscale_scale",
+            f"当前 ROCm 引擎未声明 ×{want_scale} RelayVSR 图像超分倍率（relayvsr_image_modes={contract['modes']}）。",
+            fix_label="设为 2×", fix_patch={"scale": 2.0},
+        )
+
+    ckpt_rec = (
+        matched_by_name
+        if matched_by_name is not None
+        and _rocm_upscale_record_scale(matched_by_name, "scale_factor") == want_scale
+        else _rocm_relayvsr_checkpoint(scan, want_scale)
+    )
+    label = f"RelayVSR ×{want_scale}"
+    if not ckpt_rec:
+        require(
+            False, "upscaler_ckpt_missing",
+            f"未检测到 `{label}` 图像超分模型权重，请在「模型管家」一键下载配套超分包。",
+            layer="L1",
+        )
+
+    # Resolve Flash VAE (auto scan match or explicit `:vae=` override).
+    vae_rec: dict[str, Any] | None = None
+    vae_override_token = ""
+    vae_missing_reported = False
+    if "vae" in mods:
+        vae_value = str(mods["vae"]).strip()
+        raw_vae_norm = vae_value.replace("\\", "/")
+        raw_vae_low = raw_vae_norm.lower()
+        raw_vae_name = Path(raw_vae_norm).name.lower() if raw_vae_norm else ""
+        matched_vae: dict[str, Any] | None = None
+        for rec in scan.get("available_upscaler_vaes") or []:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("family") or "").lower() != "relayvsr":
+                continue
+            fn = str(rec.get("filename") or "").replace("\\", "/").lower()
+            ap = str(rec.get("abs_path") or "").replace("\\", "/").lower()
+            if raw_vae_low and (
+                raw_vae_low == fn
+                or raw_vae_low == ap
+                or raw_vae_name == Path(fn).name
+                or (ap and raw_vae_name == Path(ap).name)
+            ):
+                matched_vae = rec
+                break
+        if matched_vae is not None:
+            key = "upscale_factor" if matched_vae.get("upscale_factor") is not None else "scale_factor"
+            matched_scale = _rocm_upscale_record_scale(matched_vae, key)
+            if matched_scale != want_scale:
+                require(
+                    False, "upscaler_vae_missing",
+                    f"指定的 RelayVSR VAE 与 ×{want_scale} 倍率不匹配：{vae_value}；请补全 `{label} Flash VAE`。",
+                    layer="L1",
+                    fix_label="改用自动匹配 VAE", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+                )
+                vae_missing_reported = True
+            else:
+                vae_rec = matched_vae
+                vae_override_token = raw_vae_norm
+        else:
+            try:
+                vae_path = Path(vae_value)
+                if vae_path.is_file():
+                    vae_rec = {
+                        "filename": vae_path.name,
+                        "abs_path": raw_vae_norm,
+                        "family": "relayvsr",
+                        "upscale_factor": want_scale,
+                        "from_fallback": True,
+                        "_explicit_path": True,
+                    }
+                    vae_override_token = raw_vae_norm
+            except OSError:
+                vae_rec = None
+        if vae_rec is None and not vae_missing_reported:
+            require(
+                False, "upscaler_vae_missing",
+                f"指定的 RelayVSR Flash VAE 不存在或未被识别：{vae_value}；请在「模型管家」补全配套 `{label} Flash VAE`。",
+                layer="L1",
+                fix_label="改用自动匹配 VAE", fix_patch={"upscaler": str(base_raw or "").replace("\\", "/")},
+            )
+    else:
+        vae_rec = _rocm_relayvsr_vae(scan, want_scale)
+        if ckpt_rec is not None and vae_rec is None:
+            require(
+                False, "upscaler_vae_missing",
+                f"已检测到超分模型，但缺少配套 `{label} Flash VAE`，请在「模型管家」补全对应 VAE。",
+                layer="L1",
+            )
+
+    # Weight precision / pre-quantized INT8 cannot opt out to BF16.
+    q_raw = mods.get("quant", req.quant if req.quant is not None else "int8")
+    q_low = str(q_raw).strip().lower() or "auto"
+    allowed_quant_raw = vu.get("quant")
+    allowed_quant = (
+        [str(x).lower() for x in allowed_quant_raw if isinstance(x, str)]
+        if isinstance(allowed_quant_raw, list) and allowed_quant_raw
+        else list(_ROCM_UPSCALE_QUANT_MODES)
+    )
+    if q_low not in _ROCM_UPSCALE_QUANT_MODES or q_low not in allowed_quant:
+        require(
+            False, "rocm_video_upscale_quant",
+            f"当前 ROCm 引擎不支持 RelayVSR 图像权重精度 {q_low}；可用：{'、'.join(allowed_quant)}。",
+            fix_label="切回 INT8", fix_patch={"quant": "int8"},
+        )
+        q_low = "int8"
+    if ckpt_rec and q_low == "bf16":
+        precision = str(ckpt_rec.get("precision") or "").lower()
+        if precision == "int8" or (precision not in ("bf16", "fp16") and not ckpt_rec.get("supports_bf16_optout")):
+            require(
+                False, "upscaler_prequant_no_bf16",
+                "预压制 INT8 超分权重不支持 `:quant=bf16` 回退。",
+                fix_label="切回 INT8", fix_patch={"quant": "int8"},
+            )
+
+    # Detail (0..1).
+    detail_raw = mods.get("detail", req.detail if req.detail is not None else 1.0)
+    detail_val, detail_ok = _rocm_seedvr2_float_value(detail_raw)
+    if not detail_ok or detail_val is None or not (0.0 <= detail_val <= 1.0):
+        require(
+            False, "rocm_video_upscale_detail",
+            f"RelayVSR 细节强化 detail 需为 0–1 之间的数字，当前：{detail_raw}。",
+            fix_label="恢复默认 1.0", fix_patch={"detail": 1.0},
+        )
+        detail_val = 1.0
+
+    # Interval (>= 1).
+    interval_raw = mods.get("interval", req.interval if req.interval is not None else 15)
+    interval_val, interval_ok = _rocm_seedvr2_int_value(interval_raw)
+    if not interval_ok or interval_val is None or interval_val < 1:
+        require(
+            False, "rocm_video_upscale_interval",
+            f"RelayVSR 关键帧步距 interval 必须为不小于 1 的整数，当前：{interval_raw}。",
+            fix_label="恢复默认 15", fix_patch={"interval": 15},
+        )
+        interval_val = 15
+
+    # Seed: only the `:seed=N` spec carrier is emitted for still images.
+    if "seed" in mods:
+        seed_val, seed_ok = _rocm_seedvr2_int_value(mods["seed"])
+        if not seed_ok or seed_val is None or seed_val < 0 or seed_val > (1 << 64) - 1:
+            require(
+                False, "rocm_video_upscale_seed",
+                f"RelayVSR 图像随机种子需为非负整数（0–{(1 << 64) - 1}），当前：{mods['seed']}。",
+                fix_label="恢复随机 (-1)", fix_patch={"seed": -1},
+            )
+            seed_val = -1
+    else:
+        seed_raw = req.seed if req.seed is not None else -1
+        seed_val_int, seed_ok = _rocm_seedvr2_int_value(seed_raw)
+        if not seed_ok or seed_val_int is None or seed_val_int < -1 or seed_val_int > (1 << 64) - 1:
+            require(
+                False, "rocm_video_upscale_seed",
+                "随机种子需为 -1 或非负整数。",
+                fix_label="恢复随机 (-1)", fix_patch={"seed": -1},
+            )
+            seed_val = -1
+        else:
+            seed_val = seed_val_int
+
+    # SeedVR2-only request fields must stay at defaults for RelayVSR.
+    unsupported_seedvr2: list[str] = []
+    if str(req.color_fix or "lab").strip().lower() != "lab":
+        unsupported_seedvr2.append(f"color_fix={req.color_fix}")
+    if int(req.batch_size or 0) != 0:
+        unsupported_seedvr2.append(f"batch_size={req.batch_size}")
+    if int(req.overlap if req.overlap is not None else 2) != 2:
+        unsupported_seedvr2.append(f"overlap={req.overlap}")
+    if int(req.tile or 0) != 0:
+        unsupported_seedvr2.append(f"tile={req.tile}")
+    if int(req.tile_overlap if req.tile_overlap is not None else 64) != 64:
+        unsupported_seedvr2.append(f"tile_overlap={req.tile_overlap}")
+    if abs(float(req.noise if req.noise is not None else 1.0) - 1.0) > 1e-6:
+        unsupported_seedvr2.append(f"noise={req.noise}")
+    if unsupported_seedvr2:
+        require(
+            False, "rocm_video_upscale_seedvr2",
+            f"ROCm RelayVSR 图像超分不支持 SeedVR2 专用参数：{', '.join(unsupported_seedvr2)}。请恢复默认值。",
+            fix_label="恢复默认",
+        )
+
+    # Video-only encoding fields are not applicable to still images.
+    crf_req, crf_req_ok = _rocm_seedvr2_int_value(req.crf if req.crf is not None else 16)
+    if not crf_req_ok or crf_req != 16:
+        require(
+            False, "rocm_video_upscale_format",
+            f"RelayVSR 单帧图像超分不使用视频 CRF（当前：{req.crf}）；请保持默认 16。",
+            fix_label="恢复默认 16", fix_patch={"crf": 16},
+        )
+    pix_req = str(req.pix_fmt or "yuv420p").strip().lower()
+    if pix_req != "yuv420p":
+        require(
+            False, "rocm_video_upscale_format",
+            f"RelayVSR 单帧图像超分不使用视频像素格式（当前：{req.pix_fmt}）；请保持默认 yuv420p。",
+            fix_label="恢复 yuv420p", fix_patch={"pix_fmt": "yuv420p"},
+        )
+
+    gpu_limit_raw = req.gpu_limit if req.gpu_limit is not None else cfg.get("gpu_limit", 0)
+    try:
+        gpu_limit = int(gpu_limit_raw or 0)
+    except (TypeError, ValueError):
+        gpu_limit = 0
+    if gpu_limit != 0:
+        require(
+            False, "rocm_video_upscale_gpu_limit",
+            "ROCm 独立图像超分不支持 --gpu-limit，请关闭 GPU 占用上限。",
+            fix_label="关闭 GPU 上限", fix_patch={"gpu_limit": 0},
+        )
+        gpu_limit = 0
+
+    # Input image: PNG/JPEG/WebP subset declared by the engine.
+    in_raw = str(req.input_path or "").strip()
+    in_ext_bare = _rocm_relayvsr_image_input_ext(in_raw)
+    if not in_raw:
+        if not is_preview:
+            require(
+                False, "upscale_input_missing", "请先选择要超分的输入视频或图片文件。",
+                fix_label="选择图像输入", fix_patch={"input_path": ""},
+            )
+        in_arg = "<input_image>"
+    else:
+        if not in_ext_bare:
+            require(
+                False, "rocm_video_upscale_input",
+                f"ROCm RelayVSR 图像超分仅支持图片输入（{'、'.join('.' + f for f in contract['formats'])}）。",
+                fix_label="更换支持的图像格式", fix_patch={"input_path": ""},
+            )
+        elif in_ext_bare not in contract["formats"]:
+            require(
+                False, "rocm_video_upscale_input",
+                f"当前 ROCm 引擎不支持图像格式 .{in_ext_bare}；RelayVSR 图像超分支持：{'、'.join('.' + f for f in contract['formats'])}。",
+                fix_label="更换支持的图像格式", fix_patch={"input_path": ""},
+            )
+        elif not is_preview and not Path(in_raw).is_file():
+            require(
+                False, "upscale_input_not_found", f"找不到输入文件：{in_raw}",
+                fix_label="重新选择图像输入", fix_patch={"input_path": ""},
+            )
+        if in_raw.startswith("--"):
+            require(
+                False, "rocm_video_upscale_input", "输入路径不能以 -- 开头。",
+                fix_label="重新选择输入路径", fix_patch={"input_path": ""},
+            )
+        in_arg = in_raw
+
+    # Output image: same format subset; never overwrite the input or emit video.
+    allowed_out_exts = ["." + fmt for fmt in contract["formats"]]
+    out_raw = str(out_path_str or "").strip()
+    validate_out = bool(out_raw and out_raw != "<auto>")
+    if validate_out:
+        out_arg = out_raw
+        out_suffix = Path(out_arg).suffix.lower()
+        if out_suffix not in allowed_out_exts:
+            if out_suffix in (".mp4", ".mov", ".mkv", ".webm", ".avi"):
+                out_detail = "RelayVSR 图像超分不能输出视频文件（.mp4 等）；请输出 .png / .jpg / .jpeg / .webp 新文件。"
+            else:
+                out_detail = f"RelayVSR 图像超分输出必须为新的 {' / '.join(allowed_out_exts)} 文件。"
+            require(
+                False, "rocm_video_upscale_output", out_detail,
+                fix_label="更换图像输出路径",
+            )
+        if in_raw and (in_raw == out_arg or _same_rocm_media_path(in_raw, out_arg)):
+            require(
+                False, "rocm_video_upscale_output", "输出路径不能与输入图像相同。",
+                fix_label="更换输出路径",
+            )
+    else:
+        default_ext = (
+            f".{in_ext_bare}" if in_ext_bare in contract["formats"]
+            else (".png" if ".png" in allowed_out_exts else allowed_out_exts[0])
+        )
+        out_arg = (
+            f"outputs/upscales/preview{default_ext}" if is_preview
+            else f"outputs/upscales/output{default_ext}"
+        )
+
+    extra_raw = str(req.extra_args or "").strip()
+    if extra_raw:
+        tokens = parse_extra_cli_args(extra_raw) or extra_raw.split()
+        token_text = " ".join(tokens)
+        require(
+            False, "rocm_video_upscale_extra",
+            f"ROCm RelayVSR 独立图像超分不支持附加 CLI 参数（{token_text}）；--preview / --prompt / --checkpoint 等不兼容参数不会被传给引擎。",
+            fix_label="清空附加参数", fix_patch={"extra_args": ""},
+        )
+
+    policy = cfg.get("vram_policy", "auto")
+    mode = cfg.get("vram_budget_mode", "recommended")
+    vram_budget = ""
+    if mode == "custom" and cfg.get("vram_budget_custom_gb"):
+        vram_budget = _format_vram_budget_gb(float(cfg["vram_budget_custom_gb"]))
+    elif mode == "low" or policy == "low_vram":
+        vram_budget = compute_vram_budget_presets(float(doc.get("vram_total_gb") or 0))["low_flag"]
+    if vram_budget and vu.get("vram_budget") is False:
+        require(
+            False, "rocm_video_upscale_vram_budget",
+            "当前 ROCm 引擎不支持 --vram-budget。",
+            fix_label="关闭显存预算",
+        )
+
+    models_dir = str(cfg.get("models_dir") or "")
+    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc)
+    ckpt_token = _rocm_upscale_asset_token(ckpt_rec, scan.get("available_upscalers") or []) if ckpt_rec else ""
+    if ckpt_rec is not None and not ckpt_rec.get("_explicit_path"):
+        raw_token = str(base_raw or "").replace("\\", "/")
+        abs_norm = str(ckpt_rec.get("abs_path") or "").replace("\\", "/")
+        if raw_token and (
+            raw_token.startswith("/")
+            or re.match(r"^[A-Za-z]:/", raw_token)
+            or (abs_norm and raw_token.lower() == abs_norm.lower())
+        ):
+            ckpt_token = raw_token
+    if not ckpt_token:
+        if base_low in ("relayvsr", "relayvsr-x2", "relayvsr_x2", "relayvsr-x4", "relayvsr_x4"):
+            ckpt_token = "relayvsr-x4" if want_scale == 4 else "relayvsr"
+        else:
+            ckpt_token = str(base_raw or "").replace("\\", "/")
+    vae_token = vae_override_token or (_rocm_upscale_asset_token(vae_rec, []) if vae_rec else "")
+
+    spec_parts = [ckpt_token, f"x{want_scale}"]
+    if "quant" in mods or q_low != "int8":
+        spec_parts.append(f"quant={q_low}")
+    if "detail" in mods or abs(detail_val - 1.0) > 1e-9:
+        spec_parts.append(f"detail={detail_val:g}")
+    if "interval" in mods or interval_val != 15:
+        spec_parts.append(f"interval={interval_val}")
+    if seed_val >= 0:
+        spec_parts.append(f"seed={seed_val}")
+    upscaler_spec = ":".join(spec_parts)
+
+    ram_flags = compute_ram_budget_flags(cfg, spill_dir_supported=False)
+    dev_flags = app_attr("_device_cli_flags", _device_cli_flags)(doc, cfg)
+    models_args = (["--models", models_dir.replace("\\", "/")] if models_dir and not extra_roots else [])
+    cmd: list[str] = []
+    if not conflicts:
+        cmd = [str(_tela_exe()), "render", *dev_flags, "-i", in_arg, "--upscaler", upscaler_spec, *models_args]
+        if vae_token:
+            cmd += ["--vae", vae_token]
+        if vram_budget:
+            cmd += ["--vram-budget", vram_budget]
+        cmd += ram_flags
+        cmd += ["-o", out_arg]
+
+    validated = bool(contract.get("device_validated"))
+    summary = (
+        f"ROCm 独立图像超分 (RelayVSR 图像 ×{want_scale} · {'已实机验证' if validated else '未实机验证'})"
+        + (f" · 显存预算 {vram_budget}" if vram_budget else "")
+    )
+    if conflicts:
+        summary = conflicts[0]["message"]
+    eff = {
+        "upscaler": upscaler_spec,
+        "upscaler_spec": upscaler_spec,
+        "spec": upscaler_spec,
+        "upscaler_family": "relayvsr",
+        "scale": float(want_scale),
+        "quant": q_low,
+        "detail": detail_val,
+        "interval": interval_val,
+        "vae": vae_token,
+        "seed": seed_val,
+        "crf": None,
+        "pix_fmt": None,
+        "gpu_limit": gpu_limit,
+        "gpu_device": int(doc.get("gpu_device") or 0),
+        "gpu_count": int(doc.get("gpu_count") or 1),
+        "vram_budget": vram_budget,
+        "device_validated": validated,
+        "relayvsr_image_device_validated": validated,
+        "model": "relayvsr",
+        "rocm_video_upscale": True,
+        "rocm_relayvsr_image": True,
+        "relayvsr_image": True,
+        "target": "image",
+        "image": True,
+        "formats": list(contract["formats"]),
+        "image_formats": list(contract["formats"]),
+        "image_modes": [f"x{s}" for s in contract["modes"]],
+        "image_modifiers": list(contract["modifiers"]),
+        "single_frame": bool(contract.get("single_frame", True)),
+    }
+    return {
+        "ok": not conflicts,
+        "cmd": cmd,
+        "cmd_display": _format_cmd_display(cmd) if cmd else "",
+        "effective": eff,
+        "vram_plan": {
+            "level": "err" if conflicts else "ok",
+            "summary": summary,
+            "vram_total_gb": float(doc.get("vram_total_gb") or 0.0),
+            "vram_free_gb": float(doc.get("vram_free_gb") or 0.0),
+            "vram_budget": vram_budget,
+            "commit_tight": False,
+            "use_window": False,
+        },
+        "conflicts": conflicts,
+        "model_conflicts": [],
+        "has_errors": bool(conflicts),
+        "has_hard_errors": bool(conflicts),
+        "has_warnings": False,
+    }
+
+
 def _compile_rocm_upscale(
     req: 'UpscaleReq',
     cfg: dict[str, Any],
@@ -1972,6 +2701,13 @@ def _compile_rocm_upscale(
     )
     if is_seedvr2:
         return _compile_rocm_seedvr2_upscale(
+            req, cfg, doc, vu, scan, raw_up, base_raw, up_mods, conflicts,
+            out_path_str=out_path_str, is_preview=is_preview,
+        )
+    routed_in_raw = str(req.input_path or "").strip()
+    routed_ext = _rocm_relayvsr_image_input_ext(routed_in_raw)
+    if routed_ext and not _is_video_path(routed_in_raw):
+        return _compile_rocm_relayvsr_image_upscale(
             req, cfg, doc, vu, scan, raw_up, base_raw, up_mods, conflicts,
             out_path_str=out_path_str, is_preview=is_preview,
         )
@@ -4356,7 +5092,48 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
     scan["rocm_seedvr2_image_missing"] = seed_image_missing
     scan["rocm_seedvr2_image_ready"] = seed_image_ready
     scan["ready_for_seedvr2_3b_image"] = seed_image_ready
-    scan["ready_for_upscale"] = bool(ready_scales or seed_ready)
+    relay_image_contract = _rocm_relayvsr_image_contract(vu)
+    relay_image_supported = relay_image_contract is not None and _rocm_relayvsr_image_route_supported(vu)
+    relay_image_missing: list[str] = []
+    relay_image_ready_modes: list[int] = []
+    if not relay_image_supported:
+        relay_image_missing.append("capabilities.relayvsr_image")
+        if relay_image_contract is not None and not _rocm_relayvsr_image_route_supported(vu):
+            relay_image_missing.append("video_upscale.models:relayvsr")
+    else:
+        for mode in relay_image_contract["modes"]:
+            if _rocm_relayvsr_checkpoint(scan, mode) is None:
+                relay_image_missing.append(f"checkpoint:relayvsr-x{mode}")
+            if _rocm_relayvsr_vae(scan, mode) is None:
+                relay_image_missing.append(f"vae:relayvsr-x{mode}")
+            if (
+                _rocm_relayvsr_checkpoint(scan, mode) is not None
+                and _rocm_relayvsr_vae(scan, mode) is not None
+            ):
+                relay_image_ready_modes.append(mode)
+    relay_image_ready = bool(relay_image_supported and relay_image_ready_modes)
+    scan["rocm_relayvsr_image_supported"] = relay_image_supported
+    scan["rocm_relayvsr_image_formats"] = (
+        list(relay_image_contract["formats"]) if relay_image_supported else []
+    )
+    scan["rocm_relayvsr_image_modes"] = (
+        [f"x{mode}" for mode in relay_image_contract["modes"]] if relay_image_supported else []
+    )
+    scan["rocm_relayvsr_image_scales"] = (
+        list(relay_image_contract["modes"]) if relay_image_supported else []
+    )
+    scan["rocm_relayvsr_image_modifiers"] = (
+        list(relay_image_contract["modifiers"]) if relay_image_supported else []
+    )
+    scan["rocm_relayvsr_image_device_validated"] = bool(
+        relay_image_contract and relay_image_contract.get("device_validated")
+    )
+    scan["rocm_relayvsr_image_missing"] = relay_image_missing
+    scan["rocm_relayvsr_image_ready_scales"] = relay_image_ready_modes
+    scan["rocm_relayvsr_image_ready"] = relay_image_ready
+    scan["relayvsr_image_ready"] = relay_image_ready
+    scan["ready_for_relayvsr_image"] = relay_image_ready
+    scan["ready_for_upscale"] = bool(ready_scales or seed_ready or relay_image_ready)
     inpaint_supported = _rocm_video_inpaint_supported(caps, gpu_arch)
     inpaint_missing: list[str] = []
     if inpaint_supported:
