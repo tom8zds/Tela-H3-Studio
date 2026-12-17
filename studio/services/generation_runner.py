@@ -1241,6 +1241,13 @@ def _worker_gen_video(
                               denoise=float(eff.get("denoise") or 0.0),
                               diff_diffusion=str(eff.get("diff_diffusion") or "auto"),
                               inpaint_device_validated=bool(eff.get("device_validated")))
+            if eff.get("facefix"):
+                meta_extra.update(
+                    inpaint_facefix=True,
+                    inpaint_facefix_min_mp=float(eff.get("facefix_min_mp") or 0.26),
+                    inpaint_facefix_spatial_multiple=int(eff.get("facefix_spatial_multiple") or 32),
+                    inpaint_facefix_device_validated=bool(eff.get("facefix_device_validated")),
+                )
         if isinstance(eff.get("extend"), dict):
             meta_extra["extend"] = eff["extend"]
         if is_dub:

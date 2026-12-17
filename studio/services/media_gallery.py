@@ -1316,6 +1316,10 @@ def get_studio_status() -> dict[str, Any]:
                 scan["rocm_video_inpaint_ready"] = False
                 if "ffmpeg" not in scan.get("rocm_video_inpaint_missing", []):
                     scan.setdefault("rocm_video_inpaint_missing", []).append("ffmpeg")
+            if scan.get("rocm_video_inpaint_facefix_supported"):
+                scan["rocm_video_inpaint_facefix_ready"] = False
+                if "ffmpeg" not in scan.get("rocm_video_inpaint_facefix_missing", []):
+                    scan.setdefault("rocm_video_inpaint_facefix_missing", []).append("ffmpeg")
         if doctor.get("hip_device_ok") is False:
             scan["ready_for_image"] = False
             scan["ready_for_video"] = False
@@ -1341,6 +1345,10 @@ def get_studio_status() -> dict[str, Any]:
                 scan["rocm_video_inpaint_ready"] = False
                 if "hip_device" not in scan.get("rocm_video_inpaint_missing", []):
                     scan.setdefault("rocm_video_inpaint_missing", []).append("hip_device")
+            if scan.get("rocm_video_inpaint_facefix_supported"):
+                scan["rocm_video_inpaint_facefix_ready"] = False
+                if "hip_device" not in scan.get("rocm_video_inpaint_facefix_missing", []):
+                    scan.setdefault("rocm_video_inpaint_facefix_missing", []).append("hip_device")
     extra_roots_summary: list[dict[str, Any]] = []
     for ep in cfg.get("extra_models_dirs") or []:
         ep_p = Path(ep)

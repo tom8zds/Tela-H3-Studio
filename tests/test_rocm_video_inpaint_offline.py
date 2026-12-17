@@ -104,13 +104,31 @@ PAIR_ONLY = {
     "--preview-dir",
 }
 if len(args) % 2 != 0:
-    fail("odd argument count")
+    # Mirror the engine parser: bare --facefix expands to "--facefix on".
+    if "--facefix" not in args:
+        fail("odd argument count")
+expanded = []
+i = 0
+while i < len(args):
+    if args[i] == "--facefix":
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if nxt is not None and not nxt.startswith("-"):
+            expanded += ["--facefix", nxt]
+            i += 2
+        else:
+            expanded += ["--facefix", "on"]
+            i += 1
+    else:
+        if i + 1 >= len(args):
+            fail("missing value for " + args[i])
+        expanded += [args[i], args[i + 1]]
+        i += 2
 seen = set()
 vals = {}
 quant_attn = None
 out = None
-for i in range(0, len(args), 2):
-    key, val = args[i], args[i + 1]
+for i in range(0, len(expanded), 2):
+    key, val = expanded[i], expanded[i + 1]
     if not key.startswith("-"):
         fail("enexpected argument " + key)
     if val.startswith("--"):
@@ -144,8 +162,10 @@ for i in range(0, len(args), 2):
         fail("video inpaint does not support LoRA adapters; use --lora none")
     if key == "--step-cache" and val != "off":
         fail("video inpaint requires --step-cache off")
+    if key == "--facefix" and val not in ("on", "1", "true", "off", "0", "false"):
+        fail("--facefix expects on or off, got " + val)
     if key in ("--step-cache-thresh", "--step-cache-alpha", "--video-preset", "--knots",
-               "--first-frame", "--last-frame", "--ref", "--facefix"):
+               "--first-frame", "--last-frame", "--ref"):
         fail(key + " is unavailable for video inpaint")
     if key == "--pix-fmt" and val not in ("yuv420p", "yuv444p"):
         fail("--pix-fmt expects yuv420p or yuv444p")
@@ -179,7 +199,10 @@ if prompt_arg.startswith("@"):
         fail("prompt file not found")
 
 mask_raw = vals.get("--mask")
+facefix = vals.get("--facefix", "off") in ("on", "1", "true")
 mask = None
+if facefix and not mask_raw:
+    fail("--facefix requires --mask <mask.png|mask.mp4>")
 if mask_raw:
     sep = max(mask_raw.rfind("/"), mask_raw.rfind("\\"))
     base_start = sep + 1
@@ -305,6 +328,7 @@ if capture:
         "parsed": vals,
         "out": out,
         "mask": mask,
+        "facefix": facefix,
         "quant_attn": quant_attn,
         "prompt_text": Path(prompt_arg[1:]).read_text(encoding="utf-8") if prompt_arg.startswith("@") else prompt_arg,
     }), encoding="utf-8")
@@ -767,6 +791,87 @@ class RocmVideoInpaintOfflineTests(unittest.TestCase):
         self.assertEqual(meta2["frames"], 24, meta2)
         self.assertFalse(meta2["has_audio"], meta2)
         self._check_no_temp_prompts()
+
+    def test_http_facefix_capability_preview_submit_and_gates(self):
+        self._enter_isolated(caps={
+            "video_inpaint_facefix": True,
+            "video_inpaint_facefix_min_mp": 0.26,
+            "video_inpaint_facefix_spatial_multiple": 32,
+            "video_inpaint_facefix_explicit_megapixels": False,
+            "video_inpaint_facefix_device_validated": False,
+        })
+        status = self._start()
+        models = status["models"]
+        self.assertTrue(models["rocm_video_inpaint_supported"])
+        self.assertTrue(models["rocm_video_inpaint_facefix_supported"])
+        self.assertTrue(models["rocm_video_inpaint_facefix_ready"])
+        self.assertEqual(models["rocm_video_inpaint_facefix_missing"], [])
+        self.assertEqual(models["rocm_video_inpaint_facefix_min_mp"], 0.26)
+        self.assertEqual(models["rocm_video_inpaint_facefix_spatial_multiple"], 32)
+        self.assertFalse(models["rocm_video_inpaint_facefix_device_validated"])
+
+        canvas = self._upload(self.canvas_audio)
+        mask = self._upload(self.mask_png, mime="image/png")
+        payload = self._payload(canvas["path"], mask_path=mask["path"], facefix=True,
+                                out_name="facefix out with space.mp4")
+        preview = self._preview(payload)
+        self.assertEqual(preview["conflicts"], [])
+        self.assertTrue(preview["readiness"]["ready"], preview["readiness"])
+        argv = shlex.split(preview["cmd_display"])
+        self.assertEqual(argv.count("--facefix"), 1)
+        f_idx = argv.index("--facefix")
+        self.assertTrue(argv[f_idx + 1].startswith("-"), argv[f_idx:f_idx + 2])
+        self.assertNotIn("--megapixels", argv)
+        self.assertEqual(argv[argv.index("--canvas") + 1], canvas["path"])
+        self.assertEqual(argv[argv.index("--mask") + 1],
+                         f"{mask['path']}:invert:grow=4:feather=8")
+        self.assertEqual(argv[argv.index("--tokenizer") + 1],
+                         str(self.models_dir / "text_encoders" / "qwen25_tokenizer"))
+        self.assertEqual(argv[argv.index("--denoise") + 1], "0.72")
+        self.assertEqual(argv[argv.index("--audio") + 1], "forced")
+        self.assertEqual(argv[argv.index("--frames") + 1], "24")
+        self.assertEqual(argv[argv.index("--sampler") + 1], "euler")
+        eff = preview["effective"]
+        self.assertTrue(eff["video_inpaint"])
+        self.assertEqual(eff["canvas"], canvas["path"])
+        self.assertTrue(eff["facefix"])
+        self.assertEqual(eff["facefix_min_mp"], 0.26)
+        self.assertEqual(eff["facefix_spatial_multiple"], 32)
+        self.assertFalse(eff["facefix_device_validated"])
+        item = self._submit_and_wait(payload)
+        self.assertEqual(item["status"], "done", item)
+        out_file = Path(item["result"]["path"])
+        out_meta = self._probe(out_file)
+        self.assertEqual((out_meta["width"], out_meta["height"]), (256, 256), out_meta)
+        self.assertEqual(out_meta["frames"], 24, out_meta)
+        self.assertTrue(out_meta["has_audio"], out_meta)
+        meta = json.loads(out_file.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["video_submode"], "inpaint")
+        self.assertTrue(meta["inpaint_facefix"])
+        self.assertEqual(meta["inpaint_facefix_min_mp"], 0.26)
+        self.assertEqual(meta["inpaint_facefix_spatial_multiple"], 32)
+        self.assertFalse(meta["inpaint_facefix_device_validated"])
+        cap = json.loads(self.capture.read_text(encoding="utf-8"))
+        self.assertEqual(cap["argv"].count("--facefix"), 1)
+        self.assertEqual(cap["parsed"]["--facefix"], "on")
+        self.assertEqual(cap["parsed"]["--mask"], f"{mask['path']}:invert:grow=4:feather=8")
+        self.assertEqual(cap["parsed"]["--tokenizer"],
+                         str(self.models_dir / "text_encoders" / "qwen25_tokenizer"))
+        self.assertEqual(cap["mask"]["path"], mask["path"])
+        self._check_no_temp_prompts()
+
+        # Missing mask and explicit megapixels are rejected readably before the queue.
+        bad_mask = self._payload(canvas["path"], mask_path="", facefix=True,
+                                 out_name="facefix no mask.mp4")
+        resp = self.session.post(self.base + "/api/generate/video", json=bad_mask, timeout=10)
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertIn("FaceFix", resp.text)
+        self.assertIn("--mask", resp.text)
+        bad_mp = self._payload(canvas["path"], mask_path=mask["path"], facefix=True,
+                               megapixels="0.5", out_name="facefix mp.mp4")
+        resp2 = self.session.post(self.base + "/api/generate/video", json=bad_mp, timeout=10)
+        self.assertEqual(resp2.status_code, 400, resp2.text)
+        self.assertIn("megapixels", resp2.text)
 
     def test_errors_and_failed_outputs_are_cleaned_up(self):
         self._enter_isolated()

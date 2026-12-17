@@ -366,6 +366,7 @@ class VideoGenReq(VideoSwapSharedMixin, PromptInpaintMixin):
     shots_split_export: bool = False
     aspect: str = "16:9"
     mp: str = "0.98"
+    megapixels: str = ""  # Explicit --megapixels-like selection; rejected with ROCm FaceFix.
     size: str = ""  # Optional fallback; aspect + mp takes priority when valid
     seconds: float = 5.0
     sampler: str = "auto"
