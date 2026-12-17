@@ -783,7 +783,12 @@ def _plan_readiness(plan: dict[str, Any], task_kind: str) -> dict[str, Any]:
         reasons.insert(0, "未找到 Tela 引擎")
     elif not (is_rocm or cublas_fn()):
         reasons.insert(0, "缺少 Tela 所需的 CUDA 运行库")
-    if task_kind in ("swap", "upscale") and not (find_fn("ffmpeg") and find_fn("ffprobe")):
+    upscale_effective = plan.get("effective") or {}
+    image_upscale = (
+        task_kind == "upscale"
+        and str(upscale_effective.get("target") or "").strip().lower() == "image"
+    )
+    if task_kind in ("swap", "upscale") and not image_upscale and not (find_fn("ffmpeg") and find_fn("ffprobe")):
         reasons.append("缺少 FFmpeg 或 ffprobe")
     return {"ready": not reasons, "reasons": reasons}
 

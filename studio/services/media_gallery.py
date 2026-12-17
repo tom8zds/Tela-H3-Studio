@@ -1305,6 +1305,7 @@ def get_studio_status() -> dict[str, Any]:
             scan["ready_for_seedvr2_3b"] = False
             if "ffmpeg" not in scan.get("rocm_seedvr2_missing", []):
                 scan.setdefault("rocm_seedvr2_missing", []).append("ffmpeg")
+            # Still-image SeedVR2 decodes/encodes in-process without ffmpeg/ffprobe.
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):
@@ -1325,6 +1326,11 @@ def get_studio_status() -> dict[str, Any]:
             scan["ready_for_seedvr2_3b"] = False
             if "hip_device" not in scan.get("rocm_seedvr2_missing", []):
                 scan.setdefault("rocm_seedvr2_missing", []).append("hip_device")
+            if scan.get("rocm_seedvr2_image_supported"):
+                scan["rocm_seedvr2_image_ready"] = False
+                scan["ready_for_seedvr2_3b_image"] = False
+                if "hip_device" not in scan.get("rocm_seedvr2_image_missing", []):
+                    scan.setdefault("rocm_seedvr2_image_missing", []).append("hip_device")
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):

@@ -172,6 +172,7 @@ def scan_models_directory(
         "ready_for_relayvsr_x2": False,
         "ready_for_relayvsr_x4": False,
         "ready_for_seedvr2_3b": False,
+        "ready_for_seedvr2_3b_image": False,
         "ready_for_seedvr2_7b": False,
         "ready_for_upscale": False,
         "ready_for_latent_upscaler": False,
