@@ -4049,4 +4049,216 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+  test('ROCm combined batch engine keeps chained upscale, RelayVSR/SeedVR2 image and FaceFix UI ready together', async () => {
+    const combinedVu = {
+      available: true, target: 'video',
+      models: ['relayvsr', 'seedvr2', 'seedvr2-3b'],
+      aliases: ['relayvsr', 'relayvsr-x2', 'relayvsr-x4', 'seedvr2', 'seedvr2-3b'],
+      scales: [2, 4], weights: ['int8_convrot', 'bf16'], quant: ['auto', 'int8', 'bf16'],
+      standalone: true, chained: true,
+      chained_models: ['relayvsr', 'seedvr2-3b'],
+      chained_upscalers: { relayvsr: [2, 4], 'seedvr2-3b': [2] },
+      chained_routes: ['text_to_video', 'fl2va', 'ref2va'],
+      chained_audio: 'preserve_generated', chained_intermediate_lossy: false,
+      chained_device_validated: false, seedvr2_chained: true, chained_generation_only_video: true,
+      image: true, image_supported_models: ['relayvsr', 'seedvr2'],
+      relayvsr_image: true,
+      relayvsr_image_formats: ['png', 'jpg', 'jpeg', 'webp'],
+      relayvsr_image_modes: [2, 4],
+      relayvsr_image_modifiers: ['x2', 'x4', 'quant', 'detail', 'interval', 'vae', 'seed'],
+      relayvsr_image_single_frame: true, relayvsr_image_no_audio: true,
+      relayvsr_image_cli: 'tela render -i face.png --upscaler relayvsr -o face_2x.png',
+      relayvsr_image_device_validated: false,
+      seedvr2: true,
+      seedvr2_models: ['seedvr2-3b'], seedvr2_scales: [2],
+      seedvr2_weights: ['int8_convrot', 'bf16'], seedvr2_quant: ['auto', 'int8', 'bf16'],
+      seedvr2_color_fix: ['lab', 'wavelet', 'adain', 'off'], seedvr2_device_validated: false,
+      seedvr2_image: true,
+      seedvr2_image_formats: ['png', 'jpg', 'jpeg', 'webp'],
+      seedvr2_image_modes: ['x2'],
+      seedvr2_image_modifiers: ['x2', 'vae', 'quant', 'color-fix', 'tile', 'tile-overlap', 'noise', 'seed'],
+      seedvr2_image_single_frame: true, seedvr2_image_no_audio: true,
+      seedvr2_image_cli: 'tela render -i face.png --upscaler seedvr2-3b -o face_2x.png',
+      seedvr2_image_device_validated: false,
+      preserve_fps: true, preserve_audio: true, audio_codec: 'aac', output_format: 'mp4',
+      pix_fmt: ['yuv420p', 'yuv444p'], vram_budget: true, device_validated: false,
+      cli: 'tela render -i VIDEO --upscaler relayvsr -o NEW.mp4',
+    };
+    const status = rocmStatus({ caps: {
+      latent_upscaler: true, latent_upscaler_device_validated: false,
+      latent_upscaler_modes: ['split', 'refine', 'upscale_only'],
+      video_inpaint: true, video_inpaint_device_validated: false,
+      video_inpaint_facefix: true, video_inpaint_facefix_min_mp: 0.26,
+      video_inpaint_facefix_spatial_multiple: 32,
+      video_inpaint_facefix_explicit_megapixels: false,
+      video_inpaint_facefix_device_validated: false,
+      video_upscale: combinedVu,
+    } });
+    status.models.available_upscalers = [
+      { filename: 'relayvsr_x2_lightx2v_int8_convrot.safetensors', family: 'relayvsr',
+        scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true },
+      { filename: 'relayvsr_x4_lightx2v_bf16.safetensors', family: 'relayvsr',
+        scale_factor: 4, precision: 'bf16', supports_bf16_optout: true, compatible: true },
+      { filename: 'seedvr2_3b_int8_convrot.safetensors', family: 'seedvr2', variant: '3b',
+        scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true },
+    ];
+    status.models.available_upscaler_vaes = [
+      { filename: 'relayvsr_flash_vae_x2_fp32.safetensors', family: 'relayvsr', upscale_factor: 2 },
+      { filename: 'relayvsr_flash_vae_x4_fp32.safetensors', family: 'relayvsr', upscale_factor: 4 },
+      { filename: 'seedvr2_ema_vae_fp16.safetensors', family: 'seedvr2', upscale_factor: 2 },
+    ];
+    status.models.available_latent_upscalers = [
+      { filename: 'minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors', variant: '3d_conv_v1', precision: 'BF16', size_gb: 0.6 },
+    ];
+    status.models.rocm_upscale_supported_scales = [2, 4];
+    status.models.rocm_upscale_ready_scales = [2, 4];
+    status.models.rocm_relayvsr_image_supported = true;
+    status.models.rocm_relayvsr_image_ready = true;
+    status.models.ready_for_relayvsr_image = true;
+    status.models.rocm_relayvsr_image_ready_scales = [2, 4];
+    status.models.rocm_seedvr2_supported = true;
+    status.models.rocm_seedvr2_ready = true;
+    status.models.ready_for_seedvr2_3b = true;
+    status.models.rocm_seedvr2_image_supported = true;
+    status.models.rocm_seedvr2_image_ready = true;
+    status.models.ready_for_seedvr2_3b_image = true;
+    status.models.rocm_video_chained_supported = true;
+    status.models.rocm_video_chained_models = ['relayvsr', 'seedvr2-3b'];
+    status.models.rocm_video_chained_scales = [2, 4];
+    status.models.rocm_video_chained_ready = true;
+    status.models.rocm_video_chained_ready_models = ['relayvsr', 'seedvr2-3b'];
+    status.models.rocm_video_chained_ready_scales = [2, 4];
+    status.models.rocm_video_chained_ready_scales_by_model = { relayvsr: [2, 4], 'seedvr2-3b': [2] };
+    status.models.rocm_video_inpaint_supported = true;
+    status.models.rocm_video_inpaint_ready = true;
+    status.models.rocm_video_inpaint_facefix_supported = true;
+    status.models.rocm_video_inpaint_facefix_ready = true;
+    const h = await startHarness(status);
+    try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 150))');
+      }
+      await h.eval('loadStatus()');
+      const res = await h.eval(`(() => {
+        const helpers = {
+          cap: !!rocmVideoUpscaleCapability(),
+          relayVideo: rocmUpscaleRelaySupported(),
+          relayImage: rocmUpscaleRelayImageSupported(),
+          seedVideo: rocmSeedVr2Supported(),
+          seedImage: !!rocmUpscaleSeedVr2ImageContract(rocmVideoUpscaleCapability()),
+          chained: rocmVideoChained(),
+          facefix: rocmVideoInpaintFacefix(),
+        };
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr';
+        state.upscale.scale = 2;
+        state.upscale.quant = 'int8';
+        setRocmUpscaleControls(false);
+        const opts = id => [...document.getElementById(id).options].map(o => ({ v: o.value, d: o.disabled }));
+        const imagePage = {
+          pOpts: opts('puEngine'), bOpts: opts('bUpEngine'),
+          relayPayload: buildTaskPayload(true),
+          relayValidate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+        state.upscale.upscaler = 'relayvsr-x4';
+        state.upscale.scale = 4;
+        state.upscale.quant = 'bf16';
+        setRocmUpscaleControls(false);
+        imagePage.relayX4 = { state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          payload: buildTaskPayload(true), validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit() };
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.scale = 2;
+        state.upscale.quant = 'int8';
+        setRocmUpscaleControls(false);
+        imagePage.seed = { state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          payload: buildTaskPayload(true), validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit() };
+
+        setTask('video'); setMode('pro', false);
+        setVidSubmode('standard');
+        state.video.prompt = '一只猫';
+        state.video.aspect = 'custom';
+        state.video.seconds = 1;
+        state.video.upscaler = 'off';
+        syncChainedUpscale('video', 'upscaler', 'relayvsr');
+        const standard = {
+          upscaler: state.video.upscaler,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+          facefixDisabled: document.getElementById('pvFacefix').disabled,
+        };
+        setVidSubmode('inpaint');
+        state.video.canvasPath = '/mock/uploads/canvas clip.mp4';
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        syncInpaintField('video', 'facefix', true);
+        const inpaint = {
+          facefixChecked: document.getElementById('pvFacefix').checked && document.getElementById('bvFacefix').checked,
+          facefixDisabled: document.getElementById('pvFacefix').disabled || document.getElementById('bvFacefix').disabled,
+          upscalerControlExists: !!document.getElementById('pvUpscaler') && !!document.getElementById('bVidUpscaler'),
+          hint: document.getElementById('pvChainedUpscaleHint')?.textContent || '',
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+        };
+        setVidSubmode('standard');
+        const back = {
+          facefixDisabled: document.getElementById('pvFacefix').disabled,
+          facefixPayload: buildTaskPayload(true).facefix,
+          upscalerPayload: buildTaskPayload(true).upscaler,
+        };
+        return { helpers, imagePage, standard, inpaint, back };
+      })()`);
+      assert.deepEqual(res.helpers, {
+        cap: true, relayVideo: true, relayImage: true, seedVideo: true,
+        seedImage: true, chained: true, facefix: true,
+      });
+      const pOpts = Object.fromEntries(res.imagePage.pOpts.map(o => [o.v, o]));
+      assert.equal(pOpts.relayvsr.d, false);
+      assert.equal(pOpts['relayvsr-x4'].d, false);
+      assert.equal(pOpts['seedvr2-3b'].d, false);
+      assert.equal(pOpts['seedvr2-7b'].d, true);
+      const bOpts = Object.fromEntries(res.imagePage.bOpts.map(o => [o.v, o]));
+      assert.equal(bOpts.relayvsr.d, false);
+      assert.equal(bOpts['seedvr2-3b'].d, false);
+      assert.equal(res.imagePage.relayPayload.upscaler, 'relayvsr');
+      assert.equal(res.imagePage.relayPayload.scale, 2);
+      assert.equal(res.imagePage.relayValidate, '');
+      assert.deepEqual(res.imagePage.relayX4.state, { upscaler: 'relayvsr-x4', scale: 4 });
+      assert.equal(res.imagePage.relayX4.payload.upscaler, 'relayvsr-x4');
+      assert.equal(res.imagePage.relayX4.validate, '');
+      assert.deepEqual(res.imagePage.seed.state, { upscaler: 'seedvr2-3b', scale: 2 });
+      assert.equal(res.imagePage.seed.payload.upscaler, 'seedvr2-3b');
+      assert.equal(res.imagePage.seed.validate, '');
+
+      assert.equal(res.standard.upscaler, 'relayvsr');
+      assert.equal(res.standard.validate, '');
+      assert.equal(res.standard.payload.upscaler, 'relayvsr');
+      assert.equal(res.standard.payload.upscaler_scale, 2);
+      assert.equal(res.standard.payload.facefix, false);
+      assert.equal(res.standard.facefixDisabled, true);
+
+      assert.equal(res.inpaint.facefixChecked, true);
+      assert.equal(res.inpaint.facefixDisabled, false);
+      assert.equal(res.inpaint.upscalerControlExists, true);
+      assert.match(res.inpaint.hint, /子模式/);
+      assert.equal(res.inpaint.validate, '');
+      assert.equal(res.inpaint.payload.video_submode, 'inpaint');
+      assert.equal(res.inpaint.payload.facefix, true);
+      assert.equal(res.inpaint.payload.upscaler, 'off');
+
+      assert.equal(res.back.facefixDisabled, true);
+      assert.equal(res.back.facefixPayload, false);
+      assert.equal(res.back.upscalerPayload, 'relayvsr');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }
