@@ -816,6 +816,7 @@ html[data-theme="dark"] .dep-link { color: #60A5FA; }
 .rocm-t2v #pv-5, .rocm-t2v #pv-6, .rocm-t2v #pvCnFold,
 .rocm-t2v #pv-4 .sigma-box, .rocm-t2v #pv-4 .fold,
 .rocm-t2v #bVidRefmodWrap, .rocm-t2v #pVidRefmodWrap,
+.rocm-t2v #bImageRefmodWrap, .rocm-t2v #pImageRefmodWrap,
 .rocm-t2v:not(.rocm-i2v) #bv-std-box, .rocm-t2v:not(.rocm-i2v) #pv-std-box,
 .rocm-t2v #b-video div:has(> :is(#bVidLatentUpscaler,#bVidUpscaler,#bVidRecipe)),
 .rocm-t2v #b-video div:has(> div > #bVidLora),
@@ -828,6 +829,9 @@ html[data-theme="dark"] .dep-link { color: #60A5FA; }
 /* ROCm chained pixel upscaler section stays visible only when capabilities.video_upscale.chained is declared and the route supports it. */
 .rocm-t2v.rocm-chained-upscale #pv-6 { display: block !important; }
 .rocm-t2v.rocm-chained-upscale #b-video div:has(> #bVidUpscaler) { display: block !important; }
+/* ROCm visual RefMod selector stays visible for standard FL2VA/Ref2VA video only when capabilities.refmod_render is declared. */
+.rocm-t2v.rocm-refmod #bVidRefmodWrap:not(.hidden),
+.rocm-t2v.rocm-refmod #pVidRefmodWrap:not(.hidden) { display: block !important; }
 .rocm-swap #bSwapRefmodWrap,
 .rocm-swap #pSwapRefmodWrap, .rocm-swap #psCliExtraWrap,
 .rocm-swap #psMaskWrap, .rocm-swap #psLoraWrap, .rocm-swap #bSwapLoraWrap,

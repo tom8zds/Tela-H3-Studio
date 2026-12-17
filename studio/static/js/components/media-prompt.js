@@ -1223,6 +1223,12 @@ export async function submitBuildRefmod() {
   const name = document.getElementById('rmName').value.trim();
   if (!name) return toast('请填写模块名称');
   if (!refmodDraftRefs.length) return toast('请先选择至少 1 个参考素材');
+  if (typeof appStatus !== 'undefined' && appStatus?.env?.doctor?.backend === 'rocm') {
+    const concept = document.getElementById('rmConcept')?.value || '';
+    if (concept === 'audio' || refmodDraftRefs.some(x => x.media_type === 'audio')) {
+      return toast('当前 ROCm RefMod 仅支持图片或视频源视觉模块，不支持音频 RefMod。');
+    }
+  }
   if (pendingShotRefmodAttach) pendingShotRefmodAttach.expectedName = name;
   try {
     await callApiJson('/api/refmod', {

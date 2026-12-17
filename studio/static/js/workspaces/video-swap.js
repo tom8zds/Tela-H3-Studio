@@ -429,7 +429,10 @@ export function fillSwapTemplate() {
 
 export function updateVidRefmodVisibility() {
   const sub = state.video.submode;
-  const hideRm = sub === 'dub' || (sub === 'shots' && state.video.shotsMode !== 'refmod');
+  const rocm = rocmT2V();
+  const hideRm = rocm
+    ? !['standard', 'fl2va', 'multiref'].includes(sub)
+    : (sub === 'dub' || (sub === 'shots' && state.video.shotsMode !== 'refmod'));
   _vsToggleIds(['bVidRefmodWrap', 'pVidRefmodWrap'], hideRm);
 }
 

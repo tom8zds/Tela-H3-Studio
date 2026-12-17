@@ -672,7 +672,9 @@ export function _serializeExtraLoras(kind) {
 }
 
 export function populateRefmodSelects() {
-  const rms = appStatus?.models?.available_refmods || [];
+  const rawRms = appStatus?.models?.available_refmods || [];
+  const isRocm = appStatus?.env?.doctor?.backend === 'rocm';
+  const rms = isRocm ? rawRms.filter(r => r && r.has_visual !== false) : rawRms;
   const html = rms.length
     ? `<option value="">选择已编译 RefMod (${rms.length})...</option>` +
       rms.map(r => `<option value="${esc(r.name)}" data-i18n-skip>${esc(r.name)} (${r.concept || 'latent'} · ${r.size_mb}M)</option>`).join('')

@@ -386,6 +386,30 @@ export function rocmVideoDub() {
   const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
   return rocmT2V() && caps?.video_dub === true && rocmGfx11();
 }
+export function rocmRefmodContract() {
+  if (!rocmImageEngine()) return null;
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities || {};
+  if (caps.refmod !== true || caps.refmod_render !== true || caps.refmod_visual === false) return null;
+  return {
+    refmod: true,
+    build: caps.refmod_build === true,
+    render: true,
+    visual: true,
+    audio: caps.refmod_audio === true,
+    deviceValidated: caps.refmod_device_validated === true,
+    supportedRoutes: Array.isArray(caps.refmod_supported_routes) ? caps.refmod_supported_routes : ['FL2VA', 'Ref2VA'],
+    rejectedRoutes: Array.isArray(caps.refmod_rejected_routes)
+      ? caps.refmod_rejected_routes
+      : ['audio_refmod', 'remake', 'inpaint', 'extend', 'dub', 'chained_upscaler'],
+  };
+}
+export function rocmRefmodRender() {
+  return !!rocmRefmodContract();
+}
+export function rocmRefmodBuild() {
+  const contract = rocmRefmodContract();
+  return !!(contract && contract.build);
+}
 export function rocmVideoDubValidated() {
   return _rocmAppStatus()?.env?.doctor?.capabilities?.video_dub_device_validated === true;
 }
@@ -1492,6 +1516,7 @@ export function setRocmVideoControls(initial) {
   const caps = _rocmAppStatus()?.env?.doctor?.capabilities || {};
   document.documentElement?.classList?.toggle('rocm-t2v', active);
   document.documentElement?.classList?.toggle('rocm-i2v', active && caps.image_to_video === true);
+  document.documentElement?.classList?.toggle('rocm-refmod', active && rocmRefmodRender());
   syncRocmVideoAttention(document.getElementById('pvAttnQuant'));
   const dubOk = caps.video_dub === true && rocmGfx11();
   const enabled = { standard: true, fl2va: caps.video_keyframes === true, multiref: caps.reference_to_video === true,
@@ -1754,6 +1779,10 @@ export function ensureRocmDom() {
   if (bRefBar) setId(parentOf(bRefBar), 'bSwapRefmodWrap');
   const pRefBar = q('#p-swap #ps-2 .refmod-bar');
   if (pRefBar) setId(parentOf(pRefBar), 'pSwapRefmodWrap');
+  const bImgRefBar = q('#b-image .refmod-bar');
+  if (bImgRefBar) setId(parentOf(bImgRefBar), 'bImageRefmodWrap');
+  const pImgRefBar = q('#p-image .refmod-bar');
+  if (pImgRefBar) setId(parentOf(pImgRefBar), 'pImageRefmodWrap');
   for (const [id, newId] of [
     ['pSwapStart', 'pSwapStartWrap'], ['bSwapDur', 'bSwapDurWrap'], ['pSwapDur', 'pSwapDurWrap'],
     ['psBlur', 'psBlurWrap'], ['psAudio', 'psAudioWrap'], ['psWinMode', 'psWinModeWrap'],
@@ -2394,6 +2423,9 @@ Object.assign(globalThis, {
   rocmVideoExtendReason,
   rocmVideoDub,
   rocmVideoDubValidated,
+  rocmRefmodContract,
+  rocmRefmodRender,
+  rocmRefmodBuild,
   rocmVideoLatentUpscaler,
   rocmVideoLatentUpscalerModes,
   rocmVideoLatentUpscalerValidated,
