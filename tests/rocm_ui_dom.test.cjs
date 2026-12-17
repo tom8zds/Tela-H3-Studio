@@ -2333,4 +2333,298 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+  test('ROCm latent upscaler follows capabilities, modes, submodes and payload fields', async () => {
+    const status = rocmStatus({
+      caps: {
+        latent_upscaler: true, latent_upscaler_device_validated: false,
+        latent_upscaler_modes: ['split', 'refine', 'upscale_only'],
+      },
+    });
+    status.models.available_latent_upscalers = [
+      { filename: 'minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors', abs_path: '/mock/models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors', variant: '3d_conv_v1', precision: 'BF16', size_gb: 0.6 },
+      { filename: 'h3_upscaler_lms_v0.1.safetensors', abs_path: '/mock/models/latent_upscale_models/h3_upscaler_lms_v0.1.safetensors', variant: 'lms_v01', precision: 'BF16', size_gb: 0.6 },
+    ];
+    const h = await startHarness(status);
+    try {
+      const res = await h.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        state.video.prompt = '一只猫';
+        state.video.aspect = 'custom';
+        const out = {};
+        out.supported = rocmVideoLatentUpscaler();
+        out.modes = rocmVideoLatentUpscalerModes();
+        out.validated = rocmVideoLatentUpscalerValidated();
+        out.forSubmode = rocmVideoLatentUpscalerForSubmode();
+        out.hasClass = document.documentElement.classList.contains('rocm-latent-upscaler');
+        out.pv5Display = getComputedStyle(document.getElementById('pv-5')).display;
+        out.railSteps = [...document.querySelectorAll('#proRail .rail-btn')].map(b => b.dataset.step);
+        out.railPv5 = [...document.querySelectorAll('#proRail .rail-btn[data-step="pv-5"]')].map(b => ({ hidden: b.classList.contains('hidden'), text: b.textContent }));
+        out.modeOpts = [...document.getElementById('pvLuMode').options].map(o => ({ v: o.value, d: o.disabled, h: o.hidden }));
+        out.vidOpts = [...document.getElementById('pvLatentUpscaler').options].map(o => o.value);
+        out.beginnerOpts = [...document.getElementById('bVidLatentUpscaler').options].map(o => o.value);
+        out.resolvedLms = rocmLatentUpscalerResolved('lms_v01');
+        out.errDefault = rocmVideoLatentUpscalerSetupError('off', 'split');
+
+        setLatentUpscaleEnabled('video', true);
+        out.enabled = {
+          lu: state.video.latentUpscaler,
+          mode: state.video.latentUpscalerMode,
+          scale: state.video.latentUpscalerScale,
+          denoise: state.video.latentUpscalerDenoise,
+        };
+        syncLatentUpscale('video', 'latentUpscaler', 'lms_v01');
+        syncLatentUpscale('video', 'mode', 'refine');
+        syncLatentUpscale('video', 'denoise', 0.5);
+        document.getElementById('pvLuScaleSel').value = '1.5';
+        syncLatentUpscale('video', 'scaleSel', '1.5');
+        out.modeUi = {
+          modeSel: document.getElementById('pvLuMode').value,
+          refineHidden: document.getElementById('pvLuRefineRow').classList.contains('hidden'),
+          splitHidden: document.getElementById('pvLuSplitRow').classList.contains('hidden'),
+        };
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        out.payloadPro = buildTaskPayload(true);
+        setMode('beginner', false);
+        out.payloadBeginner = buildTaskPayload(true);
+        setMode('pro', false);
+
+        // Only standard/FL2VA/multi-reference submodes allow latent upscaling.
+        out.submodes = {};
+        for (const sub of ['fl2va', 'multiref', 'extend', 'inpaint', 'dub']) {
+          setVidSubmode(sub);
+          out.submodes[sub] = {
+            allowed: rocmVideoLatentUpscalerForSubmode(),
+            hasClass: document.documentElement.classList.contains('rocm-latent-upscaler'),
+            display: getComputedStyle(document.getElementById('pv-5')).display,
+            payload: buildTaskPayload(true),
+          };
+        }
+        setVidSubmode('extend');
+        setLatentUpscaleEnabled('video', true);
+        out.extendAfterEnable = state.video.latentUpscaler;
+        setVidSubmode('standard');
+        out.back = {
+          allowed: rocmVideoLatentUpscalerForSubmode(),
+          hasClass: document.documentElement.classList.contains('rocm-latent-upscaler'),
+          display: getComputedStyle(document.getElementById('pv-5')).display,
+        };
+        return out;
+      })()`);
+      assert.equal(res.supported, true);
+      assert.deepEqual(res.modes, ['split', 'refine', 'upscale_only']);
+      assert.equal(res.validated, false);
+      assert.equal(res.forSubmode, true);
+      assert.equal(res.hasClass, true);
+      assert.notEqual(res.pv5Display, 'none');
+      assert.ok(res.railPv5.length === 1 && res.railPv5[0].hidden === false);
+      assert.match(res.railPv5[0].text, /潜空间二采|05/);
+      assert.deepEqual(res.modeOpts, [
+        { v: 'split', d: false, h: false },
+        { v: 'refine', d: false, h: false },
+        { v: 'upscale_only', d: false, h: false },
+      ]);
+      assert.ok(res.vidOpts.includes('off') && res.vidOpts.includes('3d_conv_v1') && res.vidOpts.includes('lms_v01'));
+      assert.ok(res.beginnerOpts.includes('off') && res.beginnerOpts.includes('3d_conv_v1') && res.beginnerOpts.includes('lms_v01'));
+      assert.equal(res.resolvedLms.hit.variant, 'lms_v01');
+      assert.equal(res.errDefault, '');
+      assert.equal(res.enabled.lu, '3d_conv_v1');
+      assert.equal(res.enabled.mode, 'split');
+      assert.equal(res.enabled.scale, 2);
+      assert.equal(res.modeUi.modeSel, 'refine');
+      assert.equal(res.modeUi.refineHidden, false);
+      assert.equal(res.modeUi.splitHidden, true);
+      assert.equal(res.validate, '');
+      for (const pl of [res.payloadPro, res.payloadBeginner]) {
+        assert.equal(pl.latent_upscaler, 'lms_v01');
+        assert.equal(pl.latent_upscaler_mode, 'refine');
+        assert.equal(pl.latent_upscaler_denoise, 0.5);
+        assert.equal(pl.latent_upscaler_scale, 1.5);
+        assert.equal(pl.latent_upscaler_size, '');
+      }
+      for (const sub of ['fl2va', 'multiref']) {
+        assert.equal(res.submodes[sub].allowed, true, sub);
+        assert.equal(res.submodes[sub].hasClass, true, sub);
+        assert.notEqual(res.submodes[sub].display, 'none', sub);
+        assert.equal(res.submodes[sub].payload.latent_upscaler, 'lms_v01', sub);
+      }
+      for (const sub of ['extend', 'inpaint', 'dub']) {
+        assert.equal(res.submodes[sub].allowed, false, sub);
+        assert.equal(res.submodes[sub].hasClass, false, sub);
+        assert.equal(res.submodes[sub].display, 'none', sub);
+        assert.equal(res.submodes[sub].payload.latent_upscaler, 'off', sub);
+        assert.equal(res.submodes[sub].payload.latent_upscaler_mode, 'split', sub);
+        assert.equal(res.submodes[sub].payload.latent_upscaler_s1, 0, sub);
+        assert.equal(res.submodes[sub].payload.latent_upscaler_split_sigma, null, sub);
+      }
+      assert.equal(res.extendAfterEnable, 'off');
+      assert.equal(res.back.allowed, true);
+      assert.equal(res.back.hasClass, true);
+      assert.notEqual(res.back.display, 'none');
+
+      // Engine-declared mode subset hides/disables unsupported options and normalizes state.
+      h.state.status.env.doctor.capabilities.latent_upscaler_modes = ['refine'];
+      await h.eval('loadStatus()');
+      const restricted = await h.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        syncLatentUpscale('video', 'latentUpscaler', 'lms_v01');
+        const errSplit = rocmVideoLatentUpscalerSetupError('lms_v01', 'split');
+        syncLatentUpscale('video', 'mode', 'upscale_only');
+        return {
+          modes: rocmVideoLatentUpscalerModes(),
+          opts: [...document.getElementById('pvLuMode').options].map(o => ({ v: o.value, d: o.disabled, h: o.hidden })),
+          modeVal: document.getElementById('pvLuMode').value,
+          stateMode: state.video.latentUpscalerMode,
+          errSplit,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.deepEqual(restricted.modes, ['refine']);
+      assert.deepEqual(restricted.opts, [
+        { v: 'split', d: true, h: true },
+        { v: 'refine', d: false, h: false },
+        { v: 'upscale_only', d: true, h: true },
+      ]);
+      assert.equal(restricted.modeVal, 'refine');
+      assert.equal(restricted.stateMode, 'refine');
+      assert.match(restricted.errSplit, /split/);
+      assert.match(restricted.errSplit, /refine/);
+      assert.equal(restricted.validate, '');
+      assert.equal(restricted.payload.latent_upscaler_mode, 'refine');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm latent upscaler hides on old engines and reports missing models readably', async () => {
+    const oldStatus = rocmStatus();
+    oldStatus.models.available_latent_upscalers = [
+      { filename: 'h3_upscaler_lms_v0.1.safetensors', abs_path: '/mock/models/latent_upscale_models/h3_upscaler_lms_v0.1.safetensors', variant: 'lms_v01', precision: 'BF16', size_gb: 0.6 },
+    ];
+    const old = await startHarness(oldStatus);
+    try {
+      const res = await old.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        const out = {
+          supported: rocmVideoLatentUpscaler(),
+          modes: rocmVideoLatentUpscalerModes(),
+          forSubmode: rocmVideoLatentUpscalerForSubmode(),
+          reason: rocmVideoLatentUpscalerReason(),
+          hasClass: document.documentElement.classList.contains('rocm-latent-upscaler'),
+          display: getComputedStyle(document.getElementById('pv-5')).display,
+          railPv5: document.querySelectorAll('#proRail .rail-btn[data-step="pv-5"]').length,
+          offError: rocmVideoLatentUpscalerSetupError('off', 'split'),
+        };
+        state.video.prompt = '一只猫';
+        state.video.latentUpscaler = 'lms_v01';
+        out.err = rocmVideoLatentUpscalerSetupError('lms_v01', 'split');
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        out.payload = buildTaskPayload(true);
+        setLatentUpscaleEnabled('video', true);
+        out.afterEnable = state.video.latentUpscaler;
+        out.toast = document.getElementById('toast')?.textContent || '';
+        return out;
+      })()`);
+      assert.equal(res.supported, false);
+      assert.deepEqual(res.modes, []);
+      assert.equal(res.forSubmode, false);
+      assert.match(res.reason, /capabilities\.latent_upscaler/);
+      assert.equal(res.hasClass, false);
+      assert.equal(res.display, 'none');
+      assert.equal(res.railPv5, 0);
+      assert.equal(res.offError, '');
+      assert.match(res.err, /capabilities\.latent_upscaler/);
+      assert.equal(res.validate, res.err);
+      assert.equal(res.payload.latent_upscaler, 'off');
+      assert.equal(res.afterEnable, 'off');
+      assert.ok(res.toast.length > 0);
+      assert.equal(old.exceptions.length, 0, JSON.stringify(old.exceptions));
+    } finally { await old.close(); }
+
+    const noModelStatus = rocmStatus({
+      caps: { latent_upscaler: true, latent_upscaler_modes: ['split', 'refine', 'upscale_only'] },
+    });
+    noModelStatus.models.available_latent_upscalers = [];
+    const noModel = await startHarness(noModelStatus);
+    try {
+      const res = await noModel.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        state.video.prompt = '一只猫';
+        state.video.latentUpscaler = 'lms_v01';
+        syncLatentUpscale('video', 'latentUpscaler', 'lms_v01');
+        const out = {
+          supported: rocmVideoLatentUpscaler(),
+          forSubmode: rocmVideoLatentUpscalerForSubmode(),
+          hasClass: document.documentElement.classList.contains('rocm-latent-upscaler'),
+          display: getComputedStyle(document.getElementById('pv-5')).display,
+          railPv5: document.querySelectorAll('#proRail .rail-btn[data-step="pv-5"]').length,
+          resolved: rocmLatentUpscalerResolved('lms_v01'),
+          errLms: rocmVideoLatentUpscalerSetupError('lms_v01', 'split'),
+          err3d: rocmVideoLatentUpscalerSetupError('3d_conv_v1', 'split'),
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+          bindHint: document.getElementById('bVidLuBindHint').textContent,
+          proBindHint: document.getElementById('pvLuBindHint').textContent,
+        };
+        state.video.latentUpscaler = 'off';
+        state.video.lastLatentUpscaler = '3d_conv_v1';
+        setLatentUpscaleEnabled('video', true);
+        out.afterEnable = state.video.latentUpscaler;
+        out.validateAfterEnable = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        return out;
+      })()`);
+      assert.equal(res.supported, true);
+      assert.equal(res.forSubmode, true);
+      assert.equal(res.hasClass, true);
+      assert.notEqual(res.display, 'none');
+      assert.equal(res.railPv5, 1);
+      assert.equal(res.resolved.hit, null);
+      assert.match(res.errLms, /LMS v0\.1/);
+      assert.match(res.errLms, /models\/latent_upscale_models\//);
+      assert.match(res.err3d, /3D-Conv v1/);
+      assert.match(res.err3d, /models\/latent_upscale_models\//);
+      assert.equal(res.validate, res.errLms);
+      assert.equal(res.payload.latent_upscaler, 'lms_v01');
+      assert.match(res.bindHint, /未检测到/);
+      assert.match(res.proBindHint, /未检测到/);
+      assert.equal(res.afterEnable, '3d_conv_v1');
+      assert.match(res.validateAfterEnable, /3D-Conv v1/);
+      assert.equal(noModel.exceptions.length, 0, JSON.stringify(noModel.exceptions));
+    } finally { await noModel.close(); }
+
+    const noModesStatus = rocmStatus({ caps: { latent_upscaler: true, latent_upscaler_modes: [] } });
+    noModesStatus.models.available_latent_upscalers = [
+      { filename: 'h3_upscaler_lms_v0.1.safetensors', variant: 'lms_v01', precision: 'BF16', size_gb: 0.6 },
+    ];
+    const noModes = await startHarness(noModesStatus);
+    try {
+      const res = await noModes.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        return {
+          supported: rocmVideoLatentUpscaler(),
+          modes: rocmVideoLatentUpscalerModes(),
+          forSubmode: rocmVideoLatentUpscalerForSubmode(),
+          reason: rocmVideoLatentUpscalerReason(),
+          hasClass: document.documentElement.classList.contains('rocm-latent-upscaler'),
+          display: getComputedStyle(document.getElementById('pv-5')).display,
+          err: rocmVideoLatentUpscalerSetupError('lms_v01', 'split'),
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.equal(res.supported, true);
+      assert.deepEqual(res.modes, []);
+      assert.equal(res.forSubmode, false);
+      assert.match(res.reason, /latent_upscaler_modes/);
+      assert.equal(res.hasClass, false);
+      assert.equal(res.display, 'none');
+      assert.match(res.err, /latent_upscaler_modes/);
+      assert.equal(res.payload.latent_upscaler, 'off');
+      assert.equal(noModes.exceptions.length, 0, JSON.stringify(noModes.exceptions));
+    } finally { await noModes.close(); }
+  });
+
 }
