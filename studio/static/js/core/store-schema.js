@@ -781,21 +781,14 @@ export function syncRocmVideoInpaintGate() {
   const inpaintBtns = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bVidSubSeg .seg-item[data-val="inpaint"],#pVidSubSeg .seg-item[data-val="inpaint"]')] : [];
   for (const btn of inpaintBtns) {
-    if (rocm) {
-      btn.disabled = !supported;
-      if (!supported && reason) btn.title = reason;
-      else btn.removeAttribute?.('title');
-    } else {
-      btn.disabled = false;
-      btn.removeAttribute?.('title');
-    }
+    btn.disabled = rocm && !supported;
+    if (rocm && !supported && reason) btn.title = reason;
+    else btn.removeAttribute?.('title');
   }
   if (isInp) {
     if (state.video.diffDiffusion !== 'off') state.video.diffDiffusion = 'off';
     state.video.facefix = false;
-    if (!['generate', 'forced', 'none', 'auto', 'canvas'].includes(state.video.audioMode)) {
-      state.video.audioMode = 'generate';
-    }
+    if (!['generate', 'forced', 'none', 'auto', 'canvas'].includes(state.video.audioMode)) state.video.audioMode = 'generate';
   }
   const sound = !!caps.video_audio;
   const audioAllowed = new Set(isInp && supported ? ['generate', 'forced', 'none', 'auto', 'canvas'] : ['generate', 'none']);
@@ -803,11 +796,8 @@ export function syncRocmVideoInpaintGate() {
     const el = document.getElementById(id);
     if (!el || !el.options) continue;
     for (const opt of el.options) {
-      if (!rocm || !active) {
-        opt.disabled = false;
-        continue;
-      }
-      if (!audioAllowed.has(opt.value)) opt.disabled = true;
+      if (!rocm || !active) opt.disabled = false;
+      else if (!audioAllowed.has(opt.value)) opt.disabled = true;
       else if (opt.value === 'none') opt.disabled = false;
       else if (opt.value === 'generate') opt.disabled = !sound;
       else opt.disabled = false;
@@ -815,14 +805,10 @@ export function syncRocmVideoInpaintGate() {
   }
   if (rocm && active && !audioAllowed.has(state.video.audioMode)) {
     const fallback = sound ? 'generate' : 'none';
-    if (typeof globalThis.syncVidField === 'function') {
-      globalThis.syncVidField('audio', fallback, { silent: true });
-    } else {
+    if (typeof globalThis.syncVidField === 'function') globalThis.syncVidField('audio', fallback, { silent: true });
+    else {
       state.video.audioMode = fallback;
-      for (const id of ['bVidAudio', 'pVidAudio']) {
-        const el = document.getElementById(id);
-        if (el) el.value = fallback;
-      }
+      for (const id of ['bVidAudio', 'pVidAudio']) { const el = document.getElementById(id); if (el) el.value = fallback; }
     }
   }
   for (const prefix of ['bv', 'pv']) {
@@ -846,10 +832,7 @@ export function syncRocmVideoInpaintGate() {
         if (opt.value === 'on') opt.disabled = true;
         else if (dd.dataset?.rocmDiffDisabled) opt.disabled = false;
       }
-      if (isInp) {
-        if (dd.value !== 'off') dd.value = 'off';
-        if (dd.dataset) dd.dataset.rocmDiffDisabled = '1';
-      }
+      if (isInp) { if (dd.value !== 'off') dd.value = 'off'; if (dd.dataset) dd.dataset.rocmDiffDisabled = '1'; }
     } else if (dd.dataset?.rocmDiffDisabled) {
       for (const opt of dd.options || []) opt.disabled = false;
       delete dd.dataset.rocmDiffDisabled;
@@ -878,9 +861,7 @@ export function setRocmVideoControls(initial) {
     btn.disabled = active && !enabled[btn.dataset?.val];
     if (btn.dataset?.val === 'extend') btn.title = active && !enabled.extend ? rocmVideoExtendReason() : '';
     if (btn.dataset?.val === 'standard') btn.textContent = active && !caps.image_to_video ? '文生视频' : '文生 / 单图';
-    if (btn.dataset?.val === 'dub' && active) {
-      btn.title = dubOk ? '' : _rocmI18nText('当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
-    }
+    if (btn.dataset?.val === 'dub' && active) btn.title = dubOk ? '' : _rocmI18nText('当前 ROCm 引擎不支持视频无损配音（需要 gfx1100 引擎声明 video_dub）。');
   }
   const extCap = active ? rocmVideoExtendCapability() : null;
   const softRejected = Array.isArray(extCap?.rejected_modifiers) && extCap.rejected_modifiers.includes(':soft');
@@ -890,10 +871,7 @@ export function setRocmVideoControls(initial) {
     if (!el) continue;
     el.disabled = !softAllowed;
     el.title = softAllowed ? '' : '当前 ROCm 引擎拒绝 :soft 软引导';
-    if (!softAllowed && el.checked) {
-      el.checked = false;
-      if (typeof globalThis.syncExtendField === 'function') globalThis.syncExtendField('soft', false);
-    }
+    if (!softAllowed && el.checked) { el.checked = false; if (typeof globalThis.syncExtendField === 'function') globalThis.syncExtendField('soft', false); }
   }
   const boxes = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bv-multi-box .drop,#pv-multi-box .drop')] : [];
@@ -915,9 +893,7 @@ export function setRocmVideoControls(initial) {
     const el = document.getElementById(id);
     if (el && (active || el.dataset?.rocmDisabled)) {
       el.disabled = active;
-      if (el.dataset) {
-        if (active) el.dataset.rocmDisabled = '1'; else delete el.dataset.rocmDisabled;
-      }
+      if (el.dataset) { if (active) el.dataset.rocmDisabled = '1'; else delete el.dataset.rocmDisabled; }
     }
   }
   if (!active && rocmAcceleration.mode === 'off') {

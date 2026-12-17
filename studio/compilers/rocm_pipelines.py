@@ -2084,22 +2084,51 @@ def _compile_rocm_dub(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, An
     }
 
 
+def _rocm_apply_cross_route_conflicts(plan: dict[str, Any], *, route: str,
+                                      extend_requested: bool = False,
+                                      dub_requested: bool = False) -> dict[str, Any]:
+    """Keep combined-tree mutual-exclusion codes readable for every route selector."""
+    conflicts = plan.setdefault('conflicts', [])
+    cross = False
+    if route == 'inpaint' and extend_requested:
+        _add_conflict(conflicts, cid='rocm_video_extend_inpaint_mutex', layer='L0',
+                      severity='error', hard=True,
+                      message='`--extend` 视频续写与局部重绘（--canvas/--mask）互斥，请关闭局部重绘。')
+        cross = True
+    elif route == 'extend' and dub_requested:
+        _add_conflict(conflicts, cid='rocm_dub_unsupported', layer='L0',
+                      severity='error', hard=True,
+                      message='无损配音仅复用原视频画面并生成新音轨，请关闭：视频续写 (--extend)。')
+        cross = True
+    if cross:
+        plan['ok'] = False
+        plan['cmd'] = []
+        plan['cmd_display'] = ''
+        plan['has_errors'] = True
+        plan['has_hard_errors'] = True
+    return plan
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
     """Only emit flags implemented by the installed native H3 video engine."""
     submode = (getattr(req, 'video_submode', 'standard') or 'standard').strip().lower()
     canvas_p = (getattr(req, 'canvas_path', '') or '').strip()
+    dub_requested = bool((getattr(req, 'dub_video', '') or '').strip()) or submode == 'dub'
+    extend_requested = bool((getattr(req, 'extend_clip', '') or '').strip()) or submode == 'extend'
     if submode == 'inpaint' or (canvas_p and submode not in ('extend', 'dub')):
-        return _compile_rocm_video_inpaint(req, cfg, doc, output, prompt, negative, preview)
-    if submode == 'extend' or (getattr(req, 'extend_clip', '') or '').strip():
-        return _compile_rocm_video_extend(req, cfg, doc, output, prompt, negative, preview)
+        plan = _compile_rocm_video_inpaint(req, cfg, doc, output, prompt, negative, preview)
+        return _rocm_apply_cross_route_conflicts(plan, route='inpaint', extend_requested=extend_requested)
+    if submode == 'extend' or extend_requested:
+        plan = _compile_rocm_video_extend(req, cfg, doc, output, prompt, negative, preview)
+        return _rocm_apply_cross_route_conflicts(plan, route='extend', dub_requested=dub_requested)
     conflicts = []
     def require(ok, cid, detail):
         if not ok:
             _add_conflict(conflicts, cid=cid, layer='L0', severity='error', hard=True, message=detail)
 
     if ((getattr(req, 'video_submode', '') or '').strip().lower() == 'dub'
-            or (getattr(req, 'dub_video', '') or '').strip()):
+            or dub_requested):
         return _compile_rocm_dub(req, cfg, doc, output, prompt, negative, preview)
 
     caps = doc.get('capabilities') or {}
