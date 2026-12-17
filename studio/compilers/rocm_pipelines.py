@@ -1474,10 +1474,11 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
         require(False, "rocm_inpaint_output", "输出文件已存在；引擎不会覆盖已有视频，请更换输出文件名。")
 
     models = str(cfg.get("models_dir") or "")
+    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc)
     scan = app_attr("scan_models_directory", _scan_models_directory)(
         Path(models) if models else None,
         gpu_cc=0,
-        extra_roots=app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc),
+        extra_roots=extra_roots,
         tela_version=str(doc.get("tela_version") or ""),
     )
 
@@ -1507,6 +1508,9 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     if audio_arg != "none":
         require("audio_vae_fp32" in catalog, "rocm_inpaint_audio_vae",
                 "有声视频局部重绘需要 FP32 音频 VAE。")
+    tokenizer = _resolve_rocm_tokenizer(models, scan, extra_roots)
+    require(bool(tokenizer), "rocm_video_inpaint_tokenizer",
+            "视频局部重绘需要已安装的 Qwen2.5 tokenizer 目录（需含 vocab.json 与 merges.txt，可放在 models/text_encoders/qwen25_tokenizer 或设置 TELA_TOKENIZER）。")
 
     ffmpeg = app_attr("find_tool", _find_tool)("ffmpeg")
     ffprobe = app_attr("find_tool", _find_tool)("ffprobe")
@@ -1530,6 +1534,8 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
             "--video-vae", spec(catalog.get("video_vae_int8", {}))]
     if audio_arg != "none":
         cmd += ["--audio-vae", spec(audio_vae)]
+    if tokenizer:
+        cmd += ["--tokenizer", tokenizer]
     cmd += ["--canvas", canvas_arg or "<canvas_video>"]
     if mask_spec:
         cmd += ["--mask", mask_spec]
@@ -2239,8 +2245,9 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         rows += len(visual_flags) // 2 * (w // 32) * (h // 32)
     require(rows <= 65023, 'rocm_video_rows', '视频序列超过当前引擎容量，请降低尺寸或时长。')
     models = cfg.get('models_dir', '')
+    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc)
     scan = app_attr("scan_models_directory", _scan_models_directory)(Path(models) if models else None, gpu_cc=0,
-            extra_roots=app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc), tela_version=doc.get('tela_version', ''))
+            extra_roots=extra_roots, tela_version=doc.get('tela_version', ''))
     def select(name, records):
         if name in ('','auto'):
             return records[0] if records else {}
@@ -2283,6 +2290,9 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     require(te, 'rocm_video_text', '需要已安装的 Qwen3-VL INT8 文本编码器。')
     require('video_vae_int8' in catalog, 'rocm_video_vae', '需要 INT8 ConvRot 视频 VAE。')
     require(audio == 'none' or 'audio_vae_fp32' in catalog, 'rocm_audio_vae', '有声视频需要 FP32 音频 VAE。')
+    tokenizer = _resolve_rocm_tokenizer(models, scan, extra_roots)
+    require(bool(tokenizer), 'rocm_video_tokenizer',
+            '缺少 Qwen2.5 tokenizer 目录（需含 vocab.json 与 merges.txt，可放在 models/text_encoders/qwen25_tokenizer 或设置 TELA_TOKENIZER）。')
     ffmpeg = app_attr("find_tool", _find_tool)('ffmpeg')
     require(ffmpeg, 'rocm_video_ffmpeg', '请安装包含 libx264 与 AAC 的 FFmpeg。')
     def spec(item):
@@ -2293,6 +2303,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     cmd += ['--checkpoint',spec(dit),'--text-encoder',spec(te),'--video-vae',spec(catalog.get('video_vae_int8',{}))]
     if audio == 'generate':
         cmd += ['--audio-vae',spec(catalog.get('audio_vae_fp32',{}))]
+    if tokenizer:
+        cmd += ['--tokenizer', tokenizer]
     if preset:
         cmd += ['--video-preset',preset]
     schedule = ['--knots', PIKA_6STEP_KNOTS if pika else CZX_15STEP_KNOTS] if pika or czx else ['--steps', str(steps)]
@@ -2359,6 +2371,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
                knots=PIKA_6STEP_KNOTS if pika else CZX_15STEP_KNOTS if czx else '',
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
                gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
+    if not tokenizer:
+        cmd = []
     return dict(ok=not conflicts, cmd=cmd,cmd_display=_format_cmd_display(cmd),effective=eff,
                 vram_plan={'summary':summary,'level':'err' if conflicts else 'ok','vram_budget':budget},
                 conflicts=conflicts,model_conflicts=[],has_errors=bool(conflicts),has_hard_errors=bool(conflicts),has_warnings=False)
@@ -2631,9 +2645,10 @@ def _compile_rocm_video_extend(req: 'VideoGenReq', cfg: dict[str, Any], doc: dic
             'rocm_video_attention', '当前引擎不支持所选的视频注意力模式。')
 
     models = str(cfg.get('models_dir') or '')
+    extra_roots = app_attr('_fallback_model_roots', _fallback_model_roots)(cfg, doc)
     scan = app_attr('scan_models_directory', _scan_models_directory)(
         Path(models) if models else None, gpu_cc=0,
-        extra_roots=app_attr('_fallback_model_roots', _fallback_model_roots)(cfg, doc),
+        extra_roots=extra_roots,
         tela_version=str(doc.get('tela_version', '')),
     )
     scan = scan if isinstance(scan, dict) else {}
@@ -2648,6 +2663,9 @@ def _compile_rocm_video_extend(req: 'VideoGenReq', cfg: dict[str, Any], doc: dic
     require(bool(te), 'rocm_video_text', '需要已安装的 Qwen3-VL INT8 文本编码器。')
     require('video_vae_int8' in catalog, 'rocm_video_vae', '需要 INT8 ConvRot 视频 VAE。')
     require(audio == 'none' or 'audio_vae_fp32' in catalog, 'rocm_audio_vae', '有声视频需要 FP32 音频 VAE。')
+    tokenizer = _resolve_rocm_tokenizer(models, scan, extra_roots)
+    require(bool(tokenizer), 'rocm_video_extend_tokenizer',
+            '视频续写需要已安装的 Qwen2.5 tokenizer 目录（需含 vocab.json 与 merges.txt，可放在 models/text_encoders/qwen25_tokenizer 或设置 TELA_TOKENIZER）。')
 
     def model_spec(item: dict[str, Any]) -> str:
         return str(item.get('abs_path') or item.get('matched_file') or item.get('filename') or 'auto')
@@ -2728,6 +2746,8 @@ def _compile_rocm_video_extend(req: 'VideoGenReq', cfg: dict[str, Any], doc: dic
             '--video-vae', model_spec(catalog.get('video_vae_int8', {}))]
     if audio == 'generate':
         cmd += ['--audio-vae', model_spec(catalog.get('audio_vae_fp32', {}))]
+    if tokenizer:
+        cmd += ['--tokenizer', tokenizer]
     cmd += ['--size', size, '--frames', str(frames), '--audio', audio, '--sampler', 'euler',
             '--steps', str(steps), '--shift', shift, '--cfg', f'{cfg_val:g}', '--seed', str(req.seed),
             '--crf', str(crf_val), '--pix-fmt', pix_fmt, '--ffmpeg', str(ffmpeg or 'ffmpeg'),
