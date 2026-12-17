@@ -48,6 +48,7 @@ from studio.compilers.specs_features import (
     _build_latent_upscaler_cli_spec,
     _build_mask_cli_spec,
     _format_lora_spec,
+    _parse_refmod_entries,
     _resolve_guide_mp,
 )
 from studio.core.config_store import _fallback_model_roots, _normalize_preview_mode, _normalize_text_quant
@@ -122,13 +123,15 @@ def _rocm_video_frames(seconds: float) -> int:
     return math.floor(seconds * 24 + 0.5)
 
 
-def _rocm_video_inputs(req: 'VideoGenReq', caps: dict[str, Any], preview: bool, require) -> tuple[str, list[str], str]:
+def _rocm_video_inputs(req: 'VideoGenReq', caps: dict[str, Any], preview: bool, require,
+                       refmods: list[dict[str, Any]] | None = None) -> tuple[str, list[str], str]:
     """Resolve standard I2V, temporal anchors and ordered reference sheets separately."""
     mode = req.video_submode
     single, first, last = (v.strip() for v in (req.ref_image, req.first_frame, req.last_frame))
+    has_refmods = bool(refmods) if refmods is not None else bool(getattr(req, 'refmods', None))
     require(mode in ('standard', 'fl2va', 'multiref') and not any((req.canvas_path, req.mask_path,
-            req.facefix, req.shots, req.refmods, req.audio_file, req.control_media)),
-            'rocm_video_input', '当前 ROCm 视频支持文字、首尾帧或多张参考图片。请移除其他输入。')
+            req.facefix, req.shots, req.audio_file, req.control_media)),
+            'rocm_video_input', '当前 ROCm 视频支持文字、首尾帧、多张参考图片或视觉 RefMod。请移除其他输入。')
     flags = []
     def image(path):
         return (bool(path) and not path.startswith('--') and Path(path).suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp')
@@ -139,7 +142,7 @@ def _rocm_video_inputs(req: 'VideoGenReq', caps: dict[str, Any], preview: bool, 
         limit = min(limit, 9) if type(limit) is int and limit > 0 else 9
         guides = sum(_is_video_path(v) for v in req.ref_items)
         files_supported = caps.get('video_reference_files') is True
-        require(not (first or last or single) and bool(req.ref_items) and len(req.ref_items) - guides <= limit
+        require(not (first or last or single) and (bool(req.ref_items) or has_refmods) and len(req.ref_items) - guides <= limit
                 and guides <= int(files_supported), 'rocm_video_ref_count',
                 f'Ref2VA 最多接受 {limit} 张参考图' + ('和 1 段视觉参考视频。' if files_supported else '，当前引擎不支持参考视频。'))
         for spec in req.ref_items:
@@ -164,6 +167,8 @@ def _rocm_video_inputs(req: 'VideoGenReq', caps: dict[str, Any], preview: bool, 
     else:
         require(not (first or last or req.ref_items), 'rocm_video_mixed_inputs', '请切换到首尾帧或多参合拍模式。')
         if not single:
+            if has_refmods:
+                return 'ref2va', [], 'Ref2VA'
             return '', [], 'T2V'
         require(caps.get('image_to_video') is True, 'rocm_image_to_video', '请更新支持图生视频的 ROCm 引擎。')
         first = single
@@ -1006,6 +1011,112 @@ def _rocm_video_chained_reason(doc: dict[str, Any]) -> str:
     return ""
 
 
+_ROCM_REFMOD_SUPPORTED_ROUTES = ("FL2VA", "Ref2VA")
+_ROCM_REFMOD_ROUTE_CANON = {"FL2VA": "FL2VA", "REF2VA": "Ref2VA"}
+_ROCM_REFMOD_REJECTED_ROUTES = (
+    "audio_refmod", "remake", "inpaint", "extend", "dub", "chained_upscaler",
+)
+
+
+def _rocm_refmod_contract(caps_or_doc: Any) -> dict[str, Any]:
+    """Return the engine's visual RefMod capability contract.
+
+    Only engines that explicitly advertise ``capabilities.refmod=true`` with
+    ``refmod_visual`` (default true when omitted) are eligible.  Build and
+    render are gated independently by ``refmod_build`` / ``refmod_render`` so a
+    missing engine capability never silently degrades to a no-op flag.
+    """
+    if isinstance(caps_or_doc, dict) and isinstance(caps_or_doc.get("capabilities"), dict):
+        caps = caps_or_doc["capabilities"]
+    elif isinstance(caps_or_doc, dict):
+        caps = caps_or_doc
+    else:
+        caps = {}
+    declared = caps.get("refmod") is True
+    visual = bool(declared and caps.get("refmod_visual") is not False)
+    build = bool(declared and caps.get("refmod_build") is True and visual)
+    render = bool(declared and caps.get("refmod_render") is True and visual)
+    audio = bool(declared and caps.get("refmod_audio") is True)
+    raw_routes = caps.get("refmod_supported_routes")
+    routes: list[str] = []
+    if isinstance(raw_routes, list):
+        for value in raw_routes:
+            if isinstance(value, str):
+                route = _ROCM_REFMOD_ROUTE_CANON.get(value.strip().upper())
+                if route and route not in routes:
+                    routes.append(route)
+    if not routes:
+        routes = list(_ROCM_REFMOD_SUPPORTED_ROUTES)
+    raw_rejected = caps.get("refmod_rejected_routes")
+    rejected: list[str] = []
+    if isinstance(raw_rejected, list):
+        for value in raw_rejected:
+            if isinstance(value, str) and value.strip():
+                item = value.strip().lower()
+                if item not in rejected:
+                    rejected.append(item)
+    if not rejected:
+        rejected = list(_ROCM_REFMOD_REJECTED_ROUTES)
+    raw_copies = caps.get("refmod_max_copies")
+    max_copies = raw_copies if type(raw_copies) is int and 1 <= raw_copies <= 10 else 10
+    raw_members = caps.get("refmod_max_bundle_members")
+    max_members = raw_members if type(raw_members) is int and 1 <= raw_members <= 256 else 256
+    def _str_list(key: str) -> list[str]:
+        raw = caps.get(key)
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip().lower() for x in raw if isinstance(x, str) and x.strip()]
+    return {
+        "declared": declared,
+        "build": build,
+        "render": render,
+        "visual": visual,
+        "audio": audio,
+        "formats": _str_list("refmod_formats"),
+        "dtypes": _str_list("refmod_dtypes"),
+        "max_copies": max_copies,
+        "max_bundle_members": max_members,
+        "folder": str(caps.get("refmod_folder") or "refmods"),
+        "supported_routes": routes,
+        "rejected_routes": rejected,
+        "build_cli": str(caps.get("refmod_cli") or ""),
+        "render_cli": str(caps.get("refmod_render_cli") or ""),
+        "device_validated": caps.get("refmod_device_validated") is True,
+    }
+
+
+def _rocm_refmod_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
+    contract = _rocm_refmod_contract(doc)
+    return contract if contract["render"] else None
+
+
+def _rocm_refmod_build_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
+    contract = _rocm_refmod_contract(doc)
+    return contract if contract["build"] else None
+
+
+def _rocm_refmod_reason(doc: dict[str, Any]) -> str:
+    contract = _rocm_refmod_contract(doc)
+    if not contract["declared"]:
+        return "当前 ROCm 引擎未声明视觉 RefMod 能力（capabilities.refmod），请更新引擎或移除 RefMod。"
+    if not contract["visual"]:
+        return "当前 ROCm 引擎未声明视觉 RefMod 支持（capabilities.refmod_visual），请更新引擎。"
+    if not contract["render"]:
+        return "当前 ROCm 引擎未声明视觉 RefMod 渲染能力（capabilities.refmod_render），请更新引擎或移除 RefMod。"
+    return ""
+
+
+def _rocm_refmod_build_reason(doc: dict[str, Any]) -> str:
+    contract = _rocm_refmod_contract(doc)
+    if not contract["declared"]:
+        return "当前 ROCm 引擎未声明视觉 RefMod 能力（capabilities.refmod），请更新引擎。"
+    if not contract["visual"]:
+        return "当前 ROCm 引擎未声明视觉 RefMod 支持（capabilities.refmod_visual），请更新引擎。"
+    if not contract["build"]:
+        return "当前 ROCm 引擎未声明视觉 RefMod 构建能力（capabilities.refmod_build），请更新引擎。"
+    return ""
+
+
 def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Return the standalone ROCm video upscale capability contract.
 
@@ -1062,6 +1173,10 @@ def _rocm_workflow_supported(caps: dict[str, Any] | None, kind: str) -> bool:
     caps = caps if isinstance(caps, dict) else {}
     if kind == "upscale":
         return _rocm_video_upscale_capability({"capabilities": caps}) is not None
+    if kind == "refmod_render":
+        return _rocm_refmod_capability({"capabilities": caps}) is not None
+    if kind == "refmod_build":
+        return _rocm_refmod_build_capability({"capabilities": caps}) is not None
     return bool(caps.get(kind))
 
 
@@ -3899,7 +4014,7 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     if req.shots:
         stray_inputs.append("shots")
     if req.refmods:
-        stray_inputs.append("refmods")
+        stray_inputs.append("RefMod")
     if str(req.control_media or "").strip():
         stray_inputs.append("control_media")
     if str(req.dub_video or "").strip():
@@ -4926,7 +5041,54 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     caps = doc.get('capabilities') or {}
     require(caps.get('video') and caps.get('text_to_video'), 'rocm_video_missing', '请更新支持文生视频的 ROCm 引擎。')
     require(doc.get('hip_device_ok') is not False, 'rocm_device_missing', '未找到所选 HIP 设备。')
-    role, visual_flags, workflow = _rocm_video_inputs(req, caps, preview, require)
+    models = cfg.get('models_dir', '')
+    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc)
+    scan = app_attr("scan_models_directory", _scan_models_directory)(Path(models) if models else None, gpu_cc=0,
+            extra_roots=extra_roots, tela_version=doc.get('tela_version', ''))
+    refmod_errors: list[str] = []
+    refmod_entries = _parse_refmod_entries(
+        list(getattr(req, 'refmods', None) or []),
+        scan_refmods=scan.get('available_refmods'),
+        strict=True,
+        errors=refmod_errors,
+    )
+    refmod_failed = False
+    if refmod_errors:
+        require(False, 'rocm_refmod_invalid', 'RefMod 参数无效：' + '；'.join(refmod_errors[:3]))
+        refmod_failed = True
+    if refmod_entries:
+        rm_cap = _rocm_refmod_contract(doc)
+        if not rm_cap['render']:
+            require(False, 'rocm_refmod_capability', _rocm_refmod_reason(doc))
+            refmod_failed = True
+        audio_bad = [rm['name'] for rm in refmod_entries if not rm.get('has_visual', True)]
+        if audio_bad:
+            require(False, 'rocm_refmod_audio',
+                    'RefMod 仅支持视觉参考模块，不能使用纯音频 RefMod：' + '、'.join(audio_bad) + '。')
+            refmod_failed = True
+        missing_refs: list[str] = []
+        for rm in refmod_entries:
+            explicit = bool(rm.get('explicit_path'))
+            abs_path = str(rm.get('abs_path') or '').strip()
+            if explicit:
+                candidate = Path(abs_path) if abs_path else Path(str(rm.get('name') or ''))
+                if not candidate.is_file():
+                    missing_refs.append(str(rm.get('name') or ''))
+            else:
+                if not rm.get('scan_found'):
+                    missing_refs.append(str(rm.get('name') or ''))
+                elif abs_path and not Path(abs_path).is_file():
+                    missing_refs.append(str(rm.get('name') or ''))
+        if missing_refs:
+            require(False, 'rocm_refmod_missing',
+                    '找不到 RefMod 权重或文件不存在：' + '、'.join(missing_refs)
+                    + '。请选择模型管家中的可用模块或重新编译 RefMod。')
+            refmod_failed = True
+    if refmod_entries and (submode not in ('standard', 'fl2va', 'multiref') or getattr(req, 'shots', None)):
+        require(False, 'rocm_refmod_route',
+                '视觉 RefMod 仅支持标准 FL2VA/Ref2VA 视频生成，不支持故事板（--shots）或其他视频子模式。')
+        refmod_failed = True
+    role, visual_flags, workflow = _rocm_video_inputs(req, caps, preview, require, refmods=refmod_entries)
     require(req.audio_mode in ('none', 'generate', 'auto'), 'rocm_video_audio', '音频模式仅支持生成或静音。')
     audio = 'none' if req.audio_mode == 'none' else 'generate'
     require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
@@ -4966,6 +5128,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             'rocm_video_sampling', 'Pika Flex 请选择 LCM，其他模式请选择 Euler。请关闭自定义 Sigmas、分窗和 Spark。')
     up_raw = str(getattr(req, 'upscaler', 'off') or 'off').strip()
     up_requested = up_raw.lower() not in ('', 'off', 'none')
+    if refmod_entries and up_requested:
+        require(False, 'rocm_video_chained_refmod_mutex',
+                'RefMod 不能与串联像素超分（--upscaler）同时使用，请关闭其中一个。')
+        refmod_failed = True
     color_on = str(getattr(req, 'color_match', 'off') or 'off').strip().lower() not in ('', 'off', 'none')
     if color_on:
         require(False, 'rocm_video_post', 'ROCm 视频暂不支持全图调色，请关闭。')
@@ -5035,11 +5201,9 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     rows = ((padded - 5) // 17 * 5 + 2) * (w // 32) * (h // 32) + 2 * ((padded * 5 + 1) // 3)
     if role == 'fl2va':
         rows += len(visual_flags) // 2 * (w // 32) * (h // 32)
+    for rm in refmod_entries:
+        rows += int(rm.get('tokens') or 0) * int(rm.get('copies') or 1)
     require(rows <= 65023, 'rocm_video_rows', '视频序列超过当前引擎容量，请降低尺寸或时长。')
-    models = cfg.get('models_dir', '')
-    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc)
-    scan = app_attr("scan_models_directory", _scan_models_directory)(Path(models) if models else None, gpu_cc=0,
-            extra_roots=extra_roots, tela_version=doc.get('tela_version', ''))
     up_spec = ""
     up_meta: dict[str, Any] = {}
     up_failed = False
@@ -5259,6 +5423,9 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
                 '视频参考或串联像素超分需要 ffprobe 读取画幅、方向与输出校验。')
         cmd += ['--ffprobe', str(ffprobe or 'ffprobe')]
     cmd += visual_flags
+    if refmod_entries and not refmod_failed:
+        for rm in refmod_entries:
+            cmd += ['--refmod', rm['spec']]
     if lu_spec and not up_requested:
         cmd += ['--latent-upscaler', lu_spec]
     if up_spec and not up_failed and not any(c.get('severity') == 'error' for c in conflicts):
@@ -5309,6 +5476,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         up_scale_i = int(round(float(up_meta.get('scale') or 2.0)))
         summary += f' · 串联超分 {up_label} ×{up_scale_i}'
         summary += ' · 已实机验证' if up_meta.get('chained_device_validated') else ' · 未实机验证'
+    if refmod_entries and not refmod_failed:
+        summary += f' · RefMod ×{len(refmod_entries)}'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
                attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
                rocm_video_preset=preset,rocm_lightx_sol=req.rocm_lightx_sol,rocm_vae_ck=req.rocm_vae_ck,rocm_lora_wmma=req.rocm_lora_wmma,
@@ -5323,6 +5492,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
                latent_upscaler=lu_spec if not up_requested else '',
                latent_upscaler_scale=float(lu_meta.get('scale') or 2.0) if (lu_spec and not up_requested) else 1.0,
                latent_upscaler_device_validated=bool(lu_contract.get('device_validated')) if (lu_contract and lu_spec and not up_requested) else False)
+    if refmod_entries:
+        eff['refmods'] = [rm['spec'] for rm in refmod_entries]
     latent_meta_out = lu_meta
     if up_requested:
         up_eff = dict(up_meta)
@@ -5346,7 +5517,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         latent_meta_out = {"scale": float(up_meta.get('scale') or 2.0), "size": eff['output_size'],
                            "mode": "chained", "s1": 0, "s2": 0,
                            "refine_base_steps": 0, "refine_stage2_steps": 0}
-    if (not tokenizer or lu_failed or up_failed
+    if (not tokenizer or lu_failed or up_failed or refmod_failed
             or (up_requested and any(c.get('severity') == 'error' for c in conflicts))):
         cmd = []
     if up_requested and up_failed:
@@ -6144,6 +6315,67 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
     scan["rocm_latent_upscaler_ready"] = bool(lu_supported and lu_models)
     if "available_latent_upscalers" in scan:
         scan["ready_for_latent_upscaler"] = bool(lu_supported and lu_models)
+    rm_contract = _rocm_refmod_contract(caps)
+    rm_available = [r for r in (scan.get("available_refmods") or []) if isinstance(r, dict)]
+    rm_visual_available = [r for r in rm_available if r.get("has_visual", True)]
+    rm_video_vae_ok = any(c.get("id") == "video_vae_int8" and c.get("installed")
+                          for c in scan.get("catalog", []) or [])
+    rm_missing: list[str] = []
+    if not rm_contract["declared"]:
+        rm_missing.append("capabilities.refmod")
+    elif not rm_contract["render"]:
+        rm_missing.append("capabilities.refmod_render")
+    else:
+        if not (caps.get("video") and caps.get("text_to_video")):
+            rm_missing.append("capabilities.video")
+        if not text:
+            rm_missing.append("text_encoder")
+        if not _rocm_video_dits(scan):
+            rm_missing.append("video_dit_int4")
+        if not rm_video_vae_ok:
+            rm_missing.append("video_vae_int8")
+    rm_build_missing: list[str] = []
+    if not rm_contract["declared"]:
+        rm_build_missing.append("capabilities.refmod")
+    elif not rm_contract["build"]:
+        rm_build_missing.append("capabilities.refmod_build")
+    elif not rm_video_vae_ok:
+        rm_build_missing.append("video_vae_int8")
+    scan["rocm_refmod_capability"] = {
+        "refmod": bool(rm_contract["declared"]),
+        "refmod_build": bool(rm_contract["build"]),
+        "refmod_render": bool(rm_contract["render"]),
+        "refmod_visual": bool(rm_contract["visual"]),
+        "refmod_audio": bool(rm_contract["audio"]),
+        "refmod_device_validated": bool(rm_contract["device_validated"]),
+        "refmod_formats": list(rm_contract["formats"]),
+        "refmod_dtypes": list(rm_contract["dtypes"]),
+        "refmod_max_copies": int(rm_contract["max_copies"]),
+        "refmod_max_bundle_members": int(rm_contract["max_bundle_members"]),
+        "refmod_folder": str(rm_contract["folder"]),
+        "refmod_supported_routes": list(rm_contract["supported_routes"]),
+        "refmod_rejected_routes": list(rm_contract["rejected_routes"]),
+        "refmod_cli": str(rm_contract["build_cli"]),
+        "refmod_render_cli": str(rm_contract["render_cli"]),
+    }
+    scan["rocm_refmod_supported"] = bool(rm_contract["declared"])
+    scan["rocm_refmod_build_supported"] = bool(rm_contract["build"])
+    scan["rocm_refmod_render_supported"] = bool(rm_contract["render"])
+    scan["rocm_refmod_visual"] = bool(rm_contract["visual"])
+    scan["rocm_refmod_audio"] = bool(rm_contract["audio"])
+    scan["rocm_refmod_device_validated"] = bool(rm_contract["device_validated"])
+    scan["rocm_refmod_formats"] = list(rm_contract["formats"])
+    scan["rocm_refmod_dtypes"] = list(rm_contract["dtypes"])
+    scan["rocm_refmod_max_copies"] = int(rm_contract["max_copies"])
+    scan["rocm_refmod_max_bundle_members"] = int(rm_contract["max_bundle_members"])
+    scan["rocm_refmod_folder"] = str(rm_contract["folder"])
+    scan["rocm_refmod_supported_routes"] = list(rm_contract["supported_routes"])
+    scan["rocm_refmod_rejected_routes"] = list(rm_contract["rejected_routes"])
+    scan["rocm_refmod_available"] = [str(r.get("name") or "") for r in rm_visual_available if r.get("name")]
+    scan["rocm_refmod_missing"] = rm_missing
+    scan["rocm_refmod_ready"] = bool(rm_contract["render"] and not rm_missing)
+    scan["rocm_refmod_build_missing"] = rm_build_missing
+    scan["rocm_refmod_build_ready"] = bool(rm_contract["build"] and not rm_build_missing)
     for mode in ("video", "swap"):
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
 

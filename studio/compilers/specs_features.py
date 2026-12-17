@@ -788,7 +788,13 @@ def _build_mask_cli_spec(mask_path: str, *, invert: bool = False, grow: int = 0,
     return spec
 
 
-def _parse_refmod_entries(raw_items: list[Any], *, scan_refmods: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def _parse_refmod_entries(
+    raw_items: list[Any],
+    *,
+    scan_refmods: list[dict[str, Any]] | None = None,
+    strict: bool = False,
+    errors: list[str] | None = None,
+) -> list[dict[str, Any]]:
     meta_by_name: dict[str, dict[str, Any]] = {}
     for r in (scan_refmods or []):
         if not isinstance(r, dict):
@@ -797,10 +803,17 @@ def _parse_refmod_entries(raw_items: list[Any], *, scan_refmods: list[dict[str, 
             str(r.get("name") or ""),
             str(r.get("rel_stem") or ""),
             Path(str(r.get("filename") or "")).stem,
+            str(r.get("abs_path") or ""),
         ):
             k_low = key.strip().replace("\\", "/").lower()
             if k_low and k_low not in meta_by_name:
                 meta_by_name[k_low] = r
+    errs = errors if errors is not None else []
+
+    def report(detail: str) -> None:
+        if strict:
+            errs.append(detail)
+
     entries: list[dict[str, Any]] = []
     for item in raw_items or []:
         name = ""
@@ -808,44 +821,91 @@ def _parse_refmod_entries(raw_items: list[Any], *, scan_refmods: list[dict[str, 
         copies = 1
         if isinstance(item, dict):
             name = str(item.get("name") or item.get("path") or "").strip()
-            try:
-                strength = float(item.get("strength") if item.get("strength") is not None else 1.0)
-            except (TypeError, ValueError):
-                strength = 1.0
-            try:
-                copies = int(item.get("copies") if item.get("copies") is not None else 1)
-            except (TypeError, ValueError):
-                copies = 1
-        elif isinstance(item, str) and item.strip():
+            raw_strength = item.get("strength")
+            if raw_strength is not None and str(raw_strength).strip() != "":
+                try:
+                    if isinstance(raw_strength, bool):
+                        raise ValueError("bool")
+                    strength = float(raw_strength)
+                    if not math.isfinite(strength):
+                        raise ValueError("non-finite")
+                except (TypeError, ValueError):
+                    report(f"RefMod `{name or '?'}` 的 strength 数值无效。")
+                    strength = 1.0
+            raw_copies = item.get("copies")
+            if raw_copies is not None and str(raw_copies).strip() != "":
+                try:
+                    if isinstance(raw_copies, bool):
+                        raise ValueError("bool")
+                    copies_f = float(raw_copies)
+                    if not math.isfinite(copies_f) or int(copies_f) != copies_f:
+                        raise ValueError("not int")
+                    copies = int(copies_f)
+                except (TypeError, ValueError):
+                    report(f"RefMod `{name or '?'}` 的 copies 数值无效。")
+                    copies = 1
+        elif isinstance(item, str):
+            if not item.strip():
+                continue
             raw_s = item.strip()
             tail_start = max(raw_s.rfind("/"), raw_s.rfind("\\")) + 1
             tail = raw_s[tail_start:]
             pieces = tail.split(":")
+            if len(pieces) > 3:
+                report(f"RefMod 参数 `{raw_s}` 格式无效，应为 name[:strength[:copies]]。")
             name = raw_s[:tail_start] + pieces[0]
             if len(pieces) >= 2 and pieces[1]:
                 try:
                     strength = float(pieces[1])
+                    if not math.isfinite(strength):
+                        raise ValueError("non-finite")
                 except ValueError:
+                    report(f"RefMod `{name}` 的 strength 数值无效。")
                     strength = 1.0
             if len(pieces) >= 3 and pieces[2]:
                 try:
+                    if "." in pieces[2] or "e" in pieces[2].lower():
+                        raise ValueError("not int")
                     copies = int(pieces[2])
                 except ValueError:
+                    report(f"RefMod `{name}` 的 copies 数值无效。")
                     copies = 1
-        name = name.strip()
-        if not name or name.lower() in ("none", "off"):
+        elif item is None:
             continue
+        else:
+            report("RefMod 条目格式无效，应为模块名或对象。")
+            continue
+        name = name.strip()
+        if not name:
+            continue
+        if name.lower() in ("none", "off"):
+            # Engine contract: `--refmod none|off` clears previously accumulated
+            # entries; later entries in the same list can add modules again.
+            entries.clear()
+            continue
+        if strict:
+            if strength < 0.0 or strength > 1.0:
+                report(f"RefMod `{name}` 的 strength 必须在 0 到 1 之间。")
+            if copies < 1 or copies > 10:
+                report(f"RefMod `{name}` 的 copies 必须在 1 到 10 之间。")
         strength = max(0.0, min(1.0, strength))
         copies = max(1, min(10, copies))
+        explicit_path = ("/" in name or "\\" in name or bool(Path(name).is_absolute()))
         cli_name = name
         rel_key = name.replace("\\", "/").lower()
         if rel_key.endswith(".safetensors"):
             rel_key = rel_key[:-12]
         stem_low = Path(name).stem.lower()
-        rm_info = meta_by_name.get(rel_key) or meta_by_name.get(stem_low, {})
+        rm_info = (
+            meta_by_name.get(rel_key)
+            or meta_by_name.get(stem_low)
+            or meta_by_name.get(name.replace("\\", "/").lower())
+            or {}
+        )
         has_visual = bool(rm_info.get("has_visual", True))
-        if rm_info:
-            abs_p = str(rm_info.get("abs_path") or "").strip()
+        has_audio = bool(rm_info.get("has_audio", False))
+        abs_p = str(rm_info.get("abs_path") or "").strip()
+        if not explicit_path and rm_info:
             if abs_p and (rm_info.get("from_fallback") or ("/" in str(rm_info.get("filename") or ""))):
                 cli_name = abs_p.replace("\\", "/")
             elif rm_info.get("name"):
@@ -855,7 +915,18 @@ def _parse_refmod_entries(raw_items: list[Any], *, scan_refmods: list[dict[str, 
             spec = f"{cli_name}:{strength:g}:{copies}"
         elif abs(strength - 1.0) > 1e-6:
             spec = f"{cli_name}:{strength:g}"
-        entries.append({"name": name, "spec": spec, "has_visual": has_visual})
+        entries.append({
+            "name": name,
+            "spec": spec,
+            "has_visual": has_visual,
+            "has_audio": has_audio,
+            "strength": strength,
+            "copies": copies,
+            "explicit_path": explicit_path,
+            "scan_found": bool(rm_info),
+            "abs_path": abs_p,
+            "tokens": int(rm_info.get("tokens") or 0) if isinstance(rm_info.get("tokens"), int) else 0,
+        })
     return entries
 
 

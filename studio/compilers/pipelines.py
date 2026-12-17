@@ -2937,6 +2937,8 @@ def compile_image_plan(
                         "当前 ROCm 引擎的参考编辑合计上限为 4,608 行。请升级引擎以使用 8 MP 或 16 MP 编辑。")
         require(final_lora in ("", "none") and not img_extra_loras, "rocm_image_lora", "ROCm H3 Image 暂不支持 LoRA。")
         require(req.upscaler in ("", "off"), "rocm_image_upscale", "ROCm H3 Image 暂不支持串联超分。")
+        require(not refmod_entries, "rocm_image_refmod",
+                "ROCm 静态图像生成不支持 RefMod；RefMod 仅用于标准 FL2VA/Ref2VA 视频生成。")
         if is_inpaint:
             require(native_canvas, "rocm_canvas_missing", "当前 ROCm 引擎未声明局部重绘能力，请更新引擎。")
             require(not req.facefix, "rocm_no_facefix", "当前 ROCm 引擎不支持 FaceFix。")
@@ -2963,6 +2965,7 @@ def compile_image_plan(
 
     if refmod_entries and not ver_at_least(tela_ver, (0, 5, 0)):
         _add_conflict(conflicts, cid="refmod_requires_050", layer="L0", severity="error", hard=True, message=f"`--refmod` 潜空间模块需 tela v0.5.0+（当前为 tela {tela_ver}）。")
+    rocm_image_refmod = bool(rocm and refmod_entries)
     if gpu_limit >= 10 and not ver_at_least(tela_ver, (0, 4, 25)):
         _add_conflict(conflicts, cid="gpu_limit_requires_0425", layer="L0", severity="warn", hard=False, message=f"GPU 功耗限流 (`--gpu-limit`) 需 tela v0.4.25+。")
 
@@ -3102,8 +3105,9 @@ def compile_image_plan(
     ]
     if float(req.cfg or 1.0) > 1.0 and neg_prompt_arg:
         cmd += ["--prompt-neg", neg_prompt_arg]
-    for rm in refmod_entries:
-        cmd += ["--refmod", rm["spec"]]
+    if not rocm_image_refmod:
+        for rm in refmod_entries:
+            cmd += ["--refmod", rm["spec"]]
     if is_inpaint:
         cmd += ["--canvas", canvas_p or "<canvas_image>"]
         mask_spec = _build_mask_cli_spec(mask_p, invert=req.mask_invert, grow=req.mask_grow, feather=req.mask_feather)
@@ -3172,6 +3176,8 @@ def compile_image_plan(
         use_image_vae=infer_ckpt_role(final_ckpt) == "image",
     )
 
+    if rocm_image_refmod:
+        cmd = []
     return _build_compiled_plan_envelope(
         cmd=cmd,
         cmd_display=_format_cmd_display(cmd),

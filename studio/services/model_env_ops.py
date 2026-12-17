@@ -1053,6 +1053,26 @@ def _worker_quantize(
     return {"ok": True, "output_model": final_name, "format": qfmt, "category": cat_sub}
 
 
+_REFMOD_AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma", ".aiff", ".aif", ".oga")
+
+
+def _refmod_is_audio_source(path: str) -> bool:
+    raw = str(path or "").strip()
+    return bool(raw) and (_is_audio_path(raw) or Path(raw).suffix.lower() in _REFMOD_AUDIO_EXTS)
+
+
+def _refmod_build_capability_error(doc: dict[str, Any]) -> str:
+    caps = doc.get("capabilities") if isinstance(doc, dict) and isinstance(doc.get("capabilities"), dict) else {}
+    refmod = caps.get("refmod")
+    build = caps.get("refmod_build")
+    visual = caps.get("refmod_visual")
+    if refmod is False or build is False or visual is False:
+        return "当前 ROCm 引擎未声明视觉 RefMod 构建能力（capabilities.refmod_build），请更新引擎。"
+    if refmod is True and (build is not True or visual is False):
+        return "当前 ROCm 引擎未声明视觉 RefMod 构建能力（capabilities.refmod_build），请更新引擎。"
+    return ""
+
+
 def _worker_build_refmod(req: RefModBuildReq, cfg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
     tasks = app_attr("TASKS", None)
     tela_exe = app_attr("TELA_EXE", TELA_EXE)
@@ -1073,10 +1093,15 @@ def _worker_build_refmod(req: RefModBuildReq, cfg: dict[str, Any], doc: dict[str
 
     items = [x.strip() for x in (req.ref_items or []) if x.strip()]
     if not items:
-        raise RuntimeError("请至少选择 1 个参考图像、视频或音频来编译 RefMod。")
+        raise RuntimeError("请至少选择 1 个参考图像、视频来编译视觉 RefMod。")
     for it in items:
         if not Path(it).is_file():
             raise RuntimeError(f"找不到参考素材：{it}")
+    cap_error = _refmod_build_capability_error(doc if isinstance(doc, dict) else {})
+    if cap_error:
+        raise RuntimeError(cap_error)
+    if any(_refmod_is_audio_source(it) for it in items) or (req.concept or "").strip().lower() == "audio":
+        raise RuntimeError("当前 ROCm RefMod 仅支持图片或视频源视觉模块，不支持音频 RefMod。")
 
     gpu_cc = int(doc.get("gpu_cc") or 0)
     tela_ver = str(doc.get("tela_version") or "")
@@ -1093,6 +1118,14 @@ def _worker_build_refmod(req: RefModBuildReq, cfg: dict[str, Any], doc: dict[str
     cli_te = _resolve_auto_text_encoder_cli(scan_rm, str(models_dir), text_quant_rm, text_int4_rm)
     cli_vvae = _resolve_effective_video_vae_cli(scan_rm, str(models_dir))
     cli_avae = _resolve_nested_catalog_vae(scan_rm, "audio_vae_fp32", str(models_dir))
+    caps_doc_rm = doc.get("capabilities") if isinstance(doc, dict) and isinstance(doc.get("capabilities"), dict) else {}
+    is_rocm_refmod_engine = (str(doc.get("backend") or "") == "rocm"
+                             or caps_doc_rm.get("refmod") is True or caps_doc_rm.get("refmod_build") is True)
+    vae_ready_rm = bool(cli_vvae) or any(
+        c.get("id") == "video_vae_int8" and c.get("installed") for c in (scan_rm.get("catalog") or [])
+    )
+    if is_rocm_refmod_engine and not vae_ready_rm:
+        raise RuntimeError("缺少 INT8 ConvRot 视频 VAE，无法编译视觉 RefMod。")
     caps_rm = doc.get("tela_caps") if isinstance(doc.get("tela_caps"), dict) else compute_tela_capabilities(tela_ver, probe_cli=True)
     ram_flags_rm = compute_ram_budget_flags(
         cfg,
@@ -2142,8 +2175,14 @@ def start_build_refmod_service(req: RefModBuildReq) -> dict[str, Any]:
     doc = app_attr("run_tela_doctor", run_tela_doctor)(cfg["models_dir"])
     if not tela_version_at_least(str(doc.get("tela_version") or ""), (0, 5, 0)):
         raise HTTPException(status_code=400, detail="构建 RefMod 潜空间模块需 tela v0.5.0+。")
-    if not [x for x in (req.ref_items or []) if x.strip()]:
+    cap_error = _refmod_build_capability_error(doc)
+    if cap_error:
+        raise HTTPException(status_code=400, detail=cap_error)
+    live_items = [x for x in (req.ref_items or []) if x.strip()]
+    if not live_items:
         raise HTTPException(status_code=400, detail="请至少选择 1 个参考素材。")
+    if any(_refmod_is_audio_source(x) for x in live_items) or (req.concept or "").strip().lower() == "audio":
+        raise HTTPException(status_code=400, detail="当前 ROCm RefMod 仅支持图片或视频源视觉模块，不支持音频 RefMod。")
     tasks = app_attr("TASKS", None)
     tasks.start_task(
         "refmod",

@@ -755,8 +755,66 @@ def scan_models_directory(
                 return ""
 
             keys = [k.lower() for k in hdr.keys() if k != "__metadata__"]
-            has_audio = any("audio" in k for k in keys) or str(meta.get("has_audio", "")).lower() in ("1", "true")
-            has_visual = any(("image" in k or "video" in k or "visual" in k or "latent" in k) for k in keys) or not has_audio
+            shape_audio = False
+            shape_visual = False
+            visual_tokens = 0
+            shape_visual_items = 0
+            shape_audio_items = 0
+            for tensor_meta in hdr.values():
+                if not isinstance(tensor_meta, dict):
+                    continue
+                shape = tensor_meta.get("shape")
+                if not isinstance(shape, list):
+                    continue
+                ints = [int(x) if isinstance(x, int) and not isinstance(x, bool) else -1 for x in shape]
+                if len(ints) == 5 and ints[0] == 1 and ints[1] == 24 and ints[2] > 0 and ints[3] > 0 and ints[4] > 0:
+                    shape_visual = True
+                    shape_visual_items += 1
+                    visual_tokens += ints[2] * (ints[3] // 2) * (ints[4] // 2)
+                elif len(ints) == 4 and ints[0] == 1 and ints[1] == 32 and ints[2] == 2 and ints[3] > 0:
+                    shape_audio = True
+                    shape_audio_items += 1
+            meta_kind = str(rm_meta.get("kind") or "").strip().lower()
+            member_kinds: list[str] = []
+            member_visual_items = 0
+            member_audio_items = 0
+            raw_members = rm_meta.get("members")
+            if isinstance(raw_members, list):
+                for member in raw_members:
+                    if not isinstance(member, dict):
+                        continue
+                    mk = str(member.get("kind") or "").strip().lower()
+                    if not mk:
+                        continue
+                    member_kinds.append(mk)
+                    if mk == "audio":
+                        member_audio_items += 1
+                    elif mk in ("image", "video"):
+                        member_visual_items += 1
+            # Metadata member lists enumerate the bundle contents; tensor shapes are
+            # the fallback when the header carries no member metadata.  Never count
+            # both representations together (a bundle's ref_0 latent + member entry
+            # is one visual item, not two).
+            if member_kinds and (member_visual_items or member_audio_items or meta_kind):
+                visual_items = member_visual_items
+                audio_items = member_audio_items
+            else:
+                visual_items = shape_visual_items
+                audio_items = shape_audio_items
+            legacy_audio = any("audio" in k for k in keys) or str(meta.get("has_audio", "")).lower() in ("1", "true")
+            legacy_visual = any(("image" in k or "video" in k or "visual" in k or "latent" in k) for k in keys)
+            if shape_audio or shape_visual:
+                has_audio = bool(shape_audio or audio_items or meta_kind == "audio" or "audio" in member_kinds)
+                has_visual = bool(shape_visual or any(k in ("image", "video") for k in member_kinds) or meta_kind in ("image", "video"))
+            else:
+                has_audio = bool(legacy_audio or meta_kind == "audio" or "audio" in member_kinds)
+                has_visual = bool(legacy_visual or not has_audio)
+            if meta_kind in ("image", "video", "audio", "bundle"):
+                kind_label = meta_kind
+            elif len(keys) > 1:
+                kind_label = "bundle" if "ref_0" in keys else ("audio" if has_audio and not has_visual else "visual")
+            else:
+                kind_label = "audio" if has_audio and not has_visual else "visual"
             result["available_refmods"].append({
                 "name": rel_stem,
                 "filename": rel_rm,
@@ -768,6 +826,10 @@ def scan_models_directory(
                 "description": _rm_field("description", "desc"),
                 "has_audio": has_audio,
                 "has_visual": has_visual,
+                "kind": kind_label,
+                "tokens": visual_tokens,
+                "visual_items": visual_items,
+                "audio_items": audio_items,
                 "from_fallback": is_fb,
                 "source_root": str(root),
             })
