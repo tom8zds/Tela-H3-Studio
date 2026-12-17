@@ -1061,6 +1061,22 @@ def _refmod_is_audio_source(path: str) -> bool:
     return bool(raw) and (_is_audio_path(raw) or Path(raw).suffix.lower() in _REFMOD_AUDIO_EXTS)
 
 
+def _is_rocm_refmod_engine(doc: dict[str, Any]) -> bool:
+    """True for the ROCm Rust engine (or an engine declaring ROCm RefMod capabilities).
+
+    The ROCm engine reports its fork version (e.g. ``0.1.0-rocm``), which must not
+    be compared against upstream Tela semver gates; its RefMod support is declared
+    through ``capabilities.refmod`` / ``capabilities.refmod_build`` instead.
+    """
+    if not isinstance(doc, dict):
+        return False
+    backend = str(doc.get("backend") or "").strip().lower()
+    tela_ver = str(doc.get("tela_version") or "").strip().lower()
+    caps = doc.get("capabilities")
+    has_refmod_caps = isinstance(caps, dict) and ("refmod" in caps or "refmod_build" in caps)
+    return backend == "rocm" or "-rocm" in tela_ver or has_refmod_caps
+
+
 def _refmod_build_capability_error(doc: dict[str, Any]) -> str:
     caps = doc.get("capabilities") if isinstance(doc, dict) and isinstance(doc.get("capabilities"), dict) else {}
     refmod = caps.get("refmod")
@@ -1069,6 +1085,8 @@ def _refmod_build_capability_error(doc: dict[str, Any]) -> str:
     if refmod is False or build is False or visual is False:
         return "当前 ROCm 引擎未声明视觉 RefMod 构建能力（capabilities.refmod_build），请更新引擎。"
     if refmod is True and (build is not True or visual is False):
+        return "当前 ROCm 引擎未声明视觉 RefMod 构建能力（capabilities.refmod_build），请更新引擎。"
+    if _is_rocm_refmod_engine(doc) and (refmod is not True or build is not True):
         return "当前 ROCm 引擎未声明视觉 RefMod 构建能力（capabilities.refmod_build），请更新引擎。"
     return ""
 
@@ -1118,9 +1136,7 @@ def _worker_build_refmod(req: RefModBuildReq, cfg: dict[str, Any], doc: dict[str
     cli_te = _resolve_auto_text_encoder_cli(scan_rm, str(models_dir), text_quant_rm, text_int4_rm)
     cli_vvae = _resolve_effective_video_vae_cli(scan_rm, str(models_dir))
     cli_avae = _resolve_nested_catalog_vae(scan_rm, "audio_vae_fp32", str(models_dir))
-    caps_doc_rm = doc.get("capabilities") if isinstance(doc, dict) and isinstance(doc.get("capabilities"), dict) else {}
-    is_rocm_refmod_engine = (str(doc.get("backend") or "") == "rocm"
-                             or caps_doc_rm.get("refmod") is True or caps_doc_rm.get("refmod_build") is True)
+    is_rocm_refmod_engine = _is_rocm_refmod_engine(doc)
     vae_ready_rm = bool(cli_vvae) or any(
         c.get("id") == "video_vae_int8" and c.get("installed") for c in (scan_rm.get("catalog") or [])
     )
@@ -2173,7 +2189,7 @@ def start_build_refmod_service(req: RefModBuildReq) -> dict[str, Any]:
     if not cfg.get("models_dir"):
         raise HTTPException(status_code=400, detail="尚未配置模型目录")
     doc = app_attr("run_tela_doctor", run_tela_doctor)(cfg["models_dir"])
-    if not tela_version_at_least(str(doc.get("tela_version") or ""), (0, 5, 0)):
+    if not _is_rocm_refmod_engine(doc) and not tela_version_at_least(str(doc.get("tela_version") or ""), (0, 5, 0)):
         raise HTTPException(status_code=400, detail="构建 RefMod 潜空间模块需 tela v0.5.0+。")
     cap_error = _refmod_build_capability_error(doc)
     if cap_error:
