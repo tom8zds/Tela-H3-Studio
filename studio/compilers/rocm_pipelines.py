@@ -45,6 +45,7 @@ from studio.compilers.solver_guards import (
     compute_vram_budget_presets,
 )
 from studio.compilers.specs_features import (
+    _build_latent_upscaler_cli_spec,
     _build_mask_cli_spec,
     _format_lora_spec,
     _resolve_guide_mp,
@@ -596,6 +597,70 @@ def _rocm_video_dub_capability(doc: dict[str, Any]) -> dict[str, Any]:
         "gpu_arch": arch,
         "supported": declared and arch == "gfx1100",
     }
+
+
+_ROCM_LATENT_UPSCALER_MODES = ("split", "refine", "upscale_only")
+
+
+def _rocm_latent_upscaler_contract(caps: Any) -> dict[str, Any] | None:
+    """Engine contract for ``--latent-upscaler`` (tela capabilities.latent_upscaler)."""
+    if not isinstance(caps, dict) or caps.get("latent_upscaler") is not True:
+        return None
+    declared = caps.get("latent_upscaler_modes")
+    if isinstance(declared, list):
+        modes: list[str] = []
+        for value in declared:
+            if isinstance(value, str):
+                mode = value.strip().lower()
+                if mode in _ROCM_LATENT_UPSCALER_MODES and mode not in modes:
+                    modes.append(mode)
+    else:
+        modes = list(_ROCM_LATENT_UPSCALER_MODES)
+    return {
+        "declared": True,
+        "modes": modes,
+        "device_validated": caps.get("latent_upscaler_device_validated") is True,
+    }
+
+
+def _rocm_video_latent_upscaler_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
+    caps = doc.get("capabilities") if isinstance(doc, dict) else None
+    contract = _rocm_latent_upscaler_contract(caps)
+    if contract is None or not contract.get("modes"):
+        return None
+    return contract
+
+
+def _rocm_video_latent_upscaler_reason(doc: dict[str, Any]) -> str:
+    caps = doc.get("capabilities") if isinstance(doc, dict) else None
+    if not isinstance(caps, dict) or caps.get("latent_upscaler") is not True:
+        return "当前 ROCm 引擎未声明潜空间二采能力（capabilities.latent_upscaler），请更新引擎。"
+    contract = _rocm_latent_upscaler_contract(caps)
+    if not contract or not contract["modes"]:
+        return "当前 ROCm 引擎未声明可用的潜空间二采模式（latent_upscaler_modes）。"
+    return ""
+
+
+def _rocm_latent_shifted_sigmas(total_steps: int, shift_video: float) -> list[float]:
+    """Mirrors the engine's shifted_schedule for the split-sigma upper bound."""
+    steps = int(total_steps or 0)
+    if steps < 1:
+        return []
+    min_t, max_t, scale, sh = 0.0, 1.0, 0.5, float(shift_video)
+    end_t = (max_t - min_t) * scale / (steps - 1.0 + scale) + min_t
+    sigmas = []
+    for i in range(steps):
+        raw_t = max_t if steps == 1 else max_t + (end_t - max_t) * (i / (steps - 1))
+        sigmas.append(ctypes.c_float((sh * raw_t) / (1.0 + (sh - 1.0) * raw_t)).value)
+    sigmas.append(0.0)
+    return sigmas
+
+
+def _rocm_round_to_32(value: float) -> int:
+    scaled = round(float(value) / 32.0)
+    if not (scaled >= 1.0):
+        return 32
+    return int(scaled) * 32
 
 
 def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
@@ -2164,6 +2229,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     turbo = req.lora not in ('', 'auto', 'none')
     pika = req.lora == 'auto_pika' or Path(req.lora.replace('\\', '/')).name.lower() == _ROCM_PIKA_NAME.lower()
     sampler = 'lcm' if pika else 'euler'
+    lu_raw = str(getattr(req, 'latent_upscaler', 'off') or 'off').strip()
+    lu_requested = lu_raw.lower() not in ('', 'off', 'none')
     cache = req.step_cache or 'off'
     caching = cache in ('tea', 'taylor')
     taylor = cache == 'taylor'
@@ -2187,8 +2254,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             (czx and not req.steps and req.knots.strip() == CZX_15STEP_KNOTS))
             and req.spark_mode in ('auto', 'off') and req.window_mode in ('auto', 'off') and '||' not in req.prompt,
             'rocm_video_sampling', 'Pika Flex 请选择 LCM，其他模式请选择 Euler。请关闭自定义 Sigmas、分窗和 Spark。')
-    require(req.upscaler in ('', 'off') and req.latent_upscaler in ('', 'off') and req.color_match == 'off',
-            'rocm_video_post', 'ROCm 视频暂不支持串联超分、潜空间二采或全图调色。')
+    require(req.upscaler in ('', 'off') and req.color_match == 'off',
+            'rocm_video_post', 'ROCm 视频暂不支持串联像素超分（--upscaler）或全图调色，请关闭。')
     # Older ROCm engines always used BF16 and did not accept an attention flag.
     advertised = caps.get('video_attention')
     attention_modes = [v for v in ('bf16', 'bf16-wmma') if isinstance(advertised, list) and v in advertised]
@@ -2235,6 +2302,7 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
             '步数须为 1–1000 或自动。CFG 大于 1 时请填写负向提示词，CFG 为 1 时请留空。')
     require(0 <= req.crf <= 51 and req.pix_fmt in ('yuv420p','yuv444p'), 'rocm_video_format', '请检查 CRF 和色彩格式。')
     shift = req.shift.strip() or ('12/3' if pika or czx else '6/3')
+    sv, sa = 6.0, 3.0
     try:
         sv, sa = map(float, shift.split('/'))
         valid_shift = all(math.isfinite(v) and v > 0 for v in (sv,sa))
@@ -2292,6 +2360,126 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         role = 'fl2va'
         adapter = select('auto' if req.lora == 'auto_lightx2v' else req.lora, _rocm_lightx2v_files(scan))
         require(adapter, 'rocm_video_lightx_file', '请选择已安装的 LightX2V FL2VA 8 步 v1.0 BF16 加速模型。')
+    lu_spec, lu_meta = "", {"scale": 1.0, "size": "", "mode": "split", "s1": 0, "s2": 0,
+                            "refine_base_steps": 0, "refine_stage2_steps": 0}
+    lu_conflicts: list[dict[str, Any]] = []
+    lu_contract = _rocm_video_latent_upscaler_capability(doc) if lu_requested else None
+    lu_mode = "split"
+    if lu_requested:
+        if lu_contract is None:
+            _add_conflict(lu_conflicts, cid="rocm_video_latent_upscaler_capability", layer="L0",
+                          severity="error", hard=True, message=_rocm_video_latent_upscaler_reason(doc),
+                          fix_label="关闭潜空间二采", fix_patch={"latent_upscaler": "off"})
+        else:
+            raw_mode = str(getattr(req, 'latent_upscaler_mode', 'split') or 'split').strip().lower() or "split"
+            if raw_mode == "denoise":
+                raw_mode = "refine"
+            allowed_modes = list(lu_contract.get("modes") or [])
+            if raw_mode in _ROCM_LATENT_UPSCALER_MODES and raw_mode in allowed_modes:
+                lu_mode = raw_mode
+            else:
+                _add_conflict(lu_conflicts, cid="rocm_video_latent_upscaler_mode", layer="L1",
+                              severity="error", hard=True,
+                              message=f"当前 ROCm 引擎不支持潜空间二采模式 {raw_mode}；可用：{', '.join(allowed_modes) or '无'}。",
+                              fix_label="关闭潜空间二采", fix_patch={"latent_upscaler": "off"})
+            if pika:
+                _add_conflict(lu_conflicts, cid="rocm_video_latent_upscaler_lcm", layer="L3",
+                              severity="error", hard=True,
+                              message="潜空间二采不支持 Pika Flex 的 LCM 采样路线，请切换到 Euler 采样或关闭潜空间二采。",
+                              fix_label="关闭潜空间二采", fix_patch={"latent_upscaler": "off"})
+            if caching:
+                _add_conflict(lu_conflicts, cid="rocm_video_latent_upscaler_step_cache", layer="L3",
+                              severity="error", hard=True,
+                              message="潜空间二采要求步间缓存关闭（--step-cache off），请关闭 TeaCache/Taylor 或关闭潜空间二采。",
+                              fix_label="关闭潜空间二采", fix_patch={"latent_upscaler": "off"})
+            post_pixel = str(getattr(req, 'upscaler', 'off') or 'off').strip().lower() not in ('', 'off', 'none')
+            post_color = str(getattr(req, 'color_match', 'off') or 'off').strip().lower() not in ('', 'off', 'none')
+            if post_pixel or post_color:
+                _add_conflict(lu_conflicts, cid="rocm_video_latent_upscaler_post_mutex", layer="L3",
+                              severity="error", hard=True,
+                              message="潜空间二采不能与像素超分（--upscaler）或全图调色同时使用；请关闭 --upscaler/全图调色或关闭潜空间二采。",
+                              fix_label="关闭潜空间二采", fix_patch={"latent_upscaler": "off"})
+            if not lu_conflicts:
+                lu_spec, lu_meta = app_attr("_build_latent_upscaler_cli_spec", _build_latent_upscaler_cli_spec)(
+                    latent_upscaler=lu_raw,
+                    mode=lu_mode,
+                    s1=int(getattr(req, 'latent_upscaler_s1', 0) or 0),
+                    s2=int(getattr(req, 'latent_upscaler_s2', 0) or 0),
+                    split_sigma=getattr(req, 'latent_upscaler_split_sigma', None),
+                    denoise=float(getattr(req, 'latent_upscaler_denoise', 0.45)
+                                  if getattr(req, 'latent_upscaler_denoise', None) is not None else 0.45),
+                    scale=float(getattr(req, 'latent_upscaler_scale', 2.0) or 2.0),
+                    size=str(getattr(req, 'latent_upscaler_size', '') or ''),
+                    scan=scan,
+                    doc=doc,
+                    conflicts=lu_conflicts,
+                    submode=submode or 'standard',
+                    eff_steps=steps,
+                    valid_knots=CZX_15STEP_KNOTS if czx else '',
+                    default_total_steps=steps,
+                    has_dwd=bool(str(getattr(req, 'dwd_adapter', '') or '').strip().lower() not in ('', 'none')),
+                    has_pixel_upscaler=post_pixel,
+                    is_remake=False,
+                    denoise_val=float(getattr(req, 'denoise', 1.0) if getattr(req, 'denoise', None) is not None else 1.0),
+                    audio_arg=audio,
+                    use_window=False,
+                    tela_caps={"latent_upscaler": True, "shots_upscaler_fixed": True},
+                )
+                if lu_spec and not any(c.get("severity") == "error" for c in lu_conflicts):
+                    lu_s1 = int(lu_meta.get("s1") or 0)
+                    lu_s2 = int(lu_meta.get("s2") or 0)
+                    lu_total = lu_s1 + lu_s2
+                    if lu_mode == "split":
+                        if czx:
+                            czx_steps = len([p for p in CZX_15STEP_KNOTS.split(',') if p.strip()]) - 1
+                            if lu_total != czx_steps:
+                                _add_conflict(lu_conflicts, cid="latent_upscaler_split_steps_mismatch", layer="L3",
+                                              severity="error", hard=True,
+                                              message=f"潜空间 Split 步数 S1+S2 ({lu_s1}+{lu_s2}={lu_total}) 与 CZX 曲线步数 ({czx_steps}) 不一致。",
+                                              fix_label="清空 Sigmas 自动调度", fix_patch={"knots": "", "steps": 0})
+                        elif steps and lu_total != int(steps):
+                            _add_conflict(lu_conflicts, cid="latent_upscaler_split_steps_mismatch", layer="L3",
+                                          severity="error", hard=True,
+                                          message=f"潜空间 Split 步数 S1+S2 ({lu_s1}+{lu_s2}={lu_total}) 与采样步数 (`--steps {int(steps)}`) 不一致。",
+                                          fix_label=f"步数设为 {lu_total}", fix_patch={"steps": lu_total})
+                        raw_sigma = getattr(req, 'latent_upscaler_split_sigma', None)
+                        if raw_sigma is not None and not any(c.get("id") == "latent_upscaler_invalid_split_sigma" for c in lu_conflicts):
+                            try:
+                                sigma_val = float(raw_sigma)
+                            except (TypeError, ValueError):
+                                sigma_val = float("nan")
+                            if math.isfinite(sigma_val) and 0.0 < sigma_val < 1.0:
+                                if czx:
+                                    full = [float(p) for p in CZX_15STEP_KNOTS.split(',') if p.strip()]
+                                else:
+                                    full = _rocm_latent_shifted_sigmas(lu_total, float(sv) if valid_shift else 6.0)
+                                bound = full[lu_s1 - 1] if 1 <= lu_s1 <= len(full) else 0.0
+                                if not (bound > 0.0 and sigma_val < bound):
+                                    _add_conflict(lu_conflicts, cid="latent_upscaler_invalid_split_sigma", layer="L3",
+                                                  severity="error", hard=True,
+                                                  message=f"潜空间 Split 分界噪声 split={sigma_val:g} 必须小于当前调度第 {lu_s1} 步的 sigma 上界 {bound:.4f}。",
+                                                  fix_label="清空手动阈值", fix_patch={"latent_upscaler_split_sigma": None})
+                    if not any(c.get("id") == "latent_upscaler_invalid_size" for c in lu_conflicts):
+                        sz_meta = str(lu_meta.get("size") or "")
+                        if sz_meta:
+                            m_sz = re.fullmatch(r"(\d+)x(\d+)", sz_meta)
+                            tw2, th2 = (int(m_sz.group(1)), int(m_sz.group(2))) if m_sz else (0, 0)
+                        else:
+                            sc_val = ctypes.c_float(float(lu_meta.get("scale") or 2.0)).value
+                            tw2 = _rocm_round_to_32(float(w) * float(sc_val))
+                            th2 = _rocm_round_to_32(float(h) * float(sc_val))
+                        target_rows = (((padded - 5) // 17 * 5 + 2) * (tw2 // 32) * (th2 // 32)
+                                       + 2 * ((padded * 5 + 1) // 3))
+                        if (tw2 <= 0 or th2 <= 0 or min(tw2, th2) < 64 or max(tw2, th2) > 4096
+                                or target_rows > 65023):
+                            _add_conflict(lu_conflicts, cid="latent_upscaler_invalid_size", layer="L3",
+                                          severity="error", hard=True,
+                                          message=f"潜空间二采目标分辨率 {tw2}x{th2} 超出引擎范围（边长 64–4096，序列行数不超过 65023）。",
+                                          fix_label="改用 2× 倍率", fix_patch={"latent_upscaler_size": ""})
+        if any(c.get("severity") == "error" for c in lu_conflicts):
+            lu_spec = ""
+        conflicts.extend(lu_conflicts)
+    lu_failed = bool(lu_requested and not lu_spec)
     video_dits = [d for d in _rocm_video_dits(scan) if not role or d['role'] == role]
     dit = select(req.checkpoint, video_dits)
     te = select(req.text_encoder, [x for x in scan.get('available_text_encoders', []) if x.get('precision') == 'int8'])
@@ -2336,6 +2524,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         require(ffprobe, 'rocm_video_ffprobe', '视频参考需要 ffprobe 读取画幅和方向。')
         cmd += ['--ffprobe', str(ffprobe or 'ffprobe')]
     cmd += visual_flags
+    if lu_spec:
+        cmd += ['--latent-upscaler', lu_spec]
     preview_cli = ''
     if caps.get('video_preview') or caps.get('video_hud_v1') is True:
         preview_cli = _rocm_preview_cli_mode(cfg)
@@ -2373,6 +2563,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
         summary += ' · VAE CK INT8'
     if caching:
         summary += f' · Taylor {threshold:g} α={alpha:g}' if taylor else f' · TeaCache {threshold:g}'
+    if lu_spec:
+        summary += f' · 潜空间二采 {lu_spec}'
+        if lu_contract is not None and not lu_contract.get("device_validated"):
+            summary += ' · 未实机验证'
     eff = dict(checkpoint=dit.get('filename','auto'),ckpt_role=dit.get('role',''),ckpt_precision='int4',
                attn_quant=attention if attention != 'auto' else caps.get('video_attention_default', 'bf16'),
                rocm_video_preset=preset,rocm_lightx_sol=req.rocm_lightx_sol,rocm_vae_ck=req.rocm_vae_ck,rocm_lora_wmma=req.rocm_lora_wmma,
@@ -2383,10 +2577,14 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
                size=size,frames=frames,padded_frames=padded,steps=steps,sampler=sampler,
                knots=PIKA_6STEP_KNOTS if pika else CZX_15STEP_KNOTS if czx else '',
                audio_arg=audio,cfg=req.cfg,shift=shift,use_window=False,vram_budget=budget,
-               preview=preview_cli,gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1))
-    if not tokenizer:
+               preview=preview_cli,gpu_device=doc.get('gpu_device',0),gpu_count=doc.get('gpu_count',1),
+               latent_upscaler=lu_spec,
+               latent_upscaler_scale=float(lu_meta.get('scale') or 2.0) if lu_spec else 1.0,
+               latent_upscaler_device_validated=bool(lu_contract.get('device_validated')) if lu_contract else False)
+    if not tokenizer or lu_failed:
         cmd = []
     return dict(ok=not conflicts, cmd=cmd,cmd_display=_format_cmd_display(cmd),effective=eff,
+                latent_upscaler_meta=lu_meta,
                 vram_plan={'summary':summary,'level':'err' if conflicts else 'ok','vram_budget':budget},
                 conflicts=conflicts,model_conflicts=[],has_errors=bool(conflicts),has_hard_errors=bool(conflicts),has_warnings=False)
 
@@ -2982,6 +3180,14 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
     scan["rocm_video_inpaint_audio_vae_ready"] = any(
         c.get("id") == "audio_vae_fp32" and c.get("installed") for c in scan.get("catalog", []))
     scan["rocm_video_inpaint_ready"] = bool(inpaint_supported and not inpaint_missing)
+    lu_contract = _rocm_latent_upscaler_contract(caps)
+    lu_supported = bool(lu_contract and lu_contract.get("modes"))
+    lu_models = scan.get("available_latent_upscalers") or []
+    scan["rocm_latent_upscaler_supported"] = lu_supported
+    scan["rocm_latent_upscaler_modes"] = list(lu_contract["modes"]) if lu_supported else []
+    scan["rocm_latent_upscaler_ready"] = bool(lu_supported and lu_models)
+    if "available_latent_upscalers" in scan:
+        scan["ready_for_latent_upscaler"] = bool(lu_supported and lu_models)
     for mode in ("video", "swap"):
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
 
