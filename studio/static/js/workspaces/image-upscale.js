@@ -344,11 +344,29 @@ export function rocmUpscaleSeedVr2ImageContract(vu) {
   };
 }
 
+function _iuChainedContractValid(vu) {
+  if (!vu || typeof vu !== 'object' || vu.chained !== true) return false;
+  if (!Array.isArray(vu.chained_models) || !vu.chained_upscalers || typeof vu.chained_upscalers !== 'object') return false;
+  const allowed = { relayvsr: [2, 4], 'seedvr2-3b': [2] };
+  for (const model of ['relayvsr', 'seedvr2-3b']) {
+    if (!vu.chained_models.includes(model)) continue;
+    if (model === 'seedvr2-3b' && vu.seedvr2_chained === false) continue;
+    const scales = vu.chained_upscalers[model];
+    if (!Array.isArray(scales)) continue;
+    if (scales.some(raw => {
+      if (typeof raw === 'boolean') return false;
+      const n = Number(raw);
+      return Number.isFinite(n) && Math.trunc(n) === n && allowed[model].includes(n);
+    })) return true;
+  }
+  return false;
+}
 export function rocmVideoUpscaleCapability() {
   if (!rocmImageEngine()) return null;
   const vu = _iuUpscaleAppStatus()?.env?.doctor?.capabilities?.video_upscale;
+  const chainedOk = vu && (vu.chained === false || (vu.chained === true && _iuChainedContractValid(vu)));
   if (!vu || vu.available !== true || vu.target !== 'video'
-      || vu.standalone !== true || vu.chained !== false || vu.image !== false) return null;
+      || vu.standalone !== true || !chainedOk || vu.image !== false) return null;
   if (vu.seedvr2 === true) return rocmUpscaleSeedVr2Contract(vu) ? vu : null;
   if (vu.seedvr2 !== false) return null;
   if (!Array.isArray(vu.models) || !vu.models.includes('relayvsr')) return null;

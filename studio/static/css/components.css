@@ -825,6 +825,9 @@ html[data-theme="dark"] .dep-link { color: #60A5FA; }
 /* ROCm latent upscaler section stays visible only when capabilities.latent_upscaler is declared. */
 .rocm-t2v.rocm-latent-upscaler #pv-5 { display: block !important; }
 .rocm-t2v.rocm-latent-upscaler #b-video div:has(> #bVidLatentUpscaler) { display: block !important; }
+/* ROCm chained pixel upscaler section stays visible only when capabilities.video_upscale.chained is declared and the route supports it. */
+.rocm-t2v.rocm-chained-upscale #pv-6 { display: block !important; }
+.rocm-t2v.rocm-chained-upscale #b-video div:has(> #bVidUpscaler) { display: block !important; }
 .rocm-swap #bSwapRefmodWrap,
 .rocm-swap #pSwapRefmodWrap, .rocm-swap #psCliExtraWrap,
 .rocm-swap #psMaskWrap, .rocm-swap #psLoraWrap, .rocm-swap #bSwapLoraWrap,

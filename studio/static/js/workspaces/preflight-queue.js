@@ -8,6 +8,8 @@ import {
   rocmImageEngine, rocmCanvas, rocmSamplingParams, rocmVideoInpaint, rocmVideoInpaintReason,
   rocmVideoExtendCapability, rocmVideoExtendReason, rocmVideoDub,
   rocmVideoLatentUpscalerModes, rocmVideoLatentUpscalerForSubmode, rocmVideoLatentUpscalerSetupError,
+  rocmVideoChainedForSubmode, rocmVideoChainedReason, rocmVideoChainedSetupError,
+  syncRocmVideoChainedUpscaleGate,
   setRocmVideoControls, setRocmSwapControls, ensureRocmDom,
 } from '../core/store-schema.js';
 import {
@@ -642,6 +644,26 @@ function _pqBuildVideoPayload(forSubmit = false) {
       }
     }
   }
+  const chainedFields = _pqSharedUpscaleFields(state.video);
+  if (rocmImageEngine()) {
+    if (!rocmVideoChainedForSubmode()) {
+      Object.assign(chainedFields, {
+        upscaler: 'off', upscaler_scale: 2, upscaler_quant: 'int8',
+        upscaler_detail: 1.0, upscaler_interval: 15, upscaler_color_fix: 'lab', upscaler_tile: 0,
+      });
+    } else {
+      const upLow = String(chainedFields.upscaler || 'off').trim().toLowerCase();
+      if (upLow && upLow !== 'off' && upLow !== 'none') {
+        if (!['', 'off', 'none'].includes(String(latentFields.latent_upscaler || 'off').trim().toLowerCase())) {
+          Object.assign(latentFields, {
+            latent_upscaler: 'off', latent_upscaler_mode: 'split',
+            latent_upscaler_s1: 0, latent_upscaler_s2: 0, latent_upscaler_split_sigma: null,
+            latent_upscaler_denoise: 0.45, latent_upscaler_scale: 2, latent_upscaler_size: '',
+          });
+        }
+      }
+    }
+  }
   const isShotsRefmod = vsub === 'shots' && state.video.shotsMode === 'refmod';
   const isShotsFrames = vsub === 'shots' && !isShotsRefmod;
   const carrySampling = isPro || !!activeRecipeId || state.video.proCustomized;
@@ -749,7 +771,7 @@ function _pqBuildVideoPayload(forSubmit = false) {
     out_name: state.video.outName || '',
     batch_count: Number(state.video.batchCount) || 1,
     batch_seed_mode: state.video.batchSeedMode || 'random',
-    ..._pqSharedUpscaleFields(state.video),
+    ...chainedFields,
     ...latentFields,
     controlnet: isPro ? (state.video.controlnet || 'off') : 'off',
     control_media: isPro ? (state.video.controlMedia || '') : '',
@@ -878,6 +900,8 @@ function _pqValidateVideo() {
   if (rocmImageEngine() && ['standard', 'fl2va', 'multiref'].includes(vsub)) {
     const luErr = rocmVideoLatentUpscalerSetupError(state.video.latentUpscaler, state.video.latentUpscalerMode);
     if (luErr) return luErr;
+    const upErr = rocmVideoChainedSetupError(state.video.upscaler, state.video.upscalerScale, state.video.upscalerQuant);
+    if (upErr) return upErr;
   }
   if (rocmImageEngine() && vsub === 'extend') {
     if (!rocmVideoExtendCapability()) return rocmVideoExtendReason();
@@ -985,6 +1009,7 @@ export function openModelReadinessDetails() {
 }
 
 export function schedulePreview(immediate = false) {
+  if (task === 'video') syncRocmVideoChainedUpscaleGate();
   updateStepSummaries();
   if (_workspacePrefsReady) saveWorkspacePrefs();
   if (appStatus) {
