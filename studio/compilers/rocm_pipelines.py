@@ -560,6 +560,32 @@ _ROCM_UPSCALE_MODEL = "relayvsr"
 _ROCM_UPSCALE_QUANT_MODES = ("auto", "int8", "bf16")
 _ROCM_UPSCALE_PIX_FMTS = ("yuv420p", "yuv444p")
 
+_ROCM_DUB_SOURCE_EXTS = (".mp4", ".mov", ".m4v")
+_ROCM_DUB_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+_ROCM_DUB_WORKFLOW = "Video Dub"
+_ROCM_DUB_ALLOWED_ATTENTION = ("bf16", "bf16-wmma", "int8", "ck-int8", "ck-int8-tiled", "ck-sol", "ck-sol-tiled")
+
+
+def _rocm_video_dub_capability(doc: dict[str, Any]) -> dict[str, Any]:
+    """Read the engine's video dub contract without upgrading an unverified device.
+
+    The native gfx1100 engine advertises ``capabilities.video_dub=true`` and
+    ``video_dub_device_validated=false`` until a real device run is recorded.
+    Legacy engines never report ``video_dub``; non-gfx1100 builds report false.
+    """
+    caps = doc.get("capabilities") if isinstance(doc, dict) else None
+    caps = caps if isinstance(caps, dict) else {}
+    arch = str((doc or {}).get("gpu_arch") or "").split(":")[0]
+    declared = caps.get("video_dub") is True
+    validated = caps.get("video_dub_device_validated") is True
+    return {
+        "declared": declared,
+        "device_validated": validated,
+        "gfx1100": arch == "gfx1100",
+        "gpu_arch": arch,
+        "supported": declared and arch == "gfx1100",
+    }
+
 
 def _rocm_video_upscale_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Return the standalone RelayVSR video capability only when every contract flag matches.
@@ -1604,6 +1630,460 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     }
 
 
+def _compile_rocm_dub(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
+                      output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
+    """ROCm lossless video dub (`tela render --dub VIDEO ... --audio generate -o NEW.mp4`).
+
+    The source video stream is copied verbatim (`-c:v copy`) by the engine while
+    a new audio latent is sampled and encoded as AAC. Every parameter outside
+    that narrow contract is rejected with a readable conflict instead of being
+    forwarded or silently dropped.
+    """
+    conflicts: list[dict[str, Any]] = []
+
+    def require(ok: Any, cid: str, detail: str) -> None:
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer='L0', severity='error', hard=True, message=detail)
+
+    caps = doc.get('capabilities') or {}
+    dub_cap = _rocm_video_dub_capability(doc)
+    arch = dub_cap["gpu_arch"]
+    validated = bool(dub_cap["device_validated"])
+    require(dub_cap["declared"], 'rocm_dub_capability',
+            '当前 ROCm 引擎不支持视频无损配音（--dub），请更新声明 capabilities.video_dub=true 的 gfx1100 ROCm 引擎。')
+    require(arch == 'gfx1100', 'rocm_dub_device',
+            f'ROCm 视频无损配音仅支持 gfx1100（RX 7900 系列），当前设备：{arch or "未知"}。')
+    require(doc.get('hip_device_ok') is not False, 'rocm_device_missing', '未找到所选 HIP 设备。')
+    if not dub_cap["declared"] or arch != 'gfx1100':
+        detail = '；'.join(c['message'] for c in conflicts)
+        return {
+            'ok': False, 'cmd': [], 'cmd_display': '',
+            'effective': {'video_submode': 'dub', 'rocm_workflow': _ROCM_DUB_WORKFLOW,
+                          'video_dub_device_validated': validated},
+            'vram_plan': {'level': 'err', 'summary': detail, 'vram_budget': ''},
+            'conflicts': conflicts, 'model_conflicts': [],
+            'has_errors': True, 'has_hard_errors': True, 'has_warnings': False,
+        }
+
+    submode = (getattr(req, 'video_submode', '') or 'standard').strip().lower()
+    dub_raw = (getattr(req, 'dub_video', '') or '').strip()
+    source_placeholder = dub_raw == '<dub_video>'
+    dub_path = dub_raw
+    source_meta: dict[str, Any] = {}
+    if not dub_raw:
+        require(False, 'rocm_dub_source',
+                '无损配音模式必须上传待配音原视频（--dub，本地 MP4/MOV，H.264 或 HEVC）。')
+        dub_path = '<dub_video>'
+    elif source_placeholder:
+        if not preview:
+            require(False, 'rocm_dub_source',
+                    '无损配音模式必须上传待配音原视频（--dub，本地 MP4/MOV，H.264 或 HEVC）。')
+    else:
+        src = Path(dub_raw)
+        require(src.is_file(), 'rocm_dub_source', f'找不到待配音源视频：{dub_raw}')
+        if src.is_file():
+            require(src.suffix.lower() in _ROCM_DUB_SOURCE_EXTS, 'rocm_dub_source_format',
+                    '无损配音源视频仅支持本地 MP4/MOV 容器（.mp4/.mov/.m4v，H.264 或 HEVC 视频流）。')
+            if src.suffix.lower() in _ROCM_DUB_SOURCE_EXTS:
+                probed = app_attr('probe_media_file', _probe_media_file)(src)
+                if not probed.get('probed'):
+                    require(False, 'rocm_dub_source_format',
+                            '无法读取待配音源视频信息，请确认文件是有效的本地 MP4/MOV（H.264/HEVC）且 ffprobe 可用。')
+                else:
+                    source_meta = probed
+
+    audio_mode = (getattr(req, 'audio_mode', '') or 'generate').strip().lower() or 'generate'
+    require(audio_mode == 'generate', 'rocm_dub_audio',
+            '无损配音会生成新的 32kHz 双声道音轨，--audio 仅支持 generate，不能与静音 (none)、保留原声 (forced)、自动 (auto) 或外挂音轨同时使用。')
+
+    unsupported: list[str] = []
+    if submode not in ('', 'standard', 'dub'):
+        unsupported.append(f'子模式 {submode}')
+    if ((getattr(req, 'extend_clip', '') or '').strip()
+            or int(getattr(req, 'extend_frames', 0) or 0) != 0
+            or getattr(req, 'extend_at', None) is not None
+            or bool(getattr(req, 'extend_no_audio', False))
+            or bool(getattr(req, 'extend_soft', False))):
+        unsupported.append('视频续写 (--extend)')
+    if ((getattr(req, 'canvas_path', '') or '').strip()
+            or (getattr(req, 'mask_path', '') or '').strip()
+            or bool(getattr(req, 'mask_invert', False))
+            or int(getattr(req, 'mask_grow', 0) or 0) != 0
+            or int(getattr(req, 'mask_feather', 0) or 0) != 0):
+        unsupported.append('局部重绘 (--canvas/--mask)')
+    if bool(getattr(req, 'facefix', False)):
+        unsupported.append('FaceFix')
+    if ((getattr(req, 'ref_image', '') or '').strip()
+            or [x for x in (getattr(req, 'ref_items', None) or []) if str(x or '').strip()]
+            or (getattr(req, 'first_frame', '') or '').strip()
+            or (getattr(req, 'last_frame', '') or '').strip()):
+        unsupported.append('参考图或首尾帧 (--ref/--first-frame/--last-frame)')
+    if getattr(req, 'shots', None):
+        unsupported.append('故事板 (--shots)')
+    if getattr(req, 'refmods', None):
+        unsupported.append('RefMod')
+    if (getattr(req, 'controlnet', 'off') or 'off').strip().lower() not in ('', 'off', 'none') \
+            or (getattr(req, 'control_media', '') or '').strip():
+        unsupported.append('ControlNet')
+    if getattr(req, 'dials', None):
+        unsupported.append('Dial')
+    if (getattr(req, 'upscaler', 'off') or 'off').strip().lower() not in ('', 'off', 'none'):
+        unsupported.append('像素超分 (--upscaler)')
+    if (getattr(req, 'latent_upscaler', 'off') or 'off').strip().lower() not in ('', 'off', 'none'):
+        unsupported.append('潜空间二采 (--latent-upscaler)')
+    if (getattr(req, 'color_match', 'off') or 'off').strip().lower() not in ('', 'off', 'none'):
+        unsupported.append('全图调色')
+    if (getattr(req, 'lora', 'auto') or 'auto').strip().lower() not in ('', 'auto', 'none'):
+        unsupported.append('LoRA (--lora 仅支持 none)')
+    if (getattr(req, 'lora2', '') or '').strip().lower() not in ('', 'none') or getattr(req, 'extra_loras', None):
+        unsupported.append('附加 LoRA')
+    if (getattr(req, 'lora_mode', 'auto') or 'auto').strip().lower() not in ('', 'auto', 'none'):
+        unsupported.append('LoRA 注入模式')
+    if (getattr(req, 'dwd_adapter', '') or '').strip().lower() not in ('', 'none'):
+        unsupported.append('DWD 适配器')
+    if (getattr(req, 'guidance', '') or '').strip() or (getattr(req, 'slg', '') or '').strip():
+        unsupported.append('Guidance/SLG')
+    if (getattr(req, 'ref_cache', 'off') or 'off').strip().lower() not in ('', 'off') \
+            or (getattr(req, 'ref_vlm_drop', 'auto') or 'auto').strip().lower() not in ('', 'auto', 'off') \
+            or (getattr(req, 'ref_tokens', 'full') or 'full').strip().lower() not in ('', 'full'):
+        unsupported.append('参考 Token 缓存/裁剪')
+    require(not unsupported, 'rocm_dub_unsupported',
+            '无损配音仅复用原视频画面并生成新音轨，请关闭：' + '、'.join(unsupported) + '。')
+    require(not (getattr(req, 'extra_args', '') or '').strip(), 'rocm_dub_extra_args',
+            'ROCm 无损配音请使用受支持的表单参数，不支持附加 CLI 参数。')
+
+    preset = (getattr(req, 'rocm_video_preset', '') or '').strip().lower()
+    require(preset in ('', 'default', 'none', 'off'), 'rocm_dub_preset',
+            '无损配音不支持视频推理路线预设（--video-preset 仅接受默认值）。')
+    require(not bool(getattr(req, 'rocm_lightx_sol', False))
+            and not bool(getattr(req, 'rocm_vae_ck', False))
+            and not bool(getattr(req, 'rocm_lora_wmma', False)), 'rocm_dub_preset',
+            '无损配音不支持 LightX2V SOL、WMMA 或 CK INT8 快速解码开关。')
+
+    cache = (getattr(req, 'step_cache', 'off') or 'off').strip().lower()
+    require(cache in ('', 'off') and getattr(req, 'step_cache_thresh', None) is None
+            and getattr(req, 'step_cache_alpha', None) is None, 'rocm_dub_step_cache',
+            '无损配音要求关闭步间缓存（--step-cache off），不支持 TeaCache/Taylor 或阈值/系数。')
+    require(not (getattr(req, 'knots', '') or '').strip(), 'rocm_dub_knots',
+            '无损配音使用 Euler 时间表，不支持自定义 Sigmas（--knots）。')
+    sampler_raw = (getattr(req, 'sampler', 'auto') or 'auto').strip().lower()
+    require(sampler_raw in ('', 'auto', 'euler'), 'rocm_dub_sampler',
+            '无损配音仅支持 Euler 采样（--sampler euler），不支持 LCM 或其他采样器。')
+    spark_mode = (getattr(req, 'spark_mode', 'auto') or 'auto').strip().lower()
+    require(spark_mode in ('', 'auto', 'off')
+            and getattr(req, 'spark_tau', None) is None
+            and getattr(req, 'spark_warmup', None) is None
+            and getattr(req, 'spark_min_rows', None) is None, 'rocm_dub_spark',
+            '无损配音不支持 Spark 稀疏注意力及 Spark 参数。')
+    window_mode = (getattr(req, 'window_mode', 'auto') or 'auto').strip().lower()
+    require(window_mode in ('', 'auto', 'off'), 'rocm_dub_window',
+            '无损配音不支持自定义长视频分窗（--window-frames/--window-overlap）。')
+    crf_val = getattr(req, 'crf', 16)
+    try:
+        crf_ok = int(crf_val if crf_val is not None else 16) == 16
+    except (TypeError, ValueError):
+        crf_ok = False
+    require(crf_ok and (getattr(req, 'pix_fmt', 'yuv420p') or 'yuv420p') == 'yuv420p', 'rocm_dub_format',
+            '无损配音直接复制原视频码流（-c:v copy），不支持修改 CRF 或色彩格式。')
+    quant_ok = ((getattr(req, 'dit_quant', 'auto') or 'auto').strip().lower() in ('', 'auto', 'w4a8', 'int4')
+                and (getattr(req, 'vae_dec_quant', 'auto') or 'auto').strip().lower() in ('', 'auto', 'int8')
+                and (getattr(req, 'vae_enc_quant', 'auto') or 'auto').strip().lower() in ('', 'auto')
+                and (getattr(req, 'cuda_graph', 'auto') or 'auto').strip().lower() in ('', 'auto', 'off')
+                and _normalize_text_quant((cfg.get('text_quant') if isinstance(cfg, dict) else '') or 'auto') in ('auto', 'int8'))
+    require(quant_ok, 'rocm_dub_format',
+            '无损配音请使用分组 INT4 视频底座、INT8 文本塔与 INT8 视频 VAE，并保持默认精度选项。')
+
+    prompt_text = (getattr(req, 'prompt', '') or '').strip()
+    require(bool(prompt_text), 'rocm_dub_prompt',
+            '请输入无损配音提示词（描述画面与声音，1–512 tokens，不能为空）。')
+
+    try:
+        cfg_val = float(req.cfg if getattr(req, 'cfg', None) is not None else 1.0)
+    except (TypeError, ValueError):
+        cfg_val = float('nan')
+    cfg_valid = math.isfinite(cfg_val) and cfg_val >= 1.0
+    require(cfg_valid, 'rocm_dub_cfg', '无损配音 CFG 须为不小于 1 的有限数值。')
+    neg_text = (getattr(req, 'prompt_neg', '') or '').strip()
+    neg_arg = (negative or '').strip()
+    neg_cli = neg_arg or ('@negative.txt' if neg_text else '')
+    has_neg = bool(neg_cli)
+    if cfg_valid:
+        require((cfg_val > 1.0) == has_neg, 'rocm_dub_cfg',
+                '无损配音 CFG 大于 1 时必须填写负向提示词；CFG 为 1 时不能填写负向提示词。')
+
+    try:
+        raw_steps = int(getattr(req, 'steps', 0) or 0)
+    except (TypeError, ValueError):
+        raw_steps = -1
+    require(0 <= raw_steps <= 1000, 'rocm_dub_steps', '无损配音步数须为 1–1000，或留空使用默认 25 步。')
+    steps = raw_steps or 25
+    shift_raw = (getattr(req, 'shift', '') or '').strip()
+    if not shift_raw:
+        shift = '6/3'
+        shift_ok = True
+    else:
+        try:
+            sv, sa = map(float, shift_raw.split('/'))
+            shift_ok = math.isfinite(sv) and math.isfinite(sa) and sv > 0 and sa > 0
+        except (TypeError, ValueError):
+            shift_ok = False
+        shift = shift_raw
+    require(shift_ok, 'rocm_dub_shift', '无损配音偏移须为两项正数，例如 6/3。')
+    try:
+        seed_val = int(req.seed if getattr(req, 'seed', None) is not None else -1)
+    except (TypeError, ValueError):
+        seed_val = -2
+    require(seed_val >= -1, 'rocm_dub_seed', '无损配音随机种子须为 -1（随机）或非负整数。')
+
+    attention = (getattr(req, 'attn_quant', 'auto') or 'auto').strip().lower() or 'auto'
+    advertised = caps.get('video_attention')
+    allowed_attention = [v for v in (advertised if isinstance(advertised, list) else ['bf16'])
+                         if v in _ROCM_DUB_ALLOWED_ATTENTION]
+    require(attention == 'auto' or attention in allowed_attention, 'rocm_dub_attention',
+            f'当前引擎不支持所选的配音注意力模式 {attention}；可用：{", ".join(allowed_attention) or "自动"}。')
+
+    explicit_size = ''
+    size_raw = (getattr(req, 'size', '') or '').strip()
+    if (getattr(req, 'aspect', '') or '').strip().lower() == 'custom' and size_raw:
+        m = re.fullmatch(r'\s*(\d{2,5})\s*[xX×*]\s*(\d{2,5})\s*', size_raw)
+        if m:
+            sw, sh = int(m.group(1)), int(m.group(2))
+            if 64 <= sw <= 4096 and 64 <= sh <= 4096 and sw % 32 == 0 and sh % 32 == 0:
+                explicit_size = f'{sw}x{sh}'
+        require(bool(explicit_size), 'rocm_dub_size',
+                '无损配音条件网格须为 64–4096 且为 32 的倍数（例如 1280x704）；--size 仅改变条件网格，不改变原视频输出分辨率。')
+
+    out_raw = (output or '').strip()
+    out_p = Path(out_raw) if out_raw else None
+    require(bool(out_raw) and out_p.suffix.lower() == '.mp4', 'rocm_dub_output',
+            '无损配音输出必须是不存在的 .mp4 文件路径（-o NEW.mp4）。')
+    if out_raw and out_p.suffix.lower() == '.mp4' and not preview:
+        require(not out_p.exists(), 'rocm_dub_output',
+                f'无损配音输出路径已存在（-o 必须是不存在的新文件）：{out_raw}')
+        require(out_p.parent.is_dir(), 'rocm_dub_output',
+                f'无损配音输出目录不存在：{out_p.parent}')
+
+    models_dir = str((cfg or {}).get('models_dir') or '').strip() if isinstance(cfg, dict) else ''
+    require(bool(models_dir), 'rocm_dub_models_dir', '请先配置模型目录（--models DIR）。')
+    extra_roots = app_attr("_fallback_model_roots", _fallback_model_roots)(cfg or {}, doc)
+    scan = app_attr("scan_models_directory", _scan_models_directory)(
+        Path(models_dir) if models_dir else None, gpu_cc=0,
+        extra_roots=extra_roots, tela_version=str(doc.get('tela_version') or ''))
+
+    def spec(item: dict[str, Any], fallback: str = 'auto') -> str:
+        return str(item.get('abs_path') or item.get('matched_file') or item.get('filename') or fallback)
+
+    requested_ckpt = (getattr(req, 'checkpoint', 'auto') or 'auto').strip()
+    din = {}
+    if requested_ckpt.lower() not in ('', 'auto'):
+        req_norm = requested_ckpt.replace('\\', '/').lower()
+        req_base = Path(requested_ckpt.replace('\\', '/')).name.lower()
+        if req_base.startswith('viggle-remake-'):
+            require(False, 'rocm_dub_checkpoint',
+                    f'无损配音拒绝 Viggle Remake 专用模型 {requested_ckpt}，请选择 FL2VA 或 Ref2VA 分组 INT4 视频底座。')
+        else:
+            for d in scan.get('available_dit') or []:
+                if not isinstance(d, dict):
+                    continue
+                fn = str(d.get('filename') or '').replace('\\', '/').lower()
+                ap = str(d.get('abs_path') or '').replace('\\', '/').lower()
+                if req_norm in (fn, ap) or req_base == Path(fn).name:
+                    din = d
+                    break
+            if din and (din.get('role') not in ('fl2va', 'ref2va') or din.get('precision') != 'int4'
+                        or not din.get('rocm_video_int4') or din.get('compatible') is False):
+                require(False, 'rocm_dub_checkpoint',
+                        f'指定模型 {requested_ckpt} 不是可用的 FL2VA / Ref2VA 分组 INT4 视频底座。')
+                din = {}
+            require(bool(din), 'rocm_dub_checkpoint',
+                    f'找不到无损配音所需的分组 INT4 视频底座 {requested_ckpt}（FL2VA 或 Ref2VA）。')
+    else:
+        dits = _rocm_video_dits(scan)
+        din = dits[0] if dits else {}
+        require(bool(din), 'rocm_dub_checkpoint',
+                '无损配音需要已安装的 FL2VA 或 Ref2VA 分组 INT4 视频底座（minimax-h3-fl2va-int4.safetensors / minimax-h3-ref2va-int4.safetensors）。')
+
+    tes = [t for t in (scan.get('available_text_encoders') or []) if isinstance(t, dict) and t.get('precision') == 'int8']
+    official_te = next((t for t in tes
+                        if Path(str(t.get('filename') or '').replace('\\', '/')).name.lower() == _ROCM_DUB_TEXT_ENCODER.lower()), None)
+    requested_te = (getattr(req, 'text_encoder', '') or '').strip()
+    te_record: dict[str, Any] = {}
+    if requested_te.lower() in ('', 'auto'):
+        te_record = official_te or (tes[0] if tes else {})
+    else:
+        req_norm = requested_te.replace('\\', '/').lower()
+        req_base = Path(requested_te.replace('\\', '/')).name.lower()
+        exact = [t for t in (scan.get('available_text_encoders') or []) if isinstance(t, dict)
+                 and (str(t.get('filename') or '').replace('\\', '/').lower() == req_norm
+                      or str(t.get('abs_path') or '').replace('\\', '/').lower() == req_norm
+                      or Path(str(t.get('filename') or '').replace('\\', '/')).name.lower() == req_base)]
+        te_record = next((t for t in exact if t.get('precision') == 'int8'), {})
+        require(bool(te_record), 'rocm_dub_text',
+                f'无损配音文本编码器 {requested_te} 不是可用的 Qwen3-VL INT8 ConvRot（precision=int8）。')
+    require(bool(te_record), 'rocm_dub_text',
+            f'无损配音需要已安装的 Qwen3-VL INT8 ConvRot 文本编码器（{_ROCM_DUB_TEXT_ENCODER}）。')
+
+    vae_entry, vae_spec = _rocm_swap_catalog_spec(scan, 'video_vae_int8')
+    require(bool(vae_entry.get('installed')), 'rocm_dub_video_vae',
+            '无损配音需要 INT8 ConvRot 视频 VAE（video_vae_int8）。')
+    audio_entry, audio_vae_spec = _rocm_swap_catalog_spec(scan, 'audio_vae_fp32')
+    require(bool(audio_entry.get('installed')), 'rocm_dub_audio_vae',
+            '无损配音需要 FP32 音频 VAE（audio_vae_fp32）以生成新音轨。')
+
+    tokenizer = _resolve_rocm_tokenizer(models_dir, scan, extra_roots)
+    require(bool(tokenizer), 'rocm_dub_tokenizer',
+            '无损配音需要 Qwen2.5 tokenizer 目录（需含 vocab.json 与 merges.txt，可放在 models/text_encoders/qwen25_tokenizer 或设置 TELA_TOKENIZER）。')
+
+    ffmpeg = app_attr("find_tool", _find_tool)('ffmpeg')
+    ffprobe = app_attr("find_tool", _find_tool)('ffprobe')
+    require(bool(ffmpeg), 'rocm_dub_ffmpeg', '无损配音需要安装包含 libx264 与 AAC 的 FFmpeg。')
+    require(bool(ffprobe), 'rocm_dub_ffprobe', '无损配音需要 ffprobe 读取源视频并核对无损封装。')
+
+    prompt_cli = (prompt or '').strip() or '@prompt.txt'
+    neg_cli_emit = neg_cli if (cfg_valid and cfg_val > 1.0 and has_neg) else ''
+    ckpt_spec = spec(din, 'minimax-h3-fl2va-int4.safetensors')
+    te_spec = spec(te_record, _ROCM_DUB_TEXT_ENCODER)
+
+    cmd: list[str] = [str(_tela_exe()), 'render', *app_attr("_device_cli_flags", _device_cli_flags)(doc, cfg or {})]
+    cmd += [
+        '--models', models_dir,
+        '--checkpoint', ckpt_spec,
+        '--text-encoder', te_spec,
+        '--video-vae', vae_spec,
+        '--audio-vae', audio_vae_spec,
+        '--tokenizer', tokenizer or '<tokenizer>',
+        '--prompt', prompt_cli,
+    ]
+    if explicit_size:
+        cmd += ['--size', explicit_size]
+    cmd += [
+        '--audio', 'generate',
+        '--steps', str(steps),
+        '--sampler', 'euler',
+        '--shift', shift,
+        '--cfg', f'{cfg_val:g}' if cfg_valid else '1',
+        '--seed', str(seed_val if seed_val >= -1 else -1),
+    ]
+    if neg_cli_emit:
+        cmd += ['--prompt-neg', neg_cli_emit]
+    if attention != 'auto' and attention in allowed_attention:
+        cmd += ['--quant', f'attn={attention}']
+    budget = ''
+    policy = (cfg or {}).get('vram_policy', 'auto') if isinstance(cfg, dict) else 'auto'
+    mode = (cfg or {}).get('vram_budget_mode', 'recommended') if isinstance(cfg, dict) else 'recommended'
+    if mode == 'custom' and isinstance(cfg, dict) and cfg.get('vram_budget_custom_gb'):
+        budget = _format_vram_budget_gb(float(cfg['vram_budget_custom_gb']))
+    elif mode == 'low' or policy == 'low_vram':
+        budget = compute_vram_budget_presets(float(doc.get('vram_total_gb') or 0))['low_flag']
+    if budget:
+        cmd += ['--vram-budget', budget]
+    cmd += compute_ram_budget_flags(cfg if isinstance(cfg, dict) else {}, spill_dir_supported=False)
+    cmd += [
+        '--ffmpeg', str(ffmpeg or 'ffmpeg'),
+        '--ffprobe', str(ffprobe or 'ffprobe'),
+        '--dub', str(dub_path),
+        '-o', out_raw,
+    ]
+
+    src_w, src_h = int(source_meta.get('width') or 0), int(source_meta.get('height') or 0)
+    src_frames = int(source_meta.get('nb_frames') or 0)
+    if src_frames <= 0 and float(source_meta.get('duration') or 0.0) > 0:
+        src_frames = int(round(float(source_meta['duration']) * 24.0))
+    padded = _calc_h3_tail_pad_frames(src_frames)[0] if src_frames > 0 else 0
+    if src_w > 0 and src_h > 0:
+        eff_size = f'{src_w}x{src_h}'
+    else:
+        try:
+            eff_size = _rocm_output_size(req)
+        except Exception:
+            eff_size = '256x256'
+    status_label = '设备已验证' if validated else '设备尚未实机验证'
+    cfg_text = f'{cfg_val:g}' if cfg_valid else '1'
+    summary = (f'ROCm · {_ROCM_DUB_WORKFLOW} · {eff_size} · 24 fps · Euler {steps} 步 · CFG {cfg_text} · '
+               f'-c:v copy · {status_label}')
+    eff = {
+        'checkpoint': str((din or {}).get('filename') or ckpt_spec),
+        'ckpt_role': str((din or {}).get('role') or ''),
+        'ckpt_precision': 'int4',
+        'text_encoder': str((te_record or {}).get('filename') or te_spec),
+        'video_vae': vae_spec,
+        'audio_vae': audio_vae_spec,
+        'tokenizer': tokenizer,
+        'ffmpeg': str(ffmpeg or 'ffmpeg'),
+        'ffprobe': str(ffprobe or 'ffprobe'),
+        'lora': 'none',
+        'lora_strength': None,
+        'lora_mode': 'none',
+        'extra_loras': [],
+        'step_cache': 'off',
+        'step_cache_thresh': None,
+        'step_cache_alpha': None,
+        'attn_quant': attention,
+        'rocm_video_preset': '',
+        'rocm_lightx_sol': False,
+        'rocm_vae_ck': False,
+        'rocm_lora_wmma': False,
+        'video_submode': 'dub',
+        'rocm_workflow': _ROCM_DUB_WORKFLOW,
+        'visual_inputs': 0,
+        'reference_videos': 0,
+        'size': eff_size,
+        'stage2_size': eff_size,
+        'final_size': eff_size,
+        'frames': src_frames,
+        'padded_frames': padded,
+        'steps': steps,
+        'step_desc': f'Euler {steps} 步',
+        'sampler': 'euler',
+        'knots': '',
+        'shift': shift,
+        'cfg': cfg_val if cfg_valid else 1.0,
+        'audio_mode': 'generate',
+        'audio_arg': 'generate',
+        'dub_video': str(dub_path),
+        'dub_source': str(dub_path),
+        'video_copy': 'copy',
+        'video_dub': True,
+        'video_dub_device_validated': validated,
+        'use_window': False,
+        'window_frames': 0,
+        'window_overlap': 0,
+        'window_blend': 'auto',
+        'window_rope': 'local',
+        'vram_budget': budget,
+        'upscaler': '',
+        'upscaler_family': '',
+        'latent_upscaler': '',
+        'latent_upscaler_scale': 1.0,
+        'controlnet': '',
+        'control': '',
+        'dials': [],
+        'gpu_limit': 0,
+        'gpu_device': int(doc.get('gpu_device') or 0),
+        'gpu_count': int(doc.get('gpu_count') or 1),
+    }
+    return {
+        'ok': not conflicts,
+        'cmd': cmd,
+        'cmd_display': _format_cmd_display(cmd),
+        'effective': eff,
+        'vram_plan': {
+            'level': 'err' if conflicts else 'ok',
+            'summary': summary,
+            'vram_total_gb': float(doc.get('vram_total_gb') or 0.0),
+            'vram_free_gb': float(doc.get('vram_free_gb') or 0.0),
+            'vram_budget': budget,
+            'commit_tight': False,
+            'use_window': False,
+        },
+        'conflicts': conflicts,
+        'model_conflicts': [],
+        'has_errors': bool(conflicts),
+        'has_hard_errors': bool(conflicts),
+        'has_warnings': False,
+    }
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
     """Only emit flags implemented by the installed native H3 video engine."""
@@ -1617,6 +2097,10 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     def require(ok, cid, detail):
         if not ok:
             _add_conflict(conflicts, cid=cid, layer='L0', severity='error', hard=True, message=detail)
+
+    if ((getattr(req, 'video_submode', '') or '').strip().lower() == 'dub'
+            or (getattr(req, 'dub_video', '') or '').strip()):
+        return _compile_rocm_dub(req, cfg, doc, output, prompt, negative, preview)
 
     caps = doc.get('capabilities') or {}
     require(caps.get('video') and caps.get('text_to_video'), 'rocm_video_missing', '请更新支持文生视频的 ROCm 引擎。')
