@@ -97,6 +97,7 @@ from studio.compilers.rocm_pipelines import (
     _compile_rocm_swap,
     _compile_rocm_upscale,
     _compile_rocm_video,
+    _compile_rocm_video_inpaint,
     _positive_video_area,
     _resolve_rocm_tokenizer,
     _rocm_image_dits,
@@ -124,6 +125,9 @@ from studio.compilers.rocm_pipelines import (
     _rocm_video_frames,
     _rocm_video_upscale_capability,
     _rocm_workflow_supported,
+    _rocm_video_inpaint_capability,
+    _rocm_video_inpaint_reason,
+    _rocm_video_inpaint_supported,
     _rocm_video_inputs,
 )
 from studio.compilers.solver_guards import (
@@ -337,6 +341,7 @@ __all__ = [
     "_compile_rocm_swap",
     "_compile_rocm_upscale",
     "_compile_rocm_video",
+    "_compile_rocm_video_inpaint",
     "_positive_video_area",
     "_resolve_rocm_tokenizer",
     "_rocm_image_dits",
@@ -364,5 +369,8 @@ __all__ = [
     "_rocm_video_frames",
     "_rocm_video_upscale_capability",
     "_rocm_workflow_supported",
+    "_rocm_video_inpaint_capability",
+    "_rocm_video_inpaint_reason",
+    "_rocm_video_inpaint_supported",
     "_rocm_video_inputs",
 ]

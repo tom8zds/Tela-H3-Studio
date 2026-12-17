@@ -43,6 +43,7 @@ from studio.compilers.solver_guards import (
     compute_vram_budget_presets,
 )
 from studio.compilers.specs_features import (
+    _build_mask_cli_spec,
     _format_lora_spec,
     _resolve_guide_mp,
 )
@@ -314,6 +315,33 @@ def _rocm_workflow_supported(caps: dict[str, Any] | None, kind: str) -> bool:
     if kind == "upscale":
         return _rocm_video_upscale_capability({"capabilities": caps}) is not None
     return bool(caps.get(kind))
+
+
+def _rocm_video_inpaint_arch(gpu_arch: Any) -> str:
+    return str(gpu_arch or "").strip().split(":")[0].strip().lower()
+
+
+def _rocm_video_inpaint_supported(caps: Any, gpu_arch: Any) -> bool:
+    """The video inpaint contract is advertised only by gfx1100 builds."""
+    return isinstance(caps, dict) and caps.get("video_inpaint") is True and _rocm_video_inpaint_arch(gpu_arch) == "gfx1100"
+
+
+def _rocm_video_inpaint_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(doc, dict):
+        return None
+    caps = doc.get("capabilities")
+    if not _rocm_video_inpaint_supported(caps, doc.get("gpu_arch")):
+        return None
+    return caps
+
+
+def _rocm_video_inpaint_reason(doc: dict[str, Any]) -> str:
+    raw_caps = doc.get("capabilities") if isinstance(doc, dict) else None
+    caps = raw_caps if isinstance(raw_caps, dict) else {}
+    if caps.get("video_inpaint") is not True:
+        return "当前 ROCm 引擎未声明视频局部重绘能力（capabilities.video_inpaint），请更新 gfx1100 引擎。"
+    arch = _rocm_video_inpaint_arch(doc.get("gpu_arch") if isinstance(doc, dict) else "") or "未知"
+    return f"视频局部重绘仅支持 gfx1100 ROCm 引擎（当前架构：{arch}）。"
 
 
 def _rocm_upscale_capability_scales(vu: dict[str, Any] | None) -> list[int]:
@@ -723,9 +751,589 @@ def _compile_rocm_upscale(
     }
 
 
+_ROCM_INPAINT_MASK_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+_ROCM_INPAINT_MASK_FORMATS = ("png", "jpg", "jpeg", "webp", "video")
+_ROCM_INPAINT_AUDIO_MODES = ("auto", "canvas", "forced", "generate", "none")
+
+
+def _rocm_inpaint_grid_frames(delivered: int) -> int:
+    """Internal H3 sampling grid G = 5 + 17k covering the delivered frame count N."""
+    n = int(delivered or 0)
+    if n <= 0:
+        return 0
+    if n <= 5:
+        return 5
+    return 5 + 17 * ((n - 5 + 16) // 17)
+
+
+def _same_rocm_media_path(a: str, b: str) -> bool:
+    left, right = str(a or "").strip(), str(b or "").strip()
+    if not left or not right:
+        return False
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except OSError:
+        return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
+                                output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
+    """ROCm Video Inpaint compiler for `tela render --canvas VIDEO --mask ... -o NEW.mp4`.
+
+    The native gfx1100 route accepts a strict whitelist: no LoRA/preset/step-cache,
+    Euler only, no extra refs/first-frame/last-frame/facefix/knots, and diff-diffusion
+    limited to auto/off. Conflicts are reported readably and offending options are
+    never forwarded to the engine.
+    """
+    conflicts: list[dict[str, Any]] = []
+
+    def require(ok: Any, cid: str, detail: str) -> bool:
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer="L0", severity="error", hard=True, message=detail)
+        return bool(ok)
+
+    def info(cid: str, detail: str) -> None:
+        _add_conflict(conflicts, cid=cid, layer="L3", severity="info", hard=False, message=detail)
+
+    caps = _rocm_video_inpaint_capability(doc)
+    if caps is None:
+        message = _rocm_video_inpaint_reason(doc)
+        require(False, "rocm_video_inpaint_missing", message)
+        return {
+            "ok": False,
+            "cmd": [],
+            "cmd_display": "",
+            "effective": {
+                "video_submode": "inpaint",
+                "rocm_video_inpaint": True,
+                "device_validated": False,
+                "size": "",
+                "frames": 0,
+                "padded_frames": 0,
+                "gpu_device": int(doc.get("gpu_device") or 0),
+                "gpu_count": int(doc.get("gpu_count") or 1),
+            },
+            "vram_plan": {"level": "err", "summary": message},
+            "conflicts": conflicts,
+            "model_conflicts": [],
+            "has_errors": True,
+            "has_hard_errors": True,
+            "has_warnings": False,
+        }
+
+    require(doc.get("hip_device_ok") is not False, "rocm_device_missing", "未找到所选 HIP 设备。")
+
+    # Explicitly unsupported inputs/options from other generation routes.
+    require(not req.facefix, "rocm_inpaint_facefix",
+            "当前 ROCm 视频局部重绘不支持 FaceFix，请关闭局部精修。")
+    stray_inputs = []
+    if str(req.ref_image or "").strip():
+        stray_inputs.append("ref_image")
+    if req.ref_items:
+        stray_inputs.append("ref_items")
+    if str(req.first_frame or "").strip():
+        stray_inputs.append("first_frame")
+    if str(req.last_frame or "").strip():
+        stray_inputs.append("last_frame")
+    if req.shots:
+        stray_inputs.append("shots")
+    if req.refmods:
+        stray_inputs.append("refmods")
+    if str(req.control_media or "").strip():
+        stray_inputs.append("control_media")
+    if str(req.dub_video or "").strip():
+        stray_inputs.append("dub_video")
+    if str(req.extend_clip or "").strip():
+        stray_inputs.append("extend_clip")
+    require(not stray_inputs, "rocm_inpaint_inputs",
+            f"当前 ROCm 视频局部重绘仅接受底板视频与遮罩，请移除其他输入：{', '.join(stray_inputs)}。")
+    lora_raw = str(req.lora or "").strip().lower()
+    require(lora_raw in ("", "auto", "none"), "rocm_inpaint_lora",
+            "当前 ROCm 视频局部重绘不支持 LoRA 加速，请使用原生采样。")
+    require(str(req.lora2 or "").strip().lower() in ("", "none") and not req.extra_loras,
+            "rocm_inpaint_lora", "当前 ROCm 视频局部重绘仅支持单个模型，请移除第二个 LoRA 或额外 LoRA。")
+    require(str(req.dwd_adapter or "").strip().lower() in ("", "none") and not req.dials
+            and str(req.controlnet or "off").strip().lower() in ("", "off", "none"),
+            "rocm_inpaint_adapter", "当前 ROCm 视频局部重绘不支持适配器、控制模型或 Dial。")
+    require(not str(req.rocm_video_preset or "").strip() and not req.rocm_lightx_sol
+            and not req.rocm_vae_ck and not req.rocm_lora_wmma,
+            "rocm_inpaint_preset",
+            "视频局部重绘仅支持默认 Euler 采样，不支持快速预设或 SOL、VAE、WMMA 加速开关。")
+    require(str(req.step_cache or "off").strip().lower() in ("", "off")
+            and req.step_cache_thresh is None and req.step_cache_alpha is None,
+            "rocm_inpaint_step_cache",
+            "视频局部重绘要求关闭步间缓存（--step-cache off），且不设置阈值或预测系数。")
+    sampler_raw = str(req.sampler or "").strip().lower()
+    require(sampler_raw in ("", "auto", "euler"), "rocm_inpaint_sampler",
+            "视频局部重绘仅支持 Euler 采样器（auto、euler），不支持 LCM 等其他采样器。")
+    require(not str(req.knots or "").strip(), "rocm_inpaint_knots",
+            "视频局部重绘使用 --steps 与 --shift 控制采样，不支持自定义 Sigmas（--knots）。")
+    extra_raw = str(req.extra_args or "").strip()
+    if extra_raw:
+        tokens = parse_extra_cli_args(extra_raw) or extra_raw.split()
+        require(False, "rocm_inpaint_extra",
+                f"ROCm 视频局部重绘不支持附加 CLI 参数（{' '.join(tokens)}）；不兼容参数不会传给引擎。")
+    require(str(req.spark_mode or "auto").strip().lower() in ("", "auto", "off")
+            and req.spark_tau is None and req.spark_warmup is None and req.spark_min_rows is None,
+            "rocm_inpaint_spark", "当前 ROCm 视频局部重绘不支持 Spark 参数，请保持关闭或自动。")
+    require(str(req.window_mode or "auto").strip().lower() in ("", "auto", "off"),
+            "rocm_inpaint_window", "当前 ROCm 视频局部重绘不支持手动分窗参数，请保持自动或关闭。")
+    require(str(req.dit_quant or "auto").strip().lower() in ("", "auto", "w4a8", "int4")
+            and str(req.vae_dec_quant or "auto").strip().lower() in ("", "auto", "int8")
+            and str(req.cuda_graph or "auto").strip().lower() in ("", "auto", "off")
+            and _normalize_text_quant(cfg.get("text_quant") or "auto") in ("auto", "int8"),
+            "rocm_inpaint_precision", "请选择分组 INT4 底座、INT8 文本塔与 INT8 视频 VAE。")
+    require(req.gpu_limit in (None, 0), "rocm_inpaint_gpu_limit",
+            "ROCm 视频局部重绘不支持 --gpu-limit，请关闭 GPU 占用上限。")
+    require(str(req.upscaler or "off").strip().lower() in ("", "off", "none"),
+            "rocm_inpaint_post", "当前 ROCm 视频局部重绘不支持串联超分。")
+    require(str(req.latent_upscaler or "off").strip().lower() in ("", "off", "none"),
+            "rocm_inpaint_post", "当前 ROCm 视频局部重绘不支持潜空间二采。")
+    require(not str(req.guidance or "").strip() and not str(req.slg or "").strip(),
+            "rocm_inpaint_guidance", "当前 ROCm 视频局部重绘不支持 Guidance 或 SLG。")
+    require(str(req.refiner_residency or "auto").strip().lower() in ("", "auto"),
+            "rocm_inpaint_refiner", "当前 ROCm 视频局部重绘不支持专家精修驻留设置。")
+    require(str(req.ref_cache or "off").strip().lower() in ("", "off")
+            and str(req.vae_enc_quant or "auto").strip().lower() in ("", "auto")
+            and str(req.ref_vlm_drop or "auto").strip().lower() in ("", "auto")
+            and str(req.color_match or "off").strip().lower() in ("", "off", "none"),
+            "rocm_inpaint_extra_options", "当前 ROCm 视频局部重绘不支持参考缓存、VAE 编码精度、参考丢弃或颜色匹配选项。")
+
+    # Canvas video.
+    canvas_p = str(req.canvas_path or "").strip()
+    canvas_arg = canvas_p
+    canvas_valid = True
+    if not canvas_p or (preview and canvas_p == "<canvas_video>"):
+        if not preview:
+            canvas_valid = require(False, "rocm_inpaint_canvas_missing",
+                                   "视频局部重绘必须上传原视频底板 (--canvas)。")
+        canvas_arg = "<canvas_video>"
+    elif canvas_p.startswith("--") or not _is_video_path(canvas_p):
+        canvas_valid = require(False, "rocm_inpaint_canvas_type",
+                               "视频局部重绘的底板必须是视频文件（图片请使用静帧局部重绘）。")
+    elif not preview and not Path(canvas_p).is_file():
+        canvas_valid = require(False, "rocm_inpaint_canvas_not_found", f"找不到底板视频文件：{canvas_p}")
+
+    canvas_probed = False
+    canvas_has_audio = True
+    canvas_audio_channels = 0
+    canvas_times_checked = False
+    canvas_video_start: float | None = None
+    canvas_audio_start: float | None = None
+    canvas_frames = 0
+    if canvas_valid and canvas_p and canvas_p != "<canvas_video>" and Path(canvas_p).is_file():
+        try:
+            canvas_meta = app_attr("probe_media_file", _probe_media_file)(Path(canvas_p))
+        except Exception:
+            canvas_meta = {}
+        if canvas_meta.get("probed"):
+            canvas_probed = True
+            canvas_has_audio = bool(canvas_meta.get("has_audio"))
+            canvas_audio_channels = int(canvas_meta.get("audio_channels") or 0)
+            canvas_times_checked = bool(canvas_meta.get("stream_timestamps_checked"))
+            canvas_video_start = canvas_meta.get("video_start")
+            canvas_audio_start = canvas_meta.get("audio_start")
+            dur = float(canvas_meta.get("video_duration") or canvas_meta.get("duration") or 0.0)
+            fps = float(canvas_meta.get("fps") or 0.0)
+            nb_frames = int(canvas_meta.get("nb_frames") or 0)
+            if nb_frames > 0 and abs(fps - 24.0) < 0.01:
+                canvas_frames = nb_frames
+            elif dur > 0:
+                canvas_frames = int(round(dur * 24.0))
+            else:
+                canvas_frames = nb_frames
+
+    # Mask + modifiers.
+    mask_p = str(req.mask_path or "").strip()
+    mask_spec = ""
+    mask_is_video = False
+    declared_formats = caps.get("video_inpaint_mask_formats")
+    allowed_formats = ([str(x).strip().lower() for x in declared_formats if isinstance(x, str) and x.strip()]
+                       if isinstance(declared_formats, list) and declared_formats else list(_ROCM_INPAINT_MASK_FORMATS))
+    if mask_p:
+        low_mask = mask_p.lower()
+        if mask_p.startswith("--"):
+            require(False, "rocm_inpaint_mask", "遮罩路径不能以 -- 开头。")
+        elif low_mask.endswith(_ROCM_INPAINT_MASK_IMAGE_EXTS):
+            ext = Path(mask_p).suffix.lower().lstrip(".")
+            fmt_ok = ext in allowed_formats or (ext == "jpeg" and "jpg" in allowed_formats) or (ext == "jpg" and "jpeg" in allowed_formats)
+            require(fmt_ok, "rocm_inpaint_mask_format",
+                    f"当前 ROCm 引擎不支持该遮罩图片格式 .{ext}；仅支持 PNG、JPEG、WebP。")
+            require(preview or Path(mask_p).is_file(), "rocm_inpaint_mask_not_found", f"找不到遮罩文件：{mask_p}")
+            mask_spec = mask_p
+        elif _is_video_path(mask_p):
+            require("video" in allowed_formats, "rocm_inpaint_mask_format",
+                    "当前 ROCm 引擎未声明视频遮罩支持。")
+            require(preview or Path(mask_p).is_file(), "rocm_inpaint_mask_not_found", f"找不到遮罩视频文件：{mask_p}")
+            mask_spec = mask_p
+            mask_is_video = True
+        else:
+            require(False, "rocm_inpaint_mask_format",
+                    "遮罩仅支持 PNG、JPEG、WebP 图片或视频文件（BMP 未启用）。")
+    raw_grow, raw_feather = req.mask_grow, req.mask_feather
+    try:
+        grow_val = int(raw_grow if raw_grow is not None else 0)
+        feather_val = int(raw_feather if raw_feather is not None else 0)
+        radius_ok = (not isinstance(raw_grow, bool) and not isinstance(raw_feather, bool)
+                     and float(raw_grow if raw_grow is not None else 0) == grow_val
+                     and float(raw_feather if raw_feather is not None else 0) == feather_val
+                     and 0 <= grow_val <= 512 and 0 <= feather_val <= 512)
+    except (TypeError, ValueError):
+        grow_val, feather_val, radius_ok = 0, 0, False
+    require(radius_ok, "rocm_inpaint_mask_radius", "遮罩膨胀与羽化半径需在 0–512 像素之间。")
+    safe_grow = grow_val if radius_ok else 0
+    safe_feather = feather_val if radius_ok else 0
+    if mask_spec:
+        mask_spec = _build_mask_cli_spec(mask_spec, invert=bool(req.mask_invert),
+                                         grow=safe_grow, feather=safe_feather)
+
+    # Differential diffusion: only auto/off; soft masks reject auto.
+    dd_raw = str(req.diff_diffusion if req.diff_diffusion is not None else "auto").strip().lower() or "auto"
+    allowed_dd_raw = caps.get("video_inpaint_diff_diffusion")
+    allowed_dd = ([str(x).strip().lower() for x in allowed_dd_raw if isinstance(x, str) and x.strip()]
+                  if isinstance(allowed_dd_raw, list) and allowed_dd_raw else ["auto", "off"])
+    soft_known = bool(mask_spec and (safe_grow > 0 or safe_feather > 0 or mask_is_video))
+    if dd_raw == "on":
+        require(False, "rocm_inpaint_diff",
+                "ROCm 视频局部重绘不支持 --diff-diffusion on（未实现逐行 timestep 调制），请使用 auto 或 off。")
+    elif dd_raw not in ("auto", "off"):
+        require(False, "rocm_inpaint_diff", "差分扩散仅支持 auto 或 off。")
+    elif dd_raw not in allowed_dd:
+        require(False, "rocm_inpaint_diff", f"当前 ROCm 引擎不支持差分扩散模式 {dd_raw}。")
+    elif dd_raw == "auto" and soft_known:
+        require(False, "rocm_inpaint_diff_soft",
+                "当前遮罩含膨胀、羽化或为视频遮罩（软遮罩），引擎不接受 --diff-diffusion auto，请显式选择 off。")
+    if dd_raw == "on" or dd_raw not in ("auto", "off"):
+        diff_emit = "off"
+    elif dd_raw == "auto" and mask_spec:
+        diff_emit = "off"
+    else:
+        diff_emit = dd_raw
+
+    # Audio mode.
+    raw_audio = str(req.audio_mode if req.audio_mode is not None else "generate").strip().lower() or "generate"
+    allowed_audio_raw = caps.get("video_inpaint_audio")
+    allowed_audio = ([str(x).strip().lower() for x in allowed_audio_raw if isinstance(x, str) and x.strip()]
+                     if isinstance(allowed_audio_raw, list) and allowed_audio_raw else list(_ROCM_INPAINT_AUDIO_MODES))
+    audio_file = str(req.audio_file or "").strip()
+    audio_arg = "generate"
+    if raw_audio in ("custom_file", "file") or audio_file:
+        if audio_file and canvas_p and _same_rocm_media_path(audio_file, canvas_p):
+            audio_arg = "canvas"
+        else:
+            require(False, "rocm_inpaint_audio_external",
+                    "视频局部重绘不支持外部音轨文件；请使用 auto、canvas 或 forced 保留底板原声，或使用 generate、none。")
+            audio_arg = "generate"
+    elif raw_audio not in allowed_audio or raw_audio not in _ROCM_INPAINT_AUDIO_MODES:
+        require(False, "rocm_inpaint_audio_mode",
+                f"当前 ROCm 引擎不支持音频模式 {raw_audio}；可用：auto、canvas、forced、generate、none。")
+        audio_arg = "generate"
+    else:
+        audio_arg = raw_audio
+    if audio_arg in ("auto", "canvas", "forced") and canvas_probed:
+        if not canvas_has_audio:
+            require(False, "rocm_inpaint_audio_canvas",
+                    f"底板视频没有音轨，不能使用 --audio {audio_arg}；请改用 generate 或 none。")
+        else:
+            if canvas_times_checked and canvas_audio_channels not in (1, 2):
+                require(False, "rocm_inpaint_audio_channels",
+                        "底板音轨需为单声道或双声道，不能锁定当前音轨；请改用 generate 或 none。")
+            if canvas_times_checked:
+                vs_ok = isinstance(canvas_video_start, (int, float)) and math.isfinite(float(canvas_video_start))
+                as_ok = isinstance(canvas_audio_start, (int, float)) and math.isfinite(float(canvas_audio_start))
+                if not (vs_ok and as_ok) or abs(float(canvas_video_start) - float(canvas_audio_start)) > 0.001:
+                    require(False, "rocm_inpaint_audio_sync",
+                            "底板视频与音轨起点相差超过 1 毫秒或缺少时间戳，不能锁定原声；请改用 generate 或 none。")
+
+    # Sampling + format options.
+    try:
+        steps_in = int(req.steps or 0)
+    except (TypeError, ValueError):
+        steps_in = -1
+    if steps_in == 0:
+        steps = 25
+    else:
+        require(1 <= steps_in <= 1000, "rocm_inpaint_steps", "步数须为 1–1000 或自动。")
+        steps = steps_in if 1 <= steps_in <= 1000 else 25
+    try:
+        cfg_raw = float(req.cfg if req.cfg is not None else 1.0)
+    except (TypeError, ValueError):
+        cfg_raw = float("nan")
+    cfg_ok = math.isfinite(cfg_raw) and cfg_raw >= 1
+    neg_text = str(req.prompt_neg or "").strip()
+    require(cfg_ok and ((cfg_raw > 1) == bool(neg_text)), "rocm_inpaint_cfg",
+            "CFG 须为不小于 1 的有限数值；CFG 大于 1 时必须填写负向提示词，CFG 为 1 时请留空。")
+    cfg_val = cfg_raw if cfg_ok else 1.0
+    shift_raw = str(req.shift or "").strip() or "6/3"
+    try:
+        sv, sa = map(float, shift_raw.split("/"))
+        shift_ok = all(math.isfinite(v) and v > 0 for v in (sv, sa))
+    except ValueError:
+        shift_ok = False
+    require(shift_ok, "rocm_inpaint_shift", "请填写两项正数偏移，例如 6/3。")
+    shift_val = shift_raw if shift_ok else "6/3"
+    try:
+        denoise_val = float(req.denoise if req.denoise is not None else 1.0)
+    except (TypeError, ValueError):
+        denoise_val = float("nan")
+    denoise_ok = math.isfinite(denoise_val) and 0.0 < denoise_val <= 1.0
+    require(denoise_ok, "rocm_inpaint_denoise", "重绘强度 denoise 需为 (0, 1] 之间的有限数值。")
+    if not denoise_ok:
+        denoise_val = 1.0
+    seed_raw = req.seed if req.seed is not None else -1
+    try:
+        seed_val = int(seed_raw)
+        seed_ok = (not isinstance(seed_raw, bool) and float(seed_raw) == seed_val
+                   and (seed_val == -1 or 0 <= seed_val <= (1 << 64) - 1))
+    except (TypeError, ValueError):
+        seed_val, seed_ok = -1, False
+    require(seed_ok, "rocm_inpaint_seed", "随机种子需为 -1 或非负整数。")
+    if not seed_ok:
+        seed_val = -1
+    crf_raw = req.crf if req.crf is not None else 16
+    try:
+        crf_val = int(crf_raw)
+        crf_ok = (not isinstance(crf_raw, bool) and float(crf_raw) == crf_val and 0 <= crf_val <= 51)
+    except (TypeError, ValueError):
+        crf_val, crf_ok = 16, False
+    require(crf_ok, "rocm_inpaint_format", "CRF 需为 0–51 的整数。")
+    if not crf_ok:
+        crf_val = 16
+    pix = str(req.pix_fmt or "yuv420p").strip().lower() or "yuv420p"
+    require(pix in ("yuv420p", "yuv444p"), "rocm_inpaint_format", "像素格式仅支持 yuv420p 或 yuv444p。")
+    if pix not in ("yuv420p", "yuv444p"):
+        pix = "yuv420p"
+    attn_raw = str(req.attn_quant or "auto").strip().lower() or "auto"
+    allowed_attn = ["auto", "bf16", "bf16-wmma"]
+    advertised_attn = caps.get("video_attention")
+    if isinstance(advertised_attn, list):
+        for mode in advertised_attn:
+            if isinstance(mode, str) and mode in ("bf16", "bf16-wmma", "int8", "ck-int8", "ck-int8-tiled", "ck-sol", "ck-sol-tiled"):
+                if mode not in allowed_attn:
+                    allowed_attn.append(mode)
+    require(attn_raw in allowed_attn, "rocm_inpaint_attention",
+            f"当前 ROCm 视频局部重绘不支持注意力模式 {attn_raw}。")
+    attn_quant = attn_raw if attn_raw in allowed_attn else "auto"
+
+    # Delivered frames N (explicit) and internal grid G = 5 + 17k.
+    try:
+        requested = _rocm_video_frames(req.seconds)
+    except ValueError as exc:
+        require(False, "rocm_inpaint_seconds", str(exc))
+        requested = 0
+    delivered = requested if requested > 0 else 24
+    if canvas_valid and canvas_probed:
+        if canvas_frames >= 2:
+            if requested > canvas_frames:
+                delivered = canvas_frames
+                info("rocm_inpaint_frames_clamped",
+                     f"底板约 {canvas_frames} 帧（{canvas_frames / 24.0:.1f}s），本次交付按底板长度 {canvas_frames} 帧执行。")
+            else:
+                delivered = requested or canvas_frames
+        elif canvas_frames > 0:
+            require(False, "rocm_inpaint_canvas_frames", "底板视频至少需要 2 帧。")
+    if delivered < 2:
+        require(False, "rocm_inpaint_frames", "视频局部重绘至少需要交付 2 帧。")
+        delivered = max(2, delivered)
+    grid = _rocm_inpaint_grid_frames(delivered)
+
+    if str(req.size or "").strip():
+        require(bool(_parse_custom_size(req.size, min_side=256, max_side=2560)),
+                "rocm_inpaint_size", "自定义尺寸需填写宽和高（如 512x512）。")
+    size = _rocm_output_size(req)
+    try:
+        w, h = (int(x) for x in size.split("x"))
+        size_ok = w % 32 == 0 and h % 32 == 0 and 64 <= w <= 4096 and 64 <= h <= 4096
+    except (ValueError, AttributeError):
+        w, h, size_ok = 0, 0, False
+    require(size_ok, "rocm_inpaint_size",
+            "视频局部重绘输出尺寸每边需为 64–4096 且为 32 的倍数。")
+    if size_ok:
+        rows = ((grid - 5) // 17 * 5 + 2) * (w // 32) * (h // 32) + 2 * ((grid * 5 + 1) // 3)
+        require(rows <= 65023, "rocm_inpaint_capacity",
+                "视频序列超过当前引擎容量，请降低尺寸或底板帧数。")
+        audio_ticks = (grid * 40 + 12) // 24
+        require(audio_ticks <= 15872, "rocm_inpaint_capacity",
+                "底板帧数超过当前引擎音频编码容量，请缩短底板时长。")
+
+    require(preview or str(req.prompt or "").strip(), "rocm_inpaint_prompt", "请输入视频局部重绘提示词。")
+    prompt_val = str(prompt if prompt is not None else "")
+    require(not prompt_val.startswith("--"), "rocm_inpaint_prompt", "提示词不能以 -- 开头。")
+
+    # Output path.
+    out_raw = str(output or "").strip()
+    out_arg = out_raw or ("outputs/videos/preview.mp4" if preview else "outputs/videos/output.mp4")
+    if out_arg.startswith("--") or Path(out_arg).suffix.lower() != ".mp4":
+        require(False, "rocm_inpaint_output", "视频局部重绘输出必须为新的 .mp4 文件。")
+    if canvas_p and _same_rocm_media_path(out_arg, canvas_p):
+        require(False, "rocm_inpaint_output", "输出路径不能与底板视频相同。")
+    elif Path(out_arg).is_file():
+        require(False, "rocm_inpaint_output", "输出文件已存在；引擎不会覆盖已有视频，请更换输出文件名。")
+
+    models = str(cfg.get("models_dir") or "")
+    scan = app_attr("scan_models_directory", _scan_models_directory)(
+        Path(models) if models else None,
+        gpu_cc=0,
+        extra_roots=app_attr("_fallback_model_roots", _fallback_model_roots)(cfg, doc),
+        tela_version=str(doc.get("tela_version") or ""),
+    )
+
+    def spec(item: dict[str, Any]) -> str:
+        return str(item.get("abs_path") or item.get("matched_file") or item.get("filename") or "auto")
+
+    def select(name: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+        if name in ("", "auto"):
+            return records[0] if records else {}
+        return next((r for r in records if name in (r.get("filename"), r.get("abs_path"))), {})
+
+    video_dits = _rocm_video_dits(scan)
+    ckpt_name = str(req.checkpoint or "").strip()
+    if ckpt_name in ("", "auto"):
+        dit = (next((d for d in video_dits if d.get("role") == "fl2va"), None)
+               or next((d for d in video_dits if d.get("role") == "ref2va"), None) or {})
+    else:
+        dit = select(ckpt_name, video_dits)
+    te = select(str(req.text_encoder or "").strip(),
+                [x for x in scan.get("available_text_encoders", []) if x.get("precision") == "int8"])
+    catalog = {c.get("id"): c for c in scan.get("catalog", []) if c.get("installed")}
+    audio_vae = catalog.get("audio_vae_fp32", {})
+    require(bool(dit), "rocm_inpaint_dit",
+            "视频局部重绘需要已安装的 FL2VA 或 Ref2VA 分组 INT4 视频底座。")
+    require(bool(te), "rocm_inpaint_text", "需要已安装的 Qwen3-VL INT8 文本编码器。")
+    require("video_vae_int8" in catalog, "rocm_inpaint_vae", "需要 INT8 ConvRot 视频 VAE。")
+    if audio_arg != "none":
+        require("audio_vae_fp32" in catalog, "rocm_inpaint_audio_vae",
+                "有声视频局部重绘需要 FP32 音频 VAE。")
+
+    ffmpeg = app_attr("find_tool", _find_tool)("ffmpeg")
+    ffprobe = app_attr("find_tool", _find_tool)("ffprobe")
+    require(bool(ffmpeg), "rocm_inpaint_ffmpeg", "请安装包含 libx264 与 AAC 的 FFmpeg。")
+    require(bool(ffprobe), "rocm_inpaint_ffprobe", "需要 ffprobe 读取底板与遮罩视频。")
+
+    policy = cfg.get("vram_policy", "auto")
+    mode = cfg.get("vram_budget_mode", "recommended")
+    vram_budget = ""
+    if mode == "custom" and cfg.get("vram_budget_custom_gb"):
+        vram_budget = _format_vram_budget_gb(float(cfg["vram_budget_custom_gb"]))
+    elif mode == "low" or policy == "low_vram":
+        vram_budget = compute_vram_budget_presets(float(doc.get("vram_total_gb") or 0))["low_flag"]
+    ram_flags = compute_ram_budget_flags(cfg, spill_dir_supported=False)
+
+    device_validated = caps.get("video_inpaint_device_validated") is True
+    cmd: list[str] = [str(_tela_exe()), "render", *app_attr("_device_cli_flags", _device_cli_flags)(doc, cfg)]
+    if models:
+        cmd += ["--models", models]
+    cmd += ["--checkpoint", spec(dit), "--text-encoder", spec(te),
+            "--video-vae", spec(catalog.get("video_vae_int8", {}))]
+    if audio_arg != "none":
+        cmd += ["--audio-vae", spec(audio_vae)]
+    cmd += ["--canvas", canvas_arg or "<canvas_video>"]
+    if mask_spec:
+        cmd += ["--mask", mask_spec]
+    cmd += ["--denoise", f"{denoise_val:g}", "--diff-diffusion", diff_emit,
+            "--audio", audio_arg, "--prompt", prompt_val, "--size", size,
+            "--frames", str(delivered), "--steps", str(steps), "--shift", shift_val,
+            "--cfg", f"{cfg_val:g}", "--seed", str(seed_val), "--sampler", "euler",
+            "--crf", str(crf_val), "--pix-fmt", pix,
+            "--ffmpeg", str(ffmpeg or "ffmpeg"), "--ffprobe", str(ffprobe or "ffprobe")]
+    if cfg_val > 1:
+        cmd += ["--prompt-neg", negative or "@negative.txt"]
+    if attn_quant not in ("auto", ""):
+        cmd += ["--quant", f"attn={attn_quant}"]
+    if caps.get("video_preview"):
+        cmd += ["--preview", "on"]
+    if vram_budget:
+        cmd += ["--vram-budget", vram_budget]
+    cmd += ram_flags
+    cmd += ["-o", out_arg]
+
+    summary = (f"ROCm · 视频局部重绘 · {delivered} 帧交付（采样网格 {grid} 帧） · Euler {steps} 步"
+               f" · 音频 {audio_arg}" + ("" if device_validated else " · 设备能力声明，尚未实机验证"))
+    eff = {
+        "checkpoint": str(dit.get("filename") or "auto"),
+        "ckpt_role": str(dit.get("role") or ""),
+        "ckpt_precision": "int4",
+        "lora": "none",
+        "lora_mode": "none",
+        "lora_strength": None,
+        "attn_quant": attn_quant if attn_quant != "auto" else caps.get("video_attention_default", "bf16"),
+        "video_submode": "inpaint",
+        "rocm_workflow": "Video Inpaint",
+        "rocm_video_inpaint": True,
+        "device_validated": device_validated,
+        "video_inpaint_device_validated": device_validated,
+        "size": size,
+        "frames": delivered,
+        "padded_frames": grid,
+        "requested_frames": requested,
+        "steps": steps,
+        "step_desc": f"{steps}步",
+        "sampler": "euler",
+        "knots": "",
+        "audio_arg": audio_arg,
+        "diff_diffusion": diff_emit,
+        "denoise": denoise_val,
+        "mask": mask_spec,
+        "mask_invert": bool(req.mask_invert),
+        "mask_grow": safe_grow,
+        "mask_feather": safe_feather,
+        "cfg": cfg_val,
+        "shift": shift_val,
+        "crf": crf_val,
+        "pix_fmt": pix,
+        "step_cache": "off",
+        "step_cache_thresh": None,
+        "step_cache_alpha": None,
+        "rocm_video_preset": "",
+        "rocm_lightx_sol": False,
+        "rocm_vae_ck": False,
+        "rocm_lora_wmma": False,
+        "upscaler": "",
+        "upscaler_family": "",
+        "latent_upscaler": "",
+        "latent_upscaler_scale": 1.0,
+        "controlnet": "",
+        "dials": [],
+        "use_window": False,
+        "window_frames": 0,
+        "window_overlap": 0,
+        "vram_budget": vram_budget,
+        "gpu_device": int(doc.get("gpu_device") or 0),
+        "gpu_count": int(doc.get("gpu_count") or 1),
+        "visual_inputs": 0,
+        "reference_videos": 0,
+    }
+    error_conflicts = [c for c in conflicts if c.get("severity") == "error"]
+    blocked = bool(error_conflicts)
+    return {
+        "ok": not blocked,
+        "cmd": [] if blocked else cmd,
+        "cmd_display": "" if blocked else _format_cmd_display(cmd),
+        "effective": eff,
+        "vram_plan": {
+            "level": "err" if error_conflicts else "ok",
+            "summary": summary,
+            "vram_total_gb": float(doc.get("vram_total_gb") or 0.0),
+            "vram_free_gb": float(doc.get("vram_free_gb") or 0.0),
+            "vram_budget": vram_budget,
+            "commit_tight": False,
+            "use_window": False,
+        },
+        "conflicts": conflicts,
+        "model_conflicts": [],
+        "has_errors": bool(error_conflicts),
+        "has_hard_errors": any(c.get("hard") for c in error_conflicts),
+        "has_warnings": any(c.get("severity") == "warn" for c in conflicts),
+    }
+
+
 def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
                         output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
     """Only emit flags implemented by the installed native H3 video engine."""
+    submode = (getattr(req, 'video_submode', 'standard') or 'standard').strip().lower()
+    canvas_p = (getattr(req, 'canvas_path', '') or '').strip()
+    if submode == 'inpaint' or (canvas_p and submode not in ('extend', 'dub')):
+        return _compile_rocm_video_inpaint(req, cfg, doc, output, prompt, negative, preview)
     conflicts = []
     def require(ok, cid, detail):
         if not ok:
@@ -1135,6 +1743,20 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
     scan["rocm_upscale_supported_scales"] = up_scales
     scan["rocm_upscale_ready_scales"] = ready_scales
     scan["ready_for_upscale"] = bool(ready_scales)
+    inpaint_supported = _rocm_video_inpaint_supported(caps, gpu_arch)
+    inpaint_missing: list[str] = []
+    if inpaint_supported:
+        if not text:
+            inpaint_missing.append("text_encoder")
+        if not _rocm_video_dits(scan):
+            inpaint_missing.append("video_dit_int4")
+        if not any(c.get("id") == "video_vae_int8" and c.get("installed") for c in scan.get("catalog", [])):
+            inpaint_missing.append("video_vae_int8")
+    scan["rocm_video_inpaint_supported"] = inpaint_supported
+    scan["rocm_video_inpaint_missing"] = inpaint_missing
+    scan["rocm_video_inpaint_audio_vae_ready"] = any(
+        c.get("id") == "audio_vae_fp32" and c.get("installed") for c in scan.get("catalog", []))
+    scan["rocm_video_inpaint_ready"] = bool(inpaint_supported and not inpaint_missing)
     for mode in ("video", "swap"):
         scan["ready_for_" + mode] = bool(caps.get(mode) and scan.get("ready_for_" + mode))
 

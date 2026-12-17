@@ -210,9 +210,14 @@ def probe_media_file(file_path: Path) -> dict[str, Any]:
         "probed": False,
         "orientation": "unknown",
         "duration": 0.0,
+        "video_duration": 0.0,
         "fps": 24.0,
         "nb_frames": 0,
         "has_audio": False,
+        "audio_channels": 0,
+        "video_start": None,
+        "audio_start": None,
+        "stream_timestamps_checked": False,
         "suggested_aspect": "9:16",
         "suggested_size": VIDEO_SIZE_MAP["0.98"]["9:16"],
     }
@@ -255,9 +260,18 @@ def probe_media_file(file_path: Path) -> dict[str, Any]:
             creationflags=subproc_mod.CREATE_NO_WINDOW if os_mod.name == "nt" else 0,
         )
         data = json.loads(proc.stdout or "{}")
-        for st in data.get("streams", []):
+        streams_list = data.get("streams", [])
+        if isinstance(streams_list, list) and streams_list:
+            res["stream_timestamps_checked"] = True
+        for st in streams_list:
             ctype = st.get("codec_type")
             if ctype == "video" and res["width"] == 0:
+                try:
+                    vst = float(st.get("start_time"))
+                    if vst == vst and abs(vst) != float("inf"):
+                        res["video_start"] = vst
+                except (TypeError, ValueError):
+                    pass
                 vw = int(st.get("width") or 0)
                 vh = int(st.get("height") or 0)
                 try:
@@ -284,13 +298,29 @@ def probe_media_file(file_path: Path) -> dict[str, Any]:
                 res["width"] = vw
                 res["height"] = vh
                 res["rotation"] = rot
+                try:
+                    vdur = float(st.get("duration"))
+                    if vdur > 0 and vdur == vdur and abs(vdur) != float("inf"):
+                        res["video_duration"] = round(vdur, 3)
+                except (TypeError, ValueError):
+                    pass
                 r_fps = st.get("r_frame_rate", "24/1")
                 if "/" in r_fps:
                     num, den = r_fps.split("/", 1)
                     if float(den) > 0:
                         res["fps"] = round(float(num) / float(den), 2)
-            elif ctype == "audio":
+            elif ctype == "audio" and not res["has_audio"]:
                 res["has_audio"] = True
+                try:
+                    res["audio_channels"] = int(st.get("channels") or 0)
+                except (TypeError, ValueError):
+                    res["audio_channels"] = 0
+                try:
+                    ast = float(st.get("start_time"))
+                    if ast == ast and abs(ast) != float("inf"):
+                        res["audio_start"] = ast
+                except (TypeError, ValueError):
+                    pass
         dur = data.get("format", {}).get("duration")
         if dur:
             res["duration"] = round(float(dur), 2)

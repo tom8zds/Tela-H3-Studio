@@ -812,6 +812,27 @@ def _worker_gen_image(
     }
 
 
+def _validate_rocm_inpaint_output(out_path: Path, target_size: str, frames: int, expect_audio: bool) -> dict[str, Any]:
+    if not out_path.is_file() or out_path.stat().st_size <= 0:
+        raise RuntimeError("ROCm 视频局部重绘未生成有效输出文件。")
+    meta = app_attr("probe_media_file", probe_media_file)(out_path)
+    if not meta.get("probed"):
+        raise RuntimeError("无法核对 ROCm 视频局部重绘输出视频（ffprobe 读取失败）。")
+    w, h = int(meta.get("width") or 0), int(meta.get("height") or 0)
+    if f"{w}x{h}" != target_size:
+        raise RuntimeError(f"ROCm 视频局部重绘输出尺寸不符：期望 {target_size}，实际 {w}x{h}。")
+    out_frames = int(meta.get("nb_frames") or 0)
+    if out_frames <= 0 and float(meta.get("duration") or 0.0) > 0:
+        out_frames = int(round(float(meta["duration"]) * 24.0))
+    if out_frames != frames:
+        raise RuntimeError(f"ROCm 视频局部重绘输出帧数不符：期望 {frames} 帧，实际 {out_frames} 帧。")
+    if expect_audio and not meta.get("has_audio"):
+        raise RuntimeError("ROCm 视频局部重绘输出缺少音轨，已拒绝标记完成。")
+    if not expect_audio and meta.get("has_audio"):
+        raise RuntimeError("ROCm 视频局部重绘输出了预期外的音轨，已拒绝标记完成。")
+    return meta
+
+
 def _worker_gen_video(
     req: VideoGenReq,
     cfg: dict[str, Any],
@@ -835,6 +856,7 @@ def _worker_gen_video(
     is_dub = (submode == "dub") or bool(dub_p)
     items = [x.strip() for x in req.ref_items if x.strip()]
     canvas_p = (req.canvas_path or "").strip()
+    is_rocm_inpaint = bool(is_rocm_video and (submode == "inpaint" or (canvas_p and submode not in ("extend", "dub"))))
 
     tasks = app_attr("TASKS", None)
     probe_fn = app_attr("probe_media_file", probe_media_file)
@@ -854,6 +876,10 @@ def _worker_gen_video(
                 raise RuntimeError("外挂音轨不支持 .aac，请换用 .wav / .mp3 / .m4a / .flac / .ogg。")
         else:
             eff_req = eff_req.model_copy(update={"audio_mode": "generate"})
+    elif is_rocm_inpaint:
+        # ROCm video inpaint keeps the native engine contract: auto/forced/none/
+        # generate/canvas are validated by the compiler instead of CUDA fallbacks.
+        pass
     elif submode == "inpaint" and req.audio_mode in ("auto", "forced"):
         if canvas_p and Path(canvas_p).is_file() and probe_fn(Path(canvas_p)).get("has_audio"):
             audio_resolved = canvas_p
@@ -908,8 +934,10 @@ def _worker_gen_video(
     tela_out_path: Path | None = None
     is_staged = False
     inpaint_temp_files: list[Path] = []
+    inpaint_prompt_files: list[Path] = []
+    inpaint_succeeded = False
     inpaint_trim_target = 0
-    ffmpeg_inp = find_fn("ffmpeg") if (not is_dub and submode == "inpaint" and canvas_p and Path(canvas_p).is_file() and _is_video_path(canvas_p)) else ""
+    ffmpeg_inp = find_fn("ffmpeg") if (not is_rocm_video and not is_dub and submode == "inpaint" and canvas_p and Path(canvas_p).is_file() and _is_video_path(canvas_p)) else ""
     rc = -1
     eff: dict[str, Any] = {}
     video_profile: dict[str, Any] = {}
@@ -1011,6 +1039,8 @@ def _worker_gen_video(
         else:
             pfile = write_prompt("vid", prompt)
             prompt_arg = f"@{pfile}"
+            if is_rocm_inpaint:
+                inpaint_prompt_files.append(Path(pfile))
 
         eff_cfg_val = float(req.cfg or 1.0)
         if submode == "shots" and bool(getattr(req, "shots_follow_first", True)) and abs(eff_cfg_val - 1.0) < 1e-6:
@@ -1025,6 +1055,8 @@ def _worker_gen_video(
         if eff_cfg_val > 1.0 and req.prompt_neg.strip():
             neg_file = write_prompt("vid_neg", req.prompt_neg)
             neg_arg = f"@{neg_file}"
+            if is_rocm_inpaint:
+                inpaint_prompt_files.append(Path(neg_file))
 
         tela_out_path, is_staged = _prepare_render_out_path(out_path)
         plan = app_attr("compile_video_plan", compile_video_plan)(
@@ -1071,11 +1103,17 @@ def _worker_gen_video(
             rocm_video_env=rocm_env,
         )
     finally:
-        for sf in (*shot_staged_files, *inpaint_temp_files):
+        for sf in (*shot_staged_files, *inpaint_temp_files, *inpaint_prompt_files):
             try:
                 sf.unlink(missing_ok=True)
             except OSError:
                 pass
+        if is_rocm_inpaint and not inpaint_succeeded and rc != 0:
+            for failed_p in (out_path, out_path.with_suffix(".meta.json")):
+                try:
+                    failed_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if rc != 0 or not out_path.is_file():
         err = tasks.last_tela_error() if tasks is not None else ""
         raise RuntimeError(f"视频生成失败：{err or '请点击上方日志查看详情'}")
@@ -1098,6 +1136,22 @@ def _worker_gen_video(
                         f"已裁去临时补齐的 {raw_f - inpaint_trim_target} 帧尾帧，成片精确对齐底板 {inpaint_trim_target} 帧 ({inpaint_trim_target / 24.0:.2f}s)。"
                     )
 
+    if is_rocm_inpaint:
+        try:
+            _validate_rocm_inpaint_output(
+                out_path,
+                str(eff.get("size") or target_size),
+                int(eff.get("frames") or frames),
+                bool(eff.get("audio_arg") and eff.get("audio_arg") != "none"),
+            )
+        except Exception:
+            for failed_p in (out_path, out_path.with_suffix(".meta.json")):
+                try:
+                    failed_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        inpaint_succeeded = True
     base_out_size = str(eff.get("size") or target_size)
     actual_size = app_attr("_resolve_actual_output_size", _resolve_actual_output_size)(
         out_path,
@@ -1108,9 +1162,9 @@ def _worker_gen_video(
         latent_upscaler_spec=str(eff.get("latent_upscaler") or ""),
         latent_scale=float(eff.get("latent_upscaler_scale") or 2.0),
     )
-    meta_frames = int(eff.get("frames") or frames) if (submode == "inpaint" or is_dub) else frames
-    meta_seconds = frames / 24.0 if is_rocm_video else float(req.seconds)
-    if submode == "inpaint" or is_dub:
+    meta_frames = int(eff.get("frames") or frames) if (submode == "inpaint" or is_dub or is_rocm_inpaint) else frames
+    meta_seconds = (meta_frames / 24.0 if is_rocm_inpaint else frames / 24.0) if is_rocm_video else float(req.seconds)
+    if submode == "inpaint" or is_dub or is_rocm_inpaint:
         final_inp_meta = probe_fn(out_path)
         probed_f = int(final_inp_meta.get("nb_frames") or 0)
         probed_d = float(final_inp_meta.get("duration") or 0.0)
@@ -1137,6 +1191,15 @@ def _worker_gen_video(
                           lora_mode=eff.get('lora_mode', 'none'), lora_strength=eff.get('lora_strength'),
                           rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0),
                           reference_videos=eff.get("reference_videos", 0))
+        if is_rocm_inpaint:
+            meta_extra.update(video_submode="inpaint", delivered_frames=int(eff.get("frames") or 0),
+                              sampling_frames=int(eff.get("padded_frames") or 0),
+                              requested_frames=int(eff.get("requested_frames") or 0),
+                              inpaint_mask=bool(eff.get("mask")), inpaint_mask_invert=bool(eff.get("mask_invert")),
+                              mask_grow=int(eff.get("mask_grow") or 0), mask_feather=int(eff.get("mask_feather") or 0),
+                              denoise=float(eff.get("denoise") or 0.0),
+                              diff_diffusion=str(eff.get("diff_diffusion") or "auto"),
+                              inpaint_device_validated=bool(eff.get("device_validated")))
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
