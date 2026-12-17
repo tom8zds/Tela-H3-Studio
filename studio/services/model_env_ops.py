@@ -1265,6 +1265,7 @@ def _build_mcp_bridge() -> McpBridge:
             "ready_for_relayvsr": bool(scan.get("ready_for_relayvsr")),
             "ready_for_seedvr2_3b": bool(scan.get("ready_for_seedvr2_3b")),
             "ready_for_seedvr2_3b_image": bool(scan.get("ready_for_seedvr2_3b_image")),
+            "ready_for_relayvsr_image": bool(scan.get("ready_for_relayvsr_image")),
             "ready_for_seedvr2_7b": bool(scan.get("ready_for_seedvr2_7b")),
             "has_h3_image_dit": bool(scan.get("has_h3_image_dit")),
             "has_viggle_remake_swap": bool(scan.get("has_viggle_remake_swap")),

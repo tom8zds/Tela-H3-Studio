@@ -1345,6 +1345,13 @@ def get_studio_status() -> dict[str, Any]:
                 scan["ready_for_seedvr2_3b_image"] = False
                 if "hip_device" not in scan.get("rocm_seedvr2_image_missing", []):
                     scan.setdefault("rocm_seedvr2_image_missing", []).append("hip_device")
+            if scan.get("rocm_relayvsr_image_supported"):
+                scan["rocm_relayvsr_image_ready"] = False
+                scan["rocm_relayvsr_image_ready_scales"] = []
+                scan["relayvsr_image_ready"] = False
+                scan["ready_for_relayvsr_image"] = False
+                if "hip_device" not in scan.get("rocm_relayvsr_image_missing", []):
+                    scan.setdefault("rocm_relayvsr_image_missing", []).append("hip_device")
             scan["swap_ready_engines"] = []
             for _st in (scan.get("swap_engine_status") or {}).values():
                 if _st.get("ready"):

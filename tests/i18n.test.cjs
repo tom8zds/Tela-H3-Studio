@@ -2087,7 +2087,7 @@ test('ROCm chained upscale messages translate in en and stay symmetric across zh
     '缺少 RelayVSR 主权重或配套 Flash VAE，未下载前不可用。':
       'RelayVSR main weights or matching Flash VAE are missing; unavailable until downloaded.',
     '已关闭像素超分：潜空间二采与像素超分互斥':
-      'Pixel upscaling disabled: latent upscaling and pixel upscaling are mutually exclusive',
+      'Pixel upscaling disabled: latent upscaling and pixel upscaling are mutually exclusive'
   };
   for(const [zh,translated] of Object.entries(expected)){
     assert.equal(en[zh],translated);
@@ -2099,4 +2099,38 @@ test('ROCm chained upscale messages translate in en and stay symmetric across zh
   }
   assert.equal(f.i18n.text('串联超分'),'chained upscaling');
   assert.equal(f.i18n.text('像素超分与潜空间二采互斥'),'pixel upscaling and latent upscaling are mutually exclusive');
+});
+
+test('ROCm RelayVSR still-image messages translate in en and stay symmetric across zh-CN/zh-TW',async()=>{
+  const f=await fixture('en');
+  const en=JSON.parse(read('studio/static/locales/en.json'));
+  const zhCn=JSON.parse(read('studio/static/locales/zh-CN.json'));
+  const zhTw=JSON.parse(read('studio/static/locales/zh-TW.json'));
+  const expected={
+    '当前 ROCm 引擎仅支持视频输入的超分（未声明 RelayVSR 静态图像超分能力 image/relayvsr_image）；图片超分请更新引擎或改用 SeedVR2 3B / CUDA 版。':
+      'The current ROCm engine only supports video input upscaling (RelayVSR still-image capability image/relayvsr_image is not declared); update the engine or use SeedVR2 3B / CUDA for images.',
+    '当前输入图像格式不支持 RelayVSR 图像超分（仅支持 PNG / JPG / JPEG / WebP）':
+      'The current input image format is not supported by RelayVSR image upscaling (PNG / JPG / JPEG / WebP only)',
+    '缺少 RelayVSR ×2 主权重或 VAE，未下载前不可用。':
+      'RelayVSR ×2 main weights or VAE are missing; unavailable until downloaded.',
+    '缺少 RelayVSR ×4 主权重或 VAE，未下载前不可用。':
+      'RelayVSR ×4 main weights or VAE are missing; unavailable until downloaded.',
+    '预压制 INT8 的 RelayVSR 权重不支持 BF16，请使用 INT8。':
+      'Pre-quantized INT8 RelayVSR weights do not support BF16; use INT8.',
+    'RelayVSR 单帧图像超分不使用视频编码或时序参数':
+      'RelayVSR single-frame image upscaling does not use video encoding or temporal parameters',
+    'ROCm 独立图像超分仅支持 RelayVSR 与 SeedVR2 3B，不支持 7B Sharp':
+      'ROCm standalone image upscaling only supports RelayVSR and SeedVR2 3B, not 7B Sharp',
+    '当前 ROCm 引擎未声明 RelayVSR 独立图像超分能力（video_upscale.models 需包含 relayvsr）；可改用 SeedVR2 3B 或更新引擎。':
+      'The current ROCm engine does not declare standalone RelayVSR image upscaling (video_upscale.models must include relayvsr); switch to SeedVR2 3B or update the engine.'
+  };
+  for(const [zh,translated] of Object.entries(expected)){
+    assert.equal(en[zh],translated);
+    assert.ok(Object.hasOwn(zhCn,zh),zh);
+    assert.ok(Object.hasOwn(zhTw,zh),zh);
+    assert.equal(f.i18n.text(zh),translated,zh);
+    assert.equal(zhCn[zh],zh);
+    assert.notEqual(zhTw[zh],zh);
+  }
+  assert.equal(f.i18n.text('图像超分倍率'),'image upscaling scale');
 });
