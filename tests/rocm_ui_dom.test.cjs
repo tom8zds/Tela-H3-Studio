@@ -3181,4 +3181,369 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+
+  test('ROCm RelayVSR still images follow image=true/relayvsr_image capabilities, modes and readiness', async () => {
+    const relayImageVu = {
+      available: true, target: 'video', models: ['relayvsr', 'seedvr2-3b'],
+      aliases: ['relayvsr', 'relayvsr-x2', 'relayvsr-x4', 'seedvr2', 'seedvr2-3b'],
+      scales: [2, 4], weights: ['int8_convrot', 'bf16'], quant: ['auto', 'int8', 'bf16'],
+      standalone: true, chained: false, image: true,
+      image_supported_models: ['relayvsr', 'seedvr2'],
+      relayvsr_image: true,
+      relayvsr_image_formats: ['png', 'jpg', 'jpeg', 'webp'],
+      relayvsr_image_modes: [2, 4],
+      relayvsr_image_modifiers: ['x2', 'x4', 'quant', 'detail', 'interval', 'vae', 'seed'],
+      relayvsr_image_single_frame: true, relayvsr_image_no_audio: true,
+      relayvsr_image_cli: 'tela render -i face.png --upscaler relayvsr -o face_2x.png',
+      relayvsr_image_device_validated: false,
+      seedvr2: true,
+      seedvr2_models: ['seedvr2-3b'], seedvr2_scales: [2],
+      seedvr2_weights: ['int8_convrot', 'bf16'], seedvr2_quant: ['auto', 'int8', 'bf16'],
+      seedvr2_color_fix: ['lab', 'wavelet', 'adain', 'off'], seedvr2_device_validated: false,
+      seedvr2_image: true,
+      seedvr2_image_formats: ['png', 'jpg', 'jpeg', 'webp'],
+      seedvr2_image_modes: ['x2'],
+      seedvr2_image_modifiers: ['x2', 'vae', 'quant', 'color-fix', 'tile', 'tile-overlap', 'noise', 'seed'],
+      seedvr2_image_single_frame: true, seedvr2_image_no_audio: true,
+      seedvr2_image_cli: 'tela render -i face.png --upscaler seedvr2-3b -o face_2x.png',
+      seedvr2_image_device_validated: false,
+      preserve_fps: true, preserve_audio: true, audio_codec: 'aac', output_format: 'mp4',
+      pix_fmt: ['yuv420p', 'yuv444p'], vram_budget: true, device_validated: false,
+      cli: 'tela render -i VIDEO --upscaler relayvsr -o NEW.mp4',
+    };
+    const relayCkptX2 = {
+      filename: 'relayvsr_x2_lightx2v_int8_convrot.safetensors', family: 'relayvsr',
+      scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true,
+    };
+    const relayCkptX4 = {
+      filename: 'relayvsr_x4_lightx2v_bf16.safetensors', family: 'relayvsr',
+      scale_factor: 4, precision: 'bf16', supports_bf16_optout: true, compatible: true,
+    };
+    const relayVaeX2 = {
+      filename: 'relayvsr_flash_vae_x2_fp32.safetensors', family: 'relayvsr', upscale_factor: 2,
+    };
+    const relayVaeX4 = {
+      filename: 'relayvsr_flash_vae_x4_fp32.safetensors', family: 'relayvsr', upscale_factor: 4,
+    };
+    const seedCkpt = {
+      filename: 'seedvr2_3b_int8_convrot.safetensors', family: 'seedvr2', variant: '3b',
+      scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true,
+    };
+    const seedVae = {
+      filename: 'seedvr2_ema_vae_fp16.safetensors', family: 'seedvr2', upscale_factor: 2,
+    };
+    const status = rocmStatus();
+    status.env.doctor.capabilities.video_upscale = relayImageVu;
+    status.models.available_upscalers = [relayCkptX2, relayCkptX4, seedCkpt];
+    status.models.available_upscaler_vaes = [relayVaeX2, relayVaeX4, seedVae];
+    status.models.rocm_upscale_supported_scales = [2, 4];
+    status.models.rocm_upscale_ready_scales = [2, 4];
+    status.models.rocm_relayvsr_image_supported = true;
+    status.models.rocm_relayvsr_image_ready = true;
+    status.models.ready_for_relayvsr_image = true;
+    status.models.rocm_relayvsr_image_ready_scales = [2, 4];
+    status.models.rocm_seedvr2_supported = true;
+    status.models.rocm_seedvr2_ready = true;
+    status.models.ready_for_seedvr2_3b = true;
+    status.models.rocm_seedvr2_image_supported = true;
+    status.models.rocm_seedvr2_image_ready = true;
+    status.models.ready_for_seedvr2_3b_image = true;
+    const h = await startHarness(status);
+    try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 150))');
+      }
+      await h.eval('loadStatus()');
+      const res = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr';
+        state.upscale.scale = 2;
+        state.upscale.quant = 'int8';
+        state.upscale.detail = 0.75;
+        state.upscale.interval = 10;
+        state.upscale.colorFix = 'lab';
+        state.upscale.batchSize = 5;
+        state.upscale.overlap = 0;
+        state.upscale.tile = 512;
+        state.upscale.tileOverlap = 32;
+        state.upscale.noise = 0.5;
+        setRocmUpscaleControls(false);
+        const engSnap = id => {
+          const el = document.getElementById(id);
+          return {
+            disabled: el.disabled, value: el.value,
+            opts: [...el.options].map(o => ({ v: o.value, d: o.disabled, t: o.title })),
+          };
+        };
+        const controlSnap = id => {
+          const el = document.getElementById(id);
+          return el ? { disabled: el.disabled, title: el.title, value: el.value } : null;
+        };
+        const out = {
+          helpers: {
+            cap: !!rocmVideoUpscaleCapability(),
+            relayImageSupported: rocmUpscaleRelayImageSupported(),
+            relayImageFormats: rocmUpscaleRelayImageFormats(),
+            relayImageModes: rocmUpscaleRelayImageModes(),
+            relayImageReadyScales: rocmUpscaleRelayImageReadyScales(),
+            relayImageReady: rocmUpscaleRelayImageReady(),
+          },
+          x2: {
+            state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant },
+            pEngine: engSnap('puEngine'), bEngine: engSnap('bUpEngine'),
+            pQuant: engSnap('puQuant'),
+            rows: {
+              pRelayHidden: document.getElementById('puRelayOptsRow').classList.contains('hidden'),
+              pSeedHidden: document.getElementById('puSeedOptsRow').classList.contains('hidden'),
+            },
+            videoOnly: {
+              batch: controlSnap('puBatch'), overlap: controlSnap('puOverlap'),
+              crf: controlSnap('puCrf'), pix: controlSnap('puPixFmt'),
+            },
+            payload: buildTaskPayload(true),
+            validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+          },
+        };
+        state.upscale.upscaler = 'relayvsr-x4';
+        state.upscale.scale = 4;
+        state.upscale.quant = 'bf16';
+        setRocmUpscaleControls(false);
+        out.x4 = {
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant },
+          payload: buildTaskPayload(true),
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+          bf16Disabled: [...document.getElementById('puQuant').options].find(o => o.value === 'bf16').disabled,
+        };
+        state.upscale.inputPath = '/mock/face.bmp';
+        state.upscale.inputName = 'face.bmp';
+        state.upscale.upscaler = 'relayvsr-x4';
+        state.upscale.scale = 4;
+        setRocmUpscaleControls(false);
+        out.bmp = {
+          coerced: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          pEngine: engSnap('puEngine'),
+          validateCoerced: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+        state.upscale.upscaler = 'relayvsr-x4';
+        out.bmp.validateRelay = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'seedvr2-7b';
+        out.validate7b = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.upscaler = 'relayvsr';
+        state.upscale.scale = 2;
+        setRocmUpscaleControls(false);
+        out.validateRelay = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        return out;
+      })()`);
+      assert.deepEqual(res.helpers, {
+        cap: true, relayImageSupported: true,
+        relayImageFormats: ['png', 'jpg', 'jpeg', 'webp'],
+        relayImageModes: [2, 4], relayImageReadyScales: [2, 4], relayImageReady: true,
+      });
+      assert.deepEqual(res.x2.state, { upscaler: 'relayvsr', scale: 2, quant: 'int8' });
+      const pOpts = Object.fromEntries(res.x2.pEngine.opts.map(o => [o.v, o]));
+      assert.equal(pOpts.relayvsr.d, false);
+      assert.equal(pOpts['relayvsr-x4'].d, false);
+      assert.equal(pOpts['seedvr2-3b'].d, false);
+      assert.equal(pOpts['seedvr2-7b'].d, true);
+      assert.match(pOpts['seedvr2-7b'].t, /7B Sharp/);
+      assert.equal(res.x2.pEngine.value, 'relayvsr');
+      assert.equal(res.x2.pQuant.opts.find(o => o.v === 'bf16').d, true);
+      assert.match(res.x2.pQuant.opts.find(o => o.v === 'bf16').t, /当前超分权重不支持 BF16/);
+      assert.deepEqual(res.x2.rows, { pRelayHidden: false, pSeedHidden: true });
+      for (const key of ['batch', 'overlap', 'crf', 'pix']) {
+        assert.equal(res.x2.videoOnly[key].disabled, true, key);
+        assert.match(res.x2.videoOnly[key].title, /RelayVSR 单帧图像超分不使用视频编码或时序参数/, key);
+      }
+      assert.equal(res.x2.payload.upscaler, 'relayvsr');
+      assert.equal(res.x2.payload.scale, 2);
+      assert.equal(res.x2.payload.detail, 0.75);
+      assert.equal(res.x2.payload.interval, 10);
+      assert.equal(res.x2.payload.quant, 'int8');
+      assert.equal(res.x2.payload.color_fix, 'lab');
+      assert.equal(res.x2.payload.batch_size, 0);
+      assert.equal(res.x2.payload.overlap, 2);
+      assert.equal(res.x2.payload.tile, 0);
+      assert.equal(res.x2.payload.tile_overlap, 64);
+      assert.equal(res.x2.payload.noise, 1.0);
+      assert.equal(res.x2.payload.crf, 16);
+      assert.equal(res.x2.payload.pix_fmt, 'yuv420p');
+      assert.equal(res.x2.validate, '');
+      assert.deepEqual(res.x4.state, { upscaler: 'relayvsr-x4', scale: 4, quant: 'bf16' });
+      assert.equal(res.x4.bf16Disabled, false);
+      assert.equal(res.x4.payload.upscaler, 'relayvsr-x4');
+      assert.equal(res.x4.payload.scale, 4);
+      assert.equal(res.x4.payload.quant, 'bf16');
+      assert.equal(res.x4.payload.detail, 0.75);
+      assert.equal(res.x4.payload.interval, 10);
+      assert.equal(res.x4.validate, '');
+      assert.deepEqual(res.bmp.coerced, { upscaler: 'relayvsr', scale: 2 });
+      const bmpOpts = Object.fromEntries(res.bmp.pEngine.opts.map(o => [o.v, o]));
+      assert.equal(bmpOpts.relayvsr.d, true);
+      assert.match(bmpOpts.relayvsr.t, /图像格式不支持 RelayVSR 图像超分/);
+      assert.equal(bmpOpts['seedvr2-3b'].d, true);
+      assert.match(bmpOpts['seedvr2-3b'].t, /图像格式不支持/);
+      assert.match(res.bmp.validateCoerced, /不支持该图像格式/);
+      assert.match(res.bmp.validateRelay, /RelayVSR 图像超分仅支持/);
+      assert.match(res.validate7b, /仅支持 SeedVR2 3B/);
+      assert.equal(res.validateRelay, '');
+
+      // x4 weight + VAE missing: x4 is disabled with readable title and rejects validation.
+      status.models.available_upscalers = [relayCkptX2, seedCkpt];
+      status.models.available_upscaler_vaes = [relayVaeX2, seedVae];
+      await h.eval('loadStatus()');
+      const noX4 = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr-x4';
+        state.upscale.scale = 4;
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'relayvsr-x4');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale };
+        state.upscale.upscaler = 'relayvsr-x4';
+        return {
+          readyScales: rocmUpscaleRelayImageReadyScales(),
+          optDisabled: opt.disabled, optTitle: opt.title, coerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.deepEqual(noX4.readyScales, [2]);
+      assert.equal(noX4.optDisabled, true);
+      assert.match(noX4.optTitle, /缺少 RelayVSR ×4 主权重或 VAE/);
+      assert.deepEqual(noX4.coerced, { upscaler: 'relayvsr', scale: 2 });
+      assert.match(noX4.validate, /缺少 RelayVSR ×4 主权重或 VAE/);
+
+      // x2 VAE missing: relay x2 disabled with readable title; x4/seed can still be chosen.
+      status.models.available_upscalers = [relayCkptX2, relayCkptX4, seedCkpt];
+      status.models.available_upscaler_vaes = [relayVaeX4, seedVae];
+      await h.eval('loadStatus()');
+      const noX2Vae = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr';
+        state.upscale.scale = 2;
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'relayvsr');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale };
+        state.upscale.upscaler = 'relayvsr';
+        return {
+          readyScales: rocmUpscaleRelayImageReadyScales(),
+          optDisabled: opt.disabled, optTitle: opt.title, coerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.deepEqual(noX2Vae.readyScales, [4]);
+      assert.equal(noX2Vae.optDisabled, true);
+      assert.match(noX2Vae.optTitle, /缺少 RelayVSR ×2 主权重或 VAE/);
+      assert.equal(noX2Vae.coerced.upscaler, 'relayvsr-x4');
+      assert.equal(noX2Vae.coerced.scale, 4);
+      assert.match(noX2Vae.validate, /缺少 RelayVSR ×2 主权重或 VAE/);
+
+      // Capability declares x2 only: x4 option disables and validation rejects readably.
+      status.models.available_upscalers = [relayCkptX2, relayCkptX4, seedCkpt];
+      status.models.available_upscaler_vaes = [relayVaeX2, relayVaeX4, seedVae];
+      status.env.doctor.capabilities.video_upscale = { ...relayImageVu, relayvsr_image_modes: [2] };
+      await h.eval('loadStatus()');
+      const x2OnlyMode = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr-x4';
+        state.upscale.scale = 4;
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'relayvsr-x4');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale };
+        state.upscale.upscaler = 'relayvsr-x4';
+        return {
+          modes: rocmUpscaleRelayImageModes(),
+          optDisabled: opt.disabled, optTitle: opt.title, coerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.deepEqual(x2OnlyMode.modes, [2]);
+      assert.equal(x2OnlyMode.optDisabled, true);
+      assert.match(x2OnlyMode.optTitle, /未声明 RelayVSR ×4 图像超分倍率/);
+      assert.deepEqual(x2OnlyMode.coerced, { upscaler: 'relayvsr', scale: 2 });
+      assert.match(x2OnlyMode.validate, /未声明 RelayVSR ×4 图像超分倍率/);
+
+      // Old engine (image=false, no relayvsr_image): RelayVSR image stays disabled/rejected.
+      const oldVu = {
+        ...relayImageVu, image: false, seedvr2: false,
+      };
+      delete oldVu.image_supported_models;
+      delete oldVu.relayvsr_image;
+      delete oldVu.relayvsr_image_formats;
+      delete oldVu.relayvsr_image_modes;
+      delete oldVu.relayvsr_image_modifiers;
+      delete oldVu.seedvr2_image;
+      status.env.doctor.capabilities.video_upscale = oldVu;
+      status.models.available_upscalers = [relayCkptX2];
+      status.models.available_upscaler_vaes = [relayVaeX2];
+      await h.eval('loadStatus()');
+      const legacy = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr';
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'relayvsr');
+        return {
+          supported: rocmUpscaleRelayImageSupported(),
+          optDisabled: opt.disabled, optTitle: opt.title,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.equal(legacy.supported, false);
+      assert.equal(legacy.optDisabled, true);
+      assert.match(legacy.optTitle, /relayvsr_image/);
+      assert.match(legacy.validate, /仅支持视频输入/);
+
+      // Restoring the new engine keeps RelayVSR video x2/x4 behavior intact.
+      status.env.doctor.capabilities.video_upscale = relayImageVu;
+      status.models.available_upscalers = [relayCkptX2, relayCkptX4, seedCkpt];
+      status.models.available_upscaler_vaes = [relayVaeX2, relayVaeX4, seedVae];
+      await h.eval('loadStatus()');
+      const video = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        state.upscale.inputName = 'clip with space.mp4';
+        state.upscale.inputMediaType = 'video';
+        state.upscale.upscaler = 'relayvsr-x4';
+        state.upscale.scale = 4;
+        setRocmUpscaleControls(false);
+        return {
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          opts: [...document.getElementById('puEngine').options].map(o => ({ v: o.value, d: o.disabled })),
+          payload: buildTaskPayload(true),
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.deepEqual(video.state, { upscaler: 'relayvsr-x4', scale: 4 });
+      assert.equal(video.opts.find(o => o.v === 'relayvsr-x4').d, false);
+      assert.equal(video.opts.find(o => o.v === 'seedvr2-3b').d, false);
+      assert.equal(video.payload.upscaler, 'relayvsr-x4');
+      assert.equal(video.payload.scale, 4);
+      assert.equal(video.validate, '');
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }
