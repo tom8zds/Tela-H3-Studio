@@ -805,7 +805,12 @@ export function updateImgEngineBadge() {
     const el = document.getElementById(id);
     if (!el) continue;
     el.disabled = id.endsWith('Facefix') ? rocm : native;
-    if (rocm && id.endsWith('Facefix')) el.checked = false;
+    if (rocm && id.endsWith('Facefix')) {
+      el.checked = false;
+      el.title = '当前 ROCm 引擎仅视频局部重绘支持 FaceFix，图像局部重绘不支持。';
+    } else if (id.endsWith('Facefix')) {
+      el.removeAttribute?.('title');
+    }
     if (native && id.endsWith('ColorMatch')) el.value = 'off';
     if (!native && id.endsWith('ColorMatch')) el.value = state.image.colorMatch || 'off';
   }

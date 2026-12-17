@@ -1977,6 +1977,40 @@ test('video inpaint copy has English and Traditional Chinese entries', async () 
   assert.equal(f.i18n.text(keys[2]), en[keys[2]]);
 });
 
+test('video inpaint FaceFix copy has English and Traditional Chinese entries', async () => {
+  const load = locale => JSON.parse(read('studio/static/locales/' + locale + '.json'));
+  const en = load('en'), cn = load('zh-CN'), tw = load('zh-TW');
+  assert.deepEqual(Object.keys(tw).sort(), Object.keys(cn).sort());
+  const expected = {
+    '当前 ROCm 引擎未声明视频局部重绘 FaceFix 能力（video_inpaint_facefix），请更新 gfx1100 引擎。':
+      'The ROCm engine does not advertise video inpaint FaceFix capability (video_inpaint_facefix); update the gfx1100 engine.',
+    '当前 ROCm 设备不是 gfx1100，视频局部重绘 FaceFix 不可用；其他工作流不受影响。':
+      'The current ROCm device is not gfx1100; video inpaint FaceFix is unavailable. Other workflows are unaffected.',
+    'FaceFix 局部精修仅在视频局部重绘子模式可用。':
+      'FaceFix is only available in the video inpaint submode.',
+    'FaceFix 局部精修尚未在真实 gfx1100 设备上实机验证。':
+      'FaceFix has not yet been device-validated on a real gfx1100.',
+    'FaceFix 局部精修不可用。': 'FaceFix is unavailable.',
+    '当前 ROCm 引擎仅视频局部重绘支持 FaceFix，图像局部重绘不支持。':
+      'The current ROCm engine supports FaceFix only for video inpaint; image inpaint does not support it.',
+    '当前 ROCm 引擎未声明视频局部重绘 FaceFix 能力（video_inpaint_facefix），请更新 gfx1100 引擎或关闭局部精修。':
+      'The ROCm engine does not advertise video inpaint FaceFix capability (video_inpaint_facefix); update the gfx1100 engine or disable FaceFix.',
+    '启用 FaceFix 局部精修必须上传显式黑白遮罩 (--mask)，不支持空遮罩或 --mask off/none。':
+      'FaceFix requires an explicit B&W mask (--mask); empty masks and --mask off/none are not supported.',
+    'ROCm 视频局部重绘 FaceFix 不支持显式 megapixels（引擎固定按 0.26MP 最小重绘网格渲染），请移除该参数。':
+      'ROCm video inpaint FaceFix does not support explicit megapixels (the engine uses a fixed 0.26 MP minimum render grid); remove this parameter.',
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    assert.equal(en[key], value, key);
+    assert.equal(cn[key], key, key);
+    assert.equal(typeof tw[key], 'string', key);
+    assert.ok(tw[key] && tw[key] !== key, key);
+  }
+  const f = await fixture('en');
+  assert.equal(f.i18n.text('FaceFix 局部精修仅在视频局部重绘子模式可用。'),
+    expected['FaceFix 局部精修仅在视频局部重绘子模式可用。']);
+});
+
 test('ROCm lossless dub messages translate in en and stay symmetric across zh-CN/zh-TW',async()=>{
   const f=await fixture('en');
   const en=JSON.parse(read('studio/static/locales/en.json'));

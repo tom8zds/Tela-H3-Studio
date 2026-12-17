@@ -656,6 +656,21 @@ export function rocmVideoInpaintReason() {
   if (caps?.video_inpaint !== true) return '当前 ROCm 引擎未声明视频局部重绘能力（video_inpaint），请更新 gfx1100 引擎。';
   return '';
 }
+export function rocmVideoInpaintFacefix() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  return rocmVideoInpaint() && caps?.video_inpaint_facefix === true;
+}
+export function rocmVideoInpaintFacefixReason() {
+  if (!rocmImageEngine()) return '';
+  if (!rocmGfx11()) return '当前 ROCm 设备不是 gfx1100，视频局部重绘 FaceFix 不可用；其他工作流不受影响。';
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  if (caps?.video_inpaint !== true) return '当前 ROCm 引擎未声明视频局部重绘能力（video_inpaint），请更新 gfx1100 引擎。';
+  if (caps?.video_inpaint_facefix !== true) return '当前 ROCm 引擎未声明视频局部重绘 FaceFix 能力（video_inpaint_facefix），请更新 gfx1100 引擎。';
+  return '';
+}
+export function rocmVideoInpaintFacefixValidated() {
+  return _rocmAppStatus()?.env?.doctor?.capabilities?.video_inpaint_facefix_device_validated === true;
+}
 export function rocmVideoHint(sub) {
   if (sub === 'inpaint') {
     if (rocmImageEngine() && !rocmVideoInpaint()) return rocmVideoInpaintReason();
@@ -879,6 +894,8 @@ export function syncRocmVideoInpaintGate() {
   const sub = state.video.submode || 'standard';
   const isInp = rocm && sub === 'inpaint';
   const inpaintBlocked = rocm && !supported;
+  const facefixAllowed = isInp && supported && rocmVideoInpaintFacefix();
+  const facefixReason = rocmVideoInpaintFacefixReason();
   const inpaintBtns = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bVidSubSeg .seg-item[data-val="inpaint"],#pVidSubSeg .seg-item[data-val="inpaint"]')] : [];
   for (const btn of inpaintBtns) {
@@ -888,9 +905,10 @@ export function syncRocmVideoInpaintGate() {
   }
   if (isInp) {
     if (state.video.diffDiffusion !== 'off') state.video.diffDiffusion = 'off';
-    state.video.facefix = false;
+    if (!facefixAllowed) state.video.facefix = false;
     if (!['generate', 'forced', 'none', 'auto', 'canvas'].includes(state.video.audioMode)) state.video.audioMode = 'generate';
   }
+  if (rocm && !facefixAllowed) state.video.facefix = false;
   const sound = !!caps.video_audio;
   const audioAllowed = new Set(isInp && supported ? ['generate', 'forced', 'none', 'auto', 'canvas'] : ['generate', 'none']);
   for (const id of ['bVidAudio', 'pVidAudio']) {
@@ -916,11 +934,17 @@ export function syncRocmVideoInpaintGate() {
     const cb = document.getElementById(prefix + 'Facefix');
     if (!cb) continue;
     if (rocm) {
-      cb.checked = false;
-      cb.disabled = true;
-      if (cb.dataset) cb.dataset.rocmDisabled = '1';
-      cb.title = inpaintBlocked ? reason : 'ROCm 视频局部重绘不支持 FaceFix，请关闭局部精修。';
-    } else if (cb.dataset?.rocmDisabled) {
+      cb.disabled = !facefixAllowed;
+      cb.checked = facefixAllowed ? !!state.video.facefix : false;
+      if (cb.dataset) cb.dataset.rocmDisabled = facefixAllowed ? '' : '1';
+      if (facefixAllowed) {
+        cb.title = rocmVideoInpaintFacefixValidated() ? '' : 'FaceFix 局部精修尚未在真实 gfx1100 设备上实机验证。';
+      } else {
+        cb.title = inpaintBlocked ? reason
+          : (sub !== 'inpaint' ? 'FaceFix 局部精修仅在视频局部重绘子模式可用。'
+            : (facefixReason || 'FaceFix 局部精修不可用。'));
+      }
+    } else if (cb.disabled && cb.dataset?.rocmDisabled) {
       cb.disabled = false;
       delete cb.dataset.rocmDisabled;
       cb.removeAttribute?.('title');
@@ -1840,6 +1864,9 @@ Object.assign(globalThis, {
   rocmT2V,
   rocmVideoInpaint,
   rocmVideoInpaintReason,
+  rocmVideoInpaintFacefix,
+  rocmVideoInpaintFacefixReason,
+  rocmVideoInpaintFacefixValidated,
   syncRocmVideoInpaintGate,
   rocmVideoGuide,
   rocmVideoExtendCapability,
