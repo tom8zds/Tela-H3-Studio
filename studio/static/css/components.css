@@ -822,6 +822,9 @@ html[data-theme="dark"] .dep-link { color: #60A5FA; }
 .rocm-t2v #pv-1 div:has(> div > #pvLora), .rocm-t2v #pv-3 div.g2:has(#pvWinMode),
 .rocm-t2v #pv-4 div.g3:has(#pvSpark), .rocm-t2v #pv-4 div:has(> #pvStepCache),
 .rocm-t2v #pv-4 div:has(> #pvExtra) { display: none !important; }
+/* ROCm latent upscaler section stays visible only when capabilities.latent_upscaler is declared. */
+.rocm-t2v.rocm-latent-upscaler #pv-5 { display: block !important; }
+.rocm-t2v.rocm-latent-upscaler #b-video div:has(> #bVidLatentUpscaler) { display: block !important; }
 .rocm-swap #bSwapRefmodWrap,
 .rocm-swap #pSwapRefmodWrap, .rocm-swap #psCliExtraWrap,
 .rocm-swap #psMaskWrap, .rocm-swap #psLoraWrap, .rocm-swap #bSwapLoraWrap,

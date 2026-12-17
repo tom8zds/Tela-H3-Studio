@@ -22,6 +22,11 @@ import {
   rocmAcceleration,
   rocmCache,
   rocmPika,
+  rocmVideoLatentUpscaler,
+  rocmVideoLatentUpscalerModes,
+  rocmVideoLatentUpscalerForSubmode,
+  rocmVideoLatentUpscalerReason,
+  syncRocmVideoLatentUpscalerGate,
 } from '../core/store-schema.js';
 import {
   esc,
@@ -577,6 +582,7 @@ export function populateModelSelectors() {
   _refreshChainedUpscaleUi('video');
   _refreshChainedUpscaleUi('swap');
   updateImgEngineBadge();
+  syncRocmVideoLatentUpscalerGate();
   invokeAction('syncBeginnerRecipeSelect');
   invokeAction('schedulePreview');
 }
@@ -897,7 +903,13 @@ export function mountStage() {
 
 export function renderProRail() {
   const rails = {
-    video: rocmT2V() ? [['01', '主模型', 'FL2VA / Ref2VA', 'pv-1'], ['02', '提示词', '32 kHz · AAC', 'pv-2'], ['03', '画幅', '24 fps', 'pv-3'], ['04', '采样', 'Euler · CFG', 'pv-4']] : [
+    video: rocmT2V() ? [
+      ['01', '主模型', 'FL2VA / Ref2VA', 'pv-1'],
+      ['02', '提示词', '32 kHz · AAC', 'pv-2'],
+      ['03', '画幅', '24 fps', 'pv-3'],
+      ['04', '采样', 'Euler · CFG', 'pv-4'],
+      ...(rocmVideoLatentUpscaler() ? [['05', '潜空间二采', '3D-Conv · LMS · SelfLift', 'pv-5']] : [])
+    ] : [
       ['01', '流派与底座', '配方 · DiT · LoRA', 'pv-1'],
       ['02', '素材与剧本', '参考 · AI写词 · 音轨', 'pv-2'],
       ['03', '画布与滑窗', '官方像素 · 长视频', 'pv-3'],
@@ -930,6 +942,7 @@ export function renderProRail() {
     </button>`).join('');
   syncRailFromDom();
   updateStepSummaries();
+  syncRocmVideoLatentUpscalerGate();
   syncLayoutStickyOffsets();
 }
 
@@ -1324,6 +1337,13 @@ export function _refreshChainedUpscaleUi(kind) {
 export function setLatentUpscaleEnabled(kind, enabled) {
   const st = state[kind];
   if (!st) return;
+  if (enabled && kind === 'video' && rocmImageEngine() && !rocmVideoLatentUpscalerForSubmode()) {
+    const reason = rocmVideoLatentUpscalerReason() || '当前 ROCm 视频子模式不支持潜空间二采';
+    const i18n = _spGetI18n();
+    toast(i18n && typeof i18n.text === 'function' ? i18n.text(reason) : reason);
+    syncLatentUpscale(kind, 'latentUpscaler', 'off');
+    return;
+  }
   if (enabled) {
     let nextLu = (st.latentUpscaler && st.latentUpscaler !== 'off') ? st.latentUpscaler : st.lastLatentUpscaler;
     if (!nextLu || nextLu === 'off') {
@@ -1369,7 +1389,14 @@ export function syncLatentUpscale(kind, field, val) {
       if ([...(bEl.options || [])].some(o => o.value === bVal)) bEl.value = bVal;
     }
   } else if (field === 'mode') {
-    st.latentUpscalerMode = String(val || 'split');
+    let nextMode = String(val || 'split');
+    if (kind === 'video' && rocmImageEngine()) {
+      const modes = rocmVideoLatentUpscalerModes();
+      if (modes.length && !modes.includes(nextMode)) nextMode = modes.includes('split') ? 'split' : modes[0];
+      const modeEl = document.getElementById(px + 'LuMode');
+      if (modeEl && modeEl.value !== nextMode) modeEl.value = nextMode;
+    }
+    st.latentUpscalerMode = nextMode;
   } else if (field === 's1' || field === 's2') {
     const s = String(val ?? '').trim();
     st[field === 's1' ? 'latentUpscalerS1' : 'latentUpscalerS2'] = s ? Math.max(0, Math.round(numOr(s, 0))) : 0;
@@ -1396,6 +1423,7 @@ export function syncLatentUpscale(kind, field, val) {
   document.getElementById(px + 'LuSizeRow')?.classList?.toggle('hidden', scaleSelEl?.value !== 'custom' && !st.latentUpscalerSize);
   _refreshRefineStepsHint(kind);
   _refreshChainedUpscaleUi(kind);
+  if (kind === 'video') syncRocmVideoLatentUpscalerGate();
   invokeAction('schedulePreview');
 }
 

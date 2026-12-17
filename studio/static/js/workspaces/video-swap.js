@@ -8,6 +8,7 @@ import {
   swapExtraRefLimit, setRocmSwapModeClass, syncRocmAcceleration,
   selectRocmAcceleration, tuneRocmAcceleration, syncSwapAttn, rocmAcceleration, rocmPika,
   updateSwapPinsHint, setSwapCharType, updateSwapCustomPreview, resetSwapCustomPrompt,
+  syncRocmVideoLatentUpscalerGate,
 } from '../core/store-schema.js';
 export { updateSwapPinsHint, setSwapCharType, updateSwapCustomPreview, resetSwapCustomPrompt };
 import { esc, numOr, toast, setFieldHint, registerActions, invokeAction, secToFrames, getActiveCanvasSize, refreshResolutionLabels, _refreshCustomSizeUi, buildThumbUrl } from '../core/binding-actions.js';
@@ -512,6 +513,7 @@ export function setVidSubmode(sub) {
   _vsToggleIds(['bVidPromptCard', 'pVidPromptWrap'], sub === 'shots');
   updateVidRefmodVisibility();
   if (typeof globalThis.syncRocmVideoInpaintGate === 'function') globalThis.syncRocmVideoInpaintGate();
+  syncRocmVideoLatentUpscalerGate();
   if (sub === 'shots') setShotsMode(state.video.shotsMode || 'frames', { silent: true });
   if (!expertOverride) {
     const wantRefCkpt = sub === 'multiref' || sub === 'inpaint' || (sub === 'shots' && state.video.shotsMode === 'refmod');

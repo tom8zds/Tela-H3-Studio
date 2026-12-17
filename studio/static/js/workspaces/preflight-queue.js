@@ -7,6 +7,7 @@ import {
   state, DEFAULT_STEP, SchemaMigrator, saveWorkspacePrefs,
   rocmImageEngine, rocmCanvas, rocmSamplingParams, rocmVideoInpaint, rocmVideoInpaintReason,
   rocmVideoExtendCapability, rocmVideoExtendReason, rocmVideoDub,
+  rocmVideoLatentUpscalerModes, rocmVideoLatentUpscalerForSubmode, rocmVideoLatentUpscalerSetupError,
   setRocmVideoControls, setRocmSwapControls, ensureRocmDom,
 } from '../core/store-schema.js';
 import {
@@ -622,6 +623,21 @@ function _pqBuildUpscalePayload() {
 function _pqBuildVideoPayload(forSubmit = false) {
   const isPro = mode === 'pro';
   const vsub = state.video.submode || 'standard';
+  const latentFields = _pqSharedLatentUpscaleFields(state.video);
+  if (rocmImageEngine()) {
+    if (!rocmVideoLatentUpscalerForSubmode()) {
+      Object.assign(latentFields, {
+        latent_upscaler: 'off', latent_upscaler_mode: 'split',
+        latent_upscaler_s1: 0, latent_upscaler_s2: 0, latent_upscaler_split_sigma: null,
+        latent_upscaler_denoise: 0.45, latent_upscaler_scale: 2, latent_upscaler_size: '',
+      });
+    } else {
+      const luModes = rocmVideoLatentUpscalerModes();
+      if (luModes.length && !luModes.includes(latentFields.latent_upscaler_mode)) {
+        latentFields.latent_upscaler_mode = luModes.includes('split') ? 'split' : luModes[0];
+      }
+    }
+  }
   const isShotsRefmod = vsub === 'shots' && state.video.shotsMode === 'refmod';
   const isShotsFrames = vsub === 'shots' && !isShotsRefmod;
   const carrySampling = isPro || !!activeRecipeId || state.video.proCustomized;
@@ -730,7 +746,7 @@ function _pqBuildVideoPayload(forSubmit = false) {
     batch_count: Number(state.video.batchCount) || 1,
     batch_seed_mode: state.video.batchSeedMode || 'random',
     ..._pqSharedUpscaleFields(state.video),
-    ..._pqSharedLatentUpscaleFields(state.video),
+    ...latentFields,
     controlnet: isPro ? (state.video.controlnet || 'off') : 'off',
     control_media: isPro ? (state.video.controlMedia || '') : '',
     controlnet_strength: numOr(state.video.controlStrength, 1.0),
@@ -825,6 +841,10 @@ function _pqValidateUpscale() {
 
 function _pqValidateVideo() {
   const vsub = state.video.submode || 'standard';
+  if (rocmImageEngine() && ['standard', 'fl2va', 'multiref'].includes(vsub)) {
+    const luErr = rocmVideoLatentUpscalerSetupError(state.video.latentUpscaler, state.video.latentUpscalerMode);
+    if (luErr) return luErr;
+  }
   if (rocmImageEngine() && vsub === 'extend') {
     if (!rocmVideoExtendCapability()) return rocmVideoExtendReason();
     if (state.video.extendSoft) return '当前 ROCm 引擎拒绝 :soft 软引导；请关闭软引导。';

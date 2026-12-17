@@ -389,6 +389,107 @@ export function rocmVideoDub() {
 export function rocmVideoDubValidated() {
   return _rocmAppStatus()?.env?.doctor?.capabilities?.video_dub_device_validated === true;
 }
+export const ROCM_LATENT_UPSCALER_MODES = ['split', 'refine', 'upscale_only'];
+export function rocmVideoLatentUpscaler() {
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  return rocmT2V() && caps?.latent_upscaler === true;
+}
+export function rocmVideoLatentUpscalerModes() {
+  if (!rocmVideoLatentUpscaler()) return [];
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  const declared = Array.isArray(caps?.latent_upscaler_modes) ? caps.latent_upscaler_modes : null;
+  if (!declared) return [...ROCM_LATENT_UPSCALER_MODES];
+  return ROCM_LATENT_UPSCALER_MODES.filter(m => declared.includes(m));
+}
+export function rocmVideoLatentUpscalerValidated() {
+  return _rocmAppStatus()?.env?.doctor?.capabilities?.latent_upscaler_device_validated === true;
+}
+export function rocmVideoLatentUpscalerForSubmode() {
+  const sub = String(state.video?.submode || 'standard').trim().toLowerCase();
+  return rocmVideoLatentUpscaler() && rocmVideoLatentUpscalerModes().length > 0
+    && ['standard', 'fl2va', 'multiref'].includes(sub);
+}
+export function rocmVideoLatentUpscalerReason() {
+  if (!rocmImageEngine()) return '';
+  if (!rocmT2V()) return '当前 ROCm 引擎不支持标准视频生成，潜空间二采不可用。';
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  if (caps?.latent_upscaler !== true) return '当前 ROCm 引擎未声明潜空间二采能力（capabilities.latent_upscaler），请更新引擎。';
+  if (!rocmVideoLatentUpscalerModes().length) return '当前 ROCm 引擎未声明可用的潜空间二采模式（latent_upscaler_modes）。';
+  return '';
+}
+export function rocmLatentUpscalerResolved(selVal) {
+  const raw = String(selVal || 'off').trim();
+  const low = raw.toLowerCase();
+  if (!raw || low === 'off' || low === 'none') return { active: false, hit: null };
+  const lus = _rocmAppStatus()?.models?.available_latent_upscalers || [];
+  let hit = lus.find(u => {
+    const fn = String(u.filename || '').toLowerCase();
+    const abs = String(u.abs_path || '').toLowerCase();
+    return low === fn || low === fn.split('/').pop() || low === abs;
+  });
+  if (!hit && (low === 'lms_v01' || low === 'lms-v01' || low === 'lms')) {
+    hit = lus.find(u => String(u.variant || '').toLowerCase() === 'lms_v01' || String(u.filename || '').toLowerCase().includes('lms'));
+  } else if (!hit && (low === '3d_conv_v1' || low === '3dconv_v1' || low === '3d-conv-v1')) {
+    hit = lus.find(u => String(u.variant || '').toLowerCase() === '3d_conv_v1' || !String(u.filename || '').toLowerCase().includes('lms'));
+  } else if (!hit && (low === 'auto' || low === 'default' || low === '3dconv' || low === '3d-conv')) {
+    hit = lus.find(u => String(u.variant || '').toLowerCase() === '3d_conv_v1') || lus[0] || null;
+  }
+  return { active: true, hit: hit || null };
+}
+export function rocmVideoLatentUpscalerSetupError(selVal, modeVal) {
+  if (!rocmImageEngine()) return '';
+  const raw = String(selVal || 'off').trim();
+  if (!raw || ['off', 'none'].includes(raw.toLowerCase())) return '';
+  if (!rocmT2V()) return '当前 ROCm 引擎不支持标准视频生成，潜空间二采不可用。';
+  const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
+  if (caps?.latent_upscaler !== true) return '当前 ROCm 引擎未声明潜空间二采能力（capabilities.latent_upscaler），请更新引擎。';
+  const modes = rocmVideoLatentUpscalerModes();
+  const mode = String(modeVal || 'split').trim().toLowerCase() || 'split';
+  if (!modes.length) return '当前 ROCm 引擎未声明可用的潜空间二采模式（latent_upscaler_modes）。';
+  if (!modes.includes(mode)) return '当前 ROCm 引擎不支持潜空间二采模式 ' + mode + '；可用：' + modes.join('、') + '。';
+  const hit = rocmLatentUpscalerResolved(raw).hit;
+  if (!hit) {
+    if (String(raw).toLowerCase().includes('lms')) return '未检测到 H3 LMS v0.1 锐度潜空间二采模型，请在「模型管家」下载对应权重（models/latent_upscale_models/）。';
+    if (['3d_conv_v1', '3dconv_v1', '3d-conv-v1', 'auto', 'default'].includes(String(raw).toLowerCase())) {
+      return '未检测到 H3 3D-Conv v1 潜空间二采模型，请在「模型管家」下载对应权重（models/latent_upscale_models/）。';
+    }
+    return '未检测到 H3 3D-Conv Latent Upscaler 模型，请在「模型管家」下载对应权重（models/latent_upscale_models/）。';
+  }
+  if (rocmPika(rocmAcceleration.mode)) return '潜空间二采不支持 Pika Flex 的 LCM 采样路线，请切换到 Euler 采样或关闭潜空间二采。';
+  if (rocmCache(rocmAcceleration.mode)) return '潜空间二采要求步间缓存关闭（--step-cache off），请关闭 TeaCache/Taylor 或关闭潜空间二采。';
+  return '';
+}
+export function syncRocmVideoLatentUpscalerGate() {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const active = rocmImageEngine();
+  const allowed = active && rocmVideoLatentUpscalerForSubmode();
+  document.documentElement?.classList?.toggle('rocm-latent-upscaler', !!allowed);
+  const modes = rocmVideoLatentUpscalerModes();
+  const modeSel = document.getElementById('pvLuMode');
+  if (modeSel && modeSel.options) {
+    for (const opt of modeSel.options) {
+      const dis = active && !modes.includes(opt.value);
+      opt.disabled = dis;
+      opt.hidden = dis;
+    }
+    if (active && modes.length && !modes.includes(modeSel.value)) {
+      const next = modes.includes('split') ? 'split' : modes[0];
+      modeSel.value = next;
+      if (state.video) state.video.latentUpscalerMode = next;
+    }
+  }
+  if (typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('#proRail .rail-btn[data-step="pv-5"]').forEach(btn => btn.classList?.toggle('hidden', !allowed));
+  }
+  if (active && state.video) {
+    const seg = document.getElementById('pvLuSeg');
+    const onBtn = seg?.querySelector?.('[data-val="on"]') || null;
+    if (onBtn) {
+      onBtn.disabled = !allowed;
+      onBtn.title = allowed ? '' : _rocmI18nText(rocmVideoLatentUpscalerReason() || '当前 ROCm 视频子模式不支持潜空间二采');
+    }
+  }
+}
 export function rocmSwapAllowedAttention() {
   const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
   const allowed = ['bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled'];
@@ -1745,6 +1846,15 @@ Object.assign(globalThis, {
   rocmVideoExtendReason,
   rocmVideoDub,
   rocmVideoDubValidated,
+  rocmVideoLatentUpscaler,
+  rocmVideoLatentUpscalerModes,
+  rocmVideoLatentUpscalerValidated,
+  rocmVideoLatentUpscalerForSubmode,
+  rocmVideoLatentUpscalerReason,
+  rocmVideoLatentUpscalerSetupError,
+  rocmLatentUpscalerResolved,
+  ROCM_LATENT_UPSCALER_MODES,
+  syncRocmVideoLatentUpscalerGate,
   rocmSwapAllowedAttention,
   ROCM_SWAP_ENGINE_ORDER,
   ROCM_SWAP_ENGINE_LABELS,
