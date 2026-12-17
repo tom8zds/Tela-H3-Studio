@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 from studio import app as studio
 from studio import model_registry
 from studio.compilers import rocm_pipelines as rp
@@ -401,6 +403,159 @@ class RocmRefmodTests(unittest.TestCase):
                     studio.RefModBuildReq(name="v", ref_items=[str(self.image)]))
             self.assertEqual(ctx.exception.status_code, 400)
             self.assertIn("refmod_build", str(ctx.exception.detail))
+
+    def test_start_build_refmod_service_rocm_010_passes_capability_gate_via_http(self):
+        """ROCm 0.1.0-rocm must pass POST /api/refmod via capabilities, not upstream semver."""
+        payload = {
+            "name": "hero_rocm",
+            "concept": "character",
+            "ref_items": [str(self.image)],
+        }
+        variants = (
+            ("backend", {"backend": "rocm", "tela_version": "0.1.0-rocm",
+                         "capabilities": _rocm_caps()}),
+            ("rocm_version_tag", {"backend": "cuda", "tela_version": "0.1.0-rocm",
+                                  "capabilities": _rocm_caps()}),
+            ("capabilities_declared", {"backend": "cuda", "tela_version": "0.1.0",
+                                       "capabilities": _rocm_caps()}),
+        )
+        for label, doc in variants:
+            with self.subTest(variant=label):
+                class _Tasks:
+                    def __init__(self):
+                        self.started = []
+
+                    def start_task(self, *args, **kwargs):
+                        self.started.append((args, kwargs))
+
+                tasks = _Tasks()
+                with patch.object(studio, "load_config", return_value=self.cfg), \
+                     patch.object(studio, "run_tela_doctor", return_value=doc), \
+                     patch.object(studio, "TASKS", tasks):
+                    resp = TestClient(studio.app).post("/api/refmod", json=payload)
+                self.assertEqual(resp.status_code, 200, resp.text)
+                self.assertEqual(resp.json(), {"ok": True})
+                self.assertEqual(len(tasks.started), 1)
+                args, _ = tasks.started[0]
+                self.assertEqual(args[0], "refmod")
+                self.assertIs(args[2], studio._worker_build_refmod)
+                self.assertEqual(args[3].name, "hero_rocm")
+                self.assertEqual(args[5]["tela_version"], doc["tela_version"])
+
+        # The worker itself also builds with the ROCm 0.1.0-rocm doc.
+        doc = self._build_doc()
+        doc["tela_version"] = "0.1.0-rocm"
+        res, recorded = self._run_build(
+            studio.RefModBuildReq(name="hero_rocm", ref_items=[str(self.image)]), doc=doc)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["refmod_name"], "hero_rocm")
+        self.assertEqual(recorded[0][1], "refmod")
+
+    def test_start_build_refmod_service_rocm_010_missing_capability_rejected(self):
+        payload = {"name": "hero_rocm", "ref_items": [str(self.image)]}
+        no_build = {k: v for k, v in _rocm_caps().items() if k != "refmod_build"}
+        cases = (
+            ("empty_caps", {"backend": "rocm", "tela_version": "0.1.0-rocm",
+                            "capabilities": {}}),
+            ("no_caps_key", {"backend": "rocm", "tela_version": "0.1.0-rocm"}),
+            ("missing_refmod_build", {"backend": "rocm", "tela_version": "0.1.0-rocm",
+                                      "capabilities": no_build}),
+        )
+        for label, doc in cases:
+            with self.subTest(case=label):
+                class _Tasks:
+                    def __init__(self):
+                        self.started = []
+
+                    def start_task(self, *args, **kwargs):
+                        self.started.append((args, kwargs))
+
+                tasks = _Tasks()
+                with patch.object(studio, "load_config", return_value=self.cfg), \
+                     patch.object(studio, "run_tela_doctor", return_value=doc), \
+                     patch.object(studio, "TASKS", tasks):
+                    resp = TestClient(studio.app).post("/api/refmod", json=payload)
+                self.assertEqual(resp.status_code, 400, resp.text)
+                detail = str(resp.json().get("detail", ""))
+                self.assertIn("refmod_build", detail)
+                self.assertNotIn("v0.5.0+", detail)
+                self.assertEqual(tasks.started, [])
+
+        # Worker capability gate matches the service for the same ROCm doc.
+        doc = self._build_doc(refmod_build=False)
+        doc["tela_version"] = "0.1.0-rocm"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_build(
+                studio.RefModBuildReq(name="hero_rocm", ref_items=[str(self.image)]), doc=doc)
+        self.assertIn("refmod_build", str(ctx.exception))
+
+    def test_start_build_refmod_service_rocm_010_rejects_audio_not_version_gate(self):
+        doc = {"backend": "rocm", "tela_version": "0.1.0-rocm", "capabilities": _rocm_caps()}
+        bad_payloads = (
+            {"name": "voice_mod", "concept": "character", "ref_items": [str(self.audio)]},
+            {"name": "voice_mod", "concept": "audio", "ref_items": [str(self.image)]},
+        )
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                class _Tasks:
+                    def __init__(self):
+                        self.started = []
+
+                    def start_task(self, *args, **kwargs):
+                        self.started.append((args, kwargs))
+
+                tasks = _Tasks()
+                with patch.object(studio, "load_config", return_value=self.cfg), \
+                     patch.object(studio, "run_tela_doctor", return_value=doc), \
+                     patch.object(studio, "TASKS", tasks):
+                    resp = TestClient(studio.app).post("/api/refmod", json=payload)
+                self.assertEqual(resp.status_code, 400, resp.text)
+                detail = str(resp.json().get("detail", ""))
+                self.assertIn("音频 RefMod", detail)
+                self.assertNotIn("v0.5.0+", detail)
+                self.assertEqual(tasks.started, [])
+
+        # Worker validation order on ROCm 0.1.0-rocm: audio rejected, no VAE error leak.
+        doc = self._build_doc()
+        doc["tela_version"] = "0.1.0-rocm"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_build(
+                studio.RefModBuildReq(name="voice_mod", ref_items=[str(self.audio)]), doc=doc)
+        self.assertIn("音频 RefMod", str(ctx.exception))
+        no_vae_scan = self._build_scan()
+        no_vae_scan["catalog"] = []
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_build(
+                studio.RefModBuildReq(name="hero_rocm", ref_items=[str(self.image)]),
+                doc=doc, scan=no_vae_scan)
+        self.assertIn("视频 VAE", str(ctx.exception))
+
+    def test_start_build_refmod_service_upstream_old_tela_still_rejected(self):
+        old_doc = {"backend": "cuda", "tela_version": "0.4.9"}
+        payload = {"name": "hero_upstream", "ref_items": [str(self.image)]}
+        with patch.object(studio, "load_config", return_value=self.cfg), \
+             patch.object(studio, "run_tela_doctor", return_value=old_doc):
+            resp = TestClient(studio.app).post("/api/refmod", json=payload)
+        self.assertEqual(resp.status_code, 400, resp.text)
+        detail = str(resp.json().get("detail", ""))
+        self.assertIn("构建 RefMod 潜空间模块需 tela v0.5.0+", detail)
+
+        # Non-ROCm upstream Tela >= 0.5.0 keeps the existing accepted behavior.
+        class _Tasks:
+            def __init__(self):
+                self.started = []
+
+            def start_task(self, *args, **kwargs):
+                self.started.append((args, kwargs))
+
+        tasks = _Tasks()
+        new_doc = {"backend": "cuda", "tela_version": "0.5.1"}
+        with patch.object(studio, "load_config", return_value=self.cfg), \
+             patch.object(studio, "run_tela_doctor", return_value=new_doc), \
+             patch.object(studio, "TASKS", tasks):
+            resp = TestClient(studio.app).post("/api/refmod", json=payload)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(tasks.started), 1)
 
     # ----------------------------------------------------------------- render
     def test_render_ref2va_refmod_only_repeated_in_order(self):
