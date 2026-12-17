@@ -3181,4 +3181,328 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+
+  test('ROCm chained pixel upscaler is gated by capabilities, models, submodes and latent mutex', async () => {
+    const chainedVu = {
+      available: true, target: 'video', models: ['relayvsr', 'seedvr2'], standalone: true, chained: true,
+      chained_models: ['relayvsr', 'seedvr2-3b'],
+      chained_upscalers: { relayvsr: [2, 4], 'seedvr2-3b': [2] },
+      chained_routes: ['text_to_video', 'fl2va', 'ref2va'],
+      chained_audio: 'preserve_generated', chained_intermediate_lossy: false,
+      chained_device_validated: false, seedvr2_chained: true, chained_generation_only_video: true,
+      image: false, seedvr2: true, seedvr2_models: ['seedvr2-3b'], seedvr2_scales: [2],
+      seedvr2_weights: ['int8_convrot', 'bf16'], seedvr2_quant: ['auto', 'int8', 'bf16'],
+      seedvr2_color_fix: ['lab', 'wavelet', 'adain', 'off'], seedvr2_device_validated: false,
+      scales: [2, 4], quant: ['auto', 'int8', 'bf16'], pix_fmt: ['yuv420p', 'yuv444p'],
+      vram_budget: true, device_validated: false,
+    };
+    const relayX2 = {
+      filename: 'relayvsr_x2_lightx2v_int8_convrot.safetensors', family: 'relayvsr',
+      scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true,
+    };
+    const relayX4 = {
+      filename: 'relayvsr_x4_lightx2v_bf16.safetensors', family: 'relayvsr',
+      scale_factor: 4, precision: 'bf16', supports_bf16_optout: true, compatible: true,
+    };
+    const seed3b = {
+      filename: 'seedvr2_3b_int8_convrot.safetensors', family: 'seedvr2', variant: '3b',
+      scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true,
+    };
+    const status = rocmStatus({
+      caps: {
+        latent_upscaler: true, latent_upscaler_device_validated: false,
+        latent_upscaler_modes: ['split', 'refine', 'upscale_only'],
+        video_upscale: chainedVu,
+      },
+    });
+    status.models.available_upscalers = [relayX2, relayX4, seed3b];
+    status.models.available_upscaler_vaes = [
+      { filename: 'relayvsr_flash_vae_x2_fp32.safetensors', family: 'relayvsr', upscale_factor: 2 },
+      { filename: 'relayvsr_flash_vae_x4_fp32.safetensors', family: 'relayvsr', upscale_factor: 4 },
+      { filename: 'seedvr2_ema_vae_fp16.safetensors', family: 'seedvr2', upscale_factor: 2 },
+    ];
+    status.models.available_latent_upscalers = [
+      { filename: 'minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors', variant: '3d_conv_v1', precision: 'BF16', size_gb: 0.6 },
+    ];
+    status.models.rocm_video_chained_supported = true;
+    status.models.rocm_video_chained_models = ['relayvsr', 'seedvr2-3b'];
+    status.models.rocm_video_chained_scales = [2, 4];
+    status.models.rocm_video_chained_ready = true;
+    status.models.rocm_video_chained_ready_models = ['relayvsr', 'seedvr2-3b'];
+    status.models.rocm_video_chained_ready_scales = [2, 4];
+    status.models.rocm_video_chained_ready_scales_by_model = { relayvsr: [2, 4], 'seedvr2-3b': [2] };
+    const h = await startHarness(status);
+    try {
+      const res = await h.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        state.video.prompt = '一只猫';
+        state.video.aspect = 'custom';
+        state.video.seconds = 1;
+        const out = {};
+        out.supported = rocmVideoChained();
+        out.contract = {
+          models: rocmVideoChainedModels(), scales: rocmVideoChainedScales(),
+          routes: rocmVideoChainedContract()?.routes,
+          validated: rocmVideoChainedDeviceValidated(),
+        };
+        out.forSubmode = rocmVideoChainedForSubmode();
+        out.reason = rocmVideoChainedReason();
+        out.hasClass = document.documentElement.classList.contains('rocm-chained-upscale');
+        out.pv6Display = getComputedStyle(document.getElementById('pv-6')).display;
+        out.railPv6 = [...document.querySelectorAll('#proRail .rail-btn[data-step="pv-6"]')].map(b => ({ hidden: b.classList.contains('hidden'), text: b.textContent }));
+        out.pvOpts = [...document.getElementById('pvUpscaler').options].map(o => ({ v: o.value, d: o.disabled, t: o.title || '' }));
+        out.bOpts = [...document.getElementById('bVidUpscaler').options].map(o => ({ v: o.value, d: o.disabled }));
+        out.hints = {
+          p: document.getElementById('pvChainedUpscaleHint')?.textContent || '',
+          b: document.getElementById('bVidChainedUpscaleHint')?.textContent || '',
+        };
+        // RelayVSR x2 chained selection and payload.
+        syncChainedUpscale('video', 'upscaler', 'relayvsr');
+        out.relay2 = {
+          upscaler: state.video.upscaler, scale: state.video.upscalerScale,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+          badge: document.getElementById('pvUpResBadge')?.textContent || '',
+        };
+        syncChainedUpscale('video', 'upscaler', 'relayvsr-x4');
+        out.relay4 = {
+          upscaler: state.video.upscaler, scale: state.video.upscalerScale,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+          badge: document.getElementById('pvUpResBadge')?.textContent || '',
+        };
+        // SeedVR2 3B x2 (schema default scale 2), scale 4 disabled, prequant BF16 disabled.
+        syncChainedUpscale('video', 'upscaler', 'seedvr2-3b');
+        out.seed2 = {
+          upscaler: state.video.upscaler, scale: state.video.upscalerScale,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payload: buildTaskPayload(true),
+          badge: document.getElementById('pvUpResBadge')?.textContent || '',
+          scale4Disabled: [...document.getElementById('pvUpScale').options].find(o => o.value === '4').disabled,
+        };
+        syncChainedUpscale('video', 'quant', 'bf16');
+        out.seedBf16 = {
+          disabled: [...document.getElementById('pvUpQuant').options].find(o => o.value === 'bf16').disabled,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+        };
+        syncChainedUpscale('video', 'quant', 'int8');
+        out.seven = {
+          disabled: [...document.getElementById('pvUpscaler').options].find(o => o.value === 'seedvr2-7b').disabled,
+          title: [...document.getElementById('pvUpscaler').options].find(o => o.value === 'seedvr2-7b').title,
+        };
+        state.video.upscaler = 'seedvr2-7b';
+        out.sevenValidate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.upscaler = 'seedvr2-3b';
+        // Latent upscaler and pixel upscaler are mutually exclusive: enabling latent closes pixel.
+        setLatentUpscaleEnabled('video', true);
+        out.latentWins = {
+          latent: state.video.latentUpscaler, upscaler: state.video.upscaler,
+          toast: document.getElementById('toast')?.textContent || '',
+        };
+        syncChainedUpscale('video', 'upscaler', 'relayvsr');
+        out.pixelWins = {
+          latent: state.video.latentUpscaler, upscaler: state.video.upscaler,
+          toast: document.getElementById('toast')?.textContent || '',
+        };
+        // Manual state with both active still reports a readable mutex error and no double flags.
+        state.video.latentUpscaler = '3d_conv_v1';
+        out.mutexValidate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        const bothPayload = buildTaskPayload(true);
+        out.mutexLatent = bothPayload.latent_upscaler;
+        out.mutexUpscaler = bothPayload.upscaler;
+        state.video.latentUpscaler = 'off';
+        state.video.upscaler = 'relayvsr';
+        out.submodes = {};
+        for (const sub of ['fl2va', 'multiref', 'extend', 'inpaint', 'dub']) {
+          setVidSubmode(sub);
+          out.submodes[sub] = {
+            allowed: rocmVideoChainedForSubmode(),
+            hasClass: document.documentElement.classList.contains('rocm-chained-upscale'),
+            display: getComputedStyle(document.getElementById('pv-6')).display,
+            payload: buildTaskPayload(true).upscaler,
+          };
+        }
+        setVidSubmode('standard');
+        out.back = {
+          allowed: rocmVideoChainedForSubmode(),
+          hasClass: document.documentElement.classList.contains('rocm-chained-upscale'),
+          display: getComputedStyle(document.getElementById('pv-6')).display,
+        };
+        // Standalone upscale stays available on the new chained-capable engine.
+        out.standalone = {
+          cap: !!rocmVideoUpscaleCapability(),
+          relay: rocmUpscaleRelaySupported(),
+          seed: rocmSeedVr2Supported(),
+        };
+        return out;
+      })()`);
+      assert.equal(res.supported, true);
+      assert.deepEqual(res.contract.models, ['relayvsr', 'seedvr2-3b']);
+      assert.deepEqual(res.contract.scales, [2, 4]);
+      assert.deepEqual(res.contract.routes, ['text_to_video', 'fl2va', 'ref2va']);
+      assert.equal(res.contract.validated, false);
+      assert.equal(res.forSubmode, true);
+      assert.equal(res.reason, '');
+      assert.equal(res.hasClass, true);
+      assert.notEqual(res.pv6Display, 'none');
+      assert.ok(res.railPv6.length === 1 && res.railPv6[0].hidden === false);
+      assert.match(res.railPv6[0].text, /像素超分|06/);
+      const optByVal = Object.fromEntries(res.pvOpts.map(o => [o.v, o]));
+      assert.equal(optByVal.off.d, false);
+      assert.equal(optByVal.relayvsr.d, false);
+      assert.equal(optByVal['relayvsr-x4'].d, false);
+      assert.equal(optByVal['seedvr2-3b'].d, false);
+      assert.equal(optByVal['seedvr2-7b'].d, true);
+      assert.match(optByVal['seedvr2-7b'].t, /7B/);
+      assert.ok(res.hints.p.length > 0 && res.hints.b.length > 0);
+
+      assert.equal(res.relay2.upscaler, 'relayvsr');
+      assert.equal(res.relay2.scale, 2);
+      assert.equal(res.relay2.validate, '');
+      assert.equal(res.relay2.payload.upscaler, 'relayvsr');
+      assert.equal(res.relay2.payload.upscaler_scale, 2);
+      assert.equal(res.relay2.payload.latent_upscaler, 'off');
+      assert.match(res.relay2.badge, /RelayVSR 2×/);
+      assert.equal(res.relay4.upscaler, 'relayvsr-x4');
+      assert.equal(res.relay4.scale, 4);
+      assert.equal(res.relay4.validate, '');
+      assert.equal(res.relay4.payload.upscaler, 'relayvsr-x4');
+      assert.equal(res.relay4.payload.upscaler_scale, 4);
+      assert.match(res.relay4.badge, /4×/);
+      assert.equal(res.seed2.upscaler, 'seedvr2-3b');
+      assert.equal(res.seed2.scale, 2);
+      assert.equal(res.seed2.validate, '');
+      assert.equal(res.seed2.payload.upscaler, 'seedvr2-3b');
+      assert.equal(res.seed2.payload.upscaler_scale, 2);
+      assert.equal(res.seed2.scale4Disabled, true);
+      assert.equal(res.seedBf16.disabled, true);
+      assert.match(res.seedBf16.validate, /预压制 INT8/);
+      assert.equal(res.seven.disabled, true);
+      assert.match(res.seven.title, /7B/);
+      assert.match(res.sevenValidate, /7B/);
+
+      assert.notEqual(res.latentWins.latent, 'off');
+      assert.equal(res.latentWins.upscaler, 'off');
+      assert.match(res.latentWins.toast, /已关闭像素超分/);
+      assert.equal(res.pixelWins.latent, 'off');
+      assert.equal(res.pixelWins.upscaler, 'relayvsr');
+      assert.match(res.pixelWins.toast, /已关闭潜空间二采/);
+      assert.match(res.mutexValidate, /互斥/);
+      assert.equal(res.mutexUpscaler, 'relayvsr');
+      assert.equal(res.mutexLatent, 'off');
+
+      for (const sub of ['fl2va', 'multiref']) {
+        assert.equal(res.submodes[sub].allowed, true, sub);
+        assert.equal(res.submodes[sub].hasClass, true, sub);
+        assert.notEqual(res.submodes[sub].display, 'none', sub);
+        assert.equal(res.submodes[sub].payload, 'relayvsr', sub);
+      }
+      for (const sub of ['extend', 'inpaint', 'dub']) {
+        assert.equal(res.submodes[sub].allowed, false, sub);
+        assert.equal(res.submodes[sub].hasClass, false, sub);
+        assert.equal(res.submodes[sub].display, 'none', sub);
+        assert.equal(res.submodes[sub].payload, 'off', sub);
+      }
+      assert.equal(res.back.allowed, true);
+      assert.equal(res.back.hasClass, true);
+      assert.notEqual(res.back.display, 'none');
+      assert.equal(res.standalone.cap, true);
+      assert.equal(res.standalone.relay, true);
+      assert.equal(res.standalone.seed, true);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+
+    // Old engine without chained capability: section hidden, readable conflicts, payload off.
+    const oldStatus = rocmStatus();
+    const old = await startHarness(oldStatus);
+    try {
+      const res = await old.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        state.video.prompt = '一只猫';
+        state.video.aspect = 'custom';
+        state.video.upscaler = 'off';
+        const out = {
+          supported: rocmVideoChained(),
+          reason: rocmVideoChainedReason(),
+          hasClass: document.documentElement.classList.contains('rocm-chained-upscale'),
+          display: getComputedStyle(document.getElementById('pv-6')).display,
+          railPv6: document.querySelectorAll('#proRail .rail-btn[data-step="pv-6"]').length,
+          offError: rocmVideoChainedSetupError('off', 2, 'int8'),
+        };
+        state.video.upscaler = 'relayvsr';
+        out.err = rocmVideoChainedSetupError('relayvsr', 2, 'int8');
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        out.payload = buildTaskPayload(true);
+        setChainedUpscaleMode('video', 'pixel');
+        out.afterEnable = state.video.upscaler;
+        out.toast = document.getElementById('toast')?.textContent || '';
+        return out;
+      })()`);
+      assert.equal(res.supported, false);
+      assert.match(res.reason, /video_upscale\.chained/);
+      assert.equal(res.hasClass, false);
+      assert.equal(res.display, 'none');
+      assert.equal(res.railPv6, 0);
+      assert.equal(res.offError, '');
+      assert.match(res.err, /video_upscale\.chained/);
+      assert.equal(res.validate, res.err);
+      assert.equal(res.payload.upscaler, 'off');
+      assert.equal(res.afterEnable, 'off');
+      assert.ok(res.toast.length > 0);
+      assert.equal(old.exceptions.length, 0, JSON.stringify(old.exceptions));
+    } finally { await old.close(); }
+
+    // Missing chained upscaler weights/VAE: options disabled with readable reason, cannot enable.
+    const missingStatus = rocmStatus({
+      caps: {
+        latent_upscaler: true, latent_upscaler_modes: ['split'],
+        video_upscale: chainedVu,
+      },
+    });
+    missingStatus.models.available_upscalers = [];
+    missingStatus.models.available_upscaler_vaes = [];
+    const missing = await startHarness(missingStatus);
+    try {
+      const res = await missing.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        state.video.prompt = '一只猫';
+        state.video.aspect = 'custom';
+        syncRocmVideoChainedUpscaleGate();
+        const out = {
+          hasClass: document.documentElement.classList.contains('rocm-chained-upscale'),
+          ready: rocmVideoChainedReadyModels(),
+          relayOpt: [...document.getElementById('pvUpscaler').options].find(o => o.value === 'relayvsr'),
+          seedOpt: [...document.getElementById('pvUpscaler').options].find(o => o.value === 'seedvr2-3b'),
+          pixelDisabled: document.querySelector('#pvUpModeSeg [data-val="pixel"]').disabled,
+          hint: document.getElementById('pvChainedUpscaleHint')?.textContent || '',
+        };
+        syncChainedUpscale('video', 'upscaler', 'relayvsr');
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.upscaler = 'off';
+        setChainedUpscaleMode('video', 'pixel');
+        out.afterEnable = state.video.upscaler;
+        out.toast = document.getElementById('toast')?.textContent || '';
+        return {
+          hasClass: out.hasClass, ready: out.ready,
+          relayDisabled: out.relayOpt.disabled, relayTitle: out.relayOpt.title,
+          seedDisabled: out.seedOpt.disabled, pixelDisabled: out.pixelDisabled,
+          hint: out.hint, validate: out.validate, afterEnable: out.afterEnable, toast: out.toast,
+        };
+      })()`);
+      assert.equal(res.hasClass, true);
+      assert.deepEqual(res.ready, []);
+      assert.equal(res.relayDisabled, true);
+      assert.equal(res.seedDisabled, true);
+      assert.match(res.relayTitle, /缺少 RelayVSR/);
+      assert.equal(res.pixelDisabled, true);
+      assert.match(res.hint, /缺少 RelayVSR/);
+      assert.match(res.validate, /缺少 RelayVSR/);
+      assert.equal(res.afterEnable, 'off');
+      assert.ok(res.toast.length > 0);
+      assert.equal(missing.exceptions.length, 0, JSON.stringify(missing.exceptions));
+    } finally { await missing.close(); }
+  });
 }

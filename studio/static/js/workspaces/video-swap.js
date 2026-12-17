@@ -9,6 +9,7 @@ import {
   selectRocmAcceleration, tuneRocmAcceleration, syncSwapAttn, rocmAcceleration, rocmPika,
   updateSwapPinsHint, setSwapCharType, updateSwapCustomPreview, resetSwapCustomPrompt,
   syncRocmVideoLatentUpscalerGate,
+  syncRocmVideoChainedUpscaleGate,
 } from '../core/store-schema.js';
 export { updateSwapPinsHint, setSwapCharType, updateSwapCustomPreview, resetSwapCustomPrompt };
 import { esc, numOr, toast, setFieldHint, registerActions, invokeAction, secToFrames, getActiveCanvasSize, refreshResolutionLabels, _refreshCustomSizeUi, buildThumbUrl } from '../core/binding-actions.js';
@@ -514,6 +515,7 @@ export function setVidSubmode(sub) {
   updateVidRefmodVisibility();
   if (typeof globalThis.syncRocmVideoInpaintGate === 'function') globalThis.syncRocmVideoInpaintGate();
   syncRocmVideoLatentUpscalerGate();
+  syncRocmVideoChainedUpscaleGate();
   if (sub === 'shots') setShotsMode(state.video.shotsMode || 'frames', { silent: true });
   if (!expertOverride) {
     const wantRefCkpt = sub === 'multiref' || sub === 'inpaint' || (sub === 'shots' && state.video.shotsMode === 'refmod');

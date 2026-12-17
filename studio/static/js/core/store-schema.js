@@ -490,6 +490,524 @@ export function syncRocmVideoLatentUpscalerGate() {
     }
   }
 }
+export const ROCM_CHAINED_MODEL_SCALES = Object.freeze({
+  relayvsr: Object.freeze([2, 4]),
+  'seedvr2-3b': Object.freeze([2]),
+});
+export const ROCM_CHAINED_ROUTES = Object.freeze(['text_to_video', 'fl2va', 'ref2va']);
+
+function _rocmChainedContractFromVu(vu) {
+  if (!vu || typeof vu !== 'object' || vu.chained !== true) return null;
+  if (vu.available === true && vu.target && vu.target !== 'video') return null;
+  if (!Array.isArray(vu.chained_models) || !vu.chained_upscalers || typeof vu.chained_upscalers !== 'object') return null;
+  const models = [];
+  const upscalers = {};
+  for (const model of ['relayvsr', 'seedvr2-3b']) {
+    if (!vu.chained_models.includes(model)) continue;
+    if (model === 'seedvr2-3b' && vu.seedvr2_chained === false) continue;
+    const rawScales = vu.chained_upscalers[model];
+    if (!Array.isArray(rawScales)) continue;
+    const allowed = ROCM_CHAINED_MODEL_SCALES[model];
+    const scales = [];
+    for (const raw of rawScales) {
+      if (typeof raw === 'boolean') continue;
+      const sc = Number(raw);
+      if (!Number.isFinite(sc) || Math.trunc(sc) !== sc) continue;
+      if (!allowed.includes(sc) || scales.includes(sc)) continue;
+      scales.push(sc);
+    }
+    if (scales.length) {
+      models.push(model);
+      upscalers[model] = scales.sort((a, b) => a - b);
+    }
+  }
+  if (!models.length) return null;
+  let routes = [...ROCM_CHAINED_ROUTES];
+  if (Array.isArray(vu.chained_routes)) {
+    routes = [];
+    for (const raw of vu.chained_routes) {
+      const r = String(raw || '').trim().toLowerCase();
+      if (ROCM_CHAINED_ROUTES.includes(r) && !routes.includes(r)) routes.push(r);
+    }
+  }
+  const allScales = [...new Set(Object.values(upscalers).flat())].sort((a, b) => a - b);
+  return {
+    models,
+    upscalers,
+    scales: allScales,
+    routes,
+    audio: String(vu.chained_audio || ''),
+    intermediateLossy: vu.chained_intermediate_lossy === true,
+    deviceValidated: vu.chained_device_validated === true,
+    generationOnlyVideo: vu.chained_generation_only_video !== false,
+    seedvr2Weights: Array.isArray(vu.seedvr2_weights) ? vu.seedvr2_weights.slice() : [],
+    seedvr2Quant: Array.isArray(vu.seedvr2_quant) ? vu.seedvr2_quant.slice() : [],
+    raw: vu,
+  };
+}
+
+export function rocmVideoChainedContract() {
+  if (!rocmImageEngine()) return null;
+  const vu = _rocmAppStatus()?.env?.doctor?.capabilities?.video_upscale;
+  return _rocmChainedContractFromVu(vu);
+}
+export function rocmVideoChained() {
+  return !!rocmVideoChainedContract();
+}
+export function rocmVideoChainedModels() {
+  return rocmVideoChainedContract()?.models || [];
+}
+export function rocmVideoChainedScales() {
+  return rocmVideoChainedContract()?.scales || [];
+}
+export function rocmVideoChainedDeviceValidated() {
+  return rocmVideoChainedContract()?.deviceValidated === true;
+}
+export function rocmVideoChainedRouteForSubmode() {
+  const sub = String(state.video?.submode || 'standard').trim().toLowerCase();
+  if (sub === 'fl2va') return 'fl2va';
+  if (sub === 'multiref') return 'ref2va';
+  if (sub === 'standard') {
+    return (String(state.video?.singlePath || '').trim() || String(state.video?.singleName || '').trim())
+      ? 'fl2va' : 'text_to_video';
+  }
+  return '';
+}
+export function rocmVideoChainedForSubmode() {
+  const contract = rocmVideoChainedContract();
+  if (!contract || !rocmT2V()) return false;
+  const route = rocmVideoChainedRouteForSubmode();
+  return !!route && contract.routes.includes(route);
+}
+export function rocmVideoChainedReason() {
+  if (!rocmImageEngine()) return '';
+  if (!rocmT2V()) return '当前 ROCm 引擎不支持标准视频生成，像素超分不可用。';
+  const vu = _rocmAppStatus()?.env?.doctor?.capabilities?.video_upscale;
+  if (!vu || typeof vu !== 'object' || vu.chained !== true) {
+    return '当前 ROCm 引擎未声明串联像素超分能力（capabilities.video_upscale.chained），请更新引擎或关闭像素超分。';
+  }
+  const contract = _rocmChainedContractFromVu(vu);
+  if (!contract) {
+    return '当前 ROCm 引擎未声明可用的串联超分模型/倍率（chained_models / chained_upscalers），请更新引擎。';
+  }
+  const sub = String(state.video?.submode || 'standard').trim().toLowerCase();
+  if (!['standard', 'fl2va', 'multiref'].includes(sub)) {
+    return '当前 ROCm 视频子模式不支持串联像素超分；仅支持标准 T2V / FL2VA / Ref2VA 视频生成。';
+  }
+  const route = rocmVideoChainedRouteForSubmode();
+  if (!route || !contract.routes.includes(route)) {
+    return `当前 ROCm 引擎串联像素超分不支持该路线（${route || 'unknown'}，chained_routes=${contract.routes.join('、') || '无'}）。`;
+  }
+  return '';
+}
+
+function _rocmChainedNum(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+function _rocmChainedRecordScale(rec) {
+  if (!rec || typeof rec !== 'object') return 0;
+  for (const key of ['scale_factor', 'upscale_factor', 'scale']) {
+    if (rec[key] !== undefined && rec[key] !== null && rec[key] !== '') {
+      const n = _rocmChainedNum(rec[key]);
+      if (n > 0) return Math.round(n);
+    }
+  }
+  const tags = `${rec.variant || ''} ${rec.filename || ''} ${rec.abs_path || ''}`.toLowerCase();
+  if (/(^|[^0-9])x4([^0-9]|$)|_4x|4x_/.test(tags)) return 4;
+  if (/(^|[^0-9])x2([^0-9]|$)|_2x|2x_/.test(tags)) return 2;
+  return 0;
+}
+function _rocmSeedVrVariantOf(rec) {
+  const v = String(rec?.variant || '').trim().toLowerCase();
+  if (v === '3b' || v === '7b') return v;
+  const fn = String(rec?.filename || rec?.abs_path || '').toLowerCase();
+  if (fn.includes('7b')) return '7b';
+  if (fn.includes('3b') || fn.includes('seedvr2')) return '3b';
+  return '';
+}
+export function rocmVideoChainedReadyModels() {
+  const contract = rocmVideoChainedContract();
+  if (!contract) return [];
+  const m = _rocmAppStatus()?.models || {};
+  if (Array.isArray(m.rocm_video_chained_ready_models)) {
+    return contract.models.filter(x => m.rocm_video_chained_ready_models.includes(x));
+  }
+  const hasArrays = Array.isArray(m.available_upscalers) || Array.isArray(m.available_upscaler_vaes);
+  if (!hasArrays) {
+    if (typeof m.rocm_video_chained_ready === 'boolean') {
+      return m.rocm_video_chained_ready ? contract.models.slice() : [];
+    }
+    return contract.models.slice();
+  }
+  const ckpts = Array.isArray(m.available_upscalers) ? m.available_upscalers : [];
+  const vaes = Array.isArray(m.available_upscaler_vaes) ? m.available_upscaler_vaes : [];
+  const ready = [];
+  for (const model of contract.models) {
+    if (model === 'relayvsr') {
+      for (const sc of contract.upscalers.relayvsr || []) {
+        const ck = ckpts.find(u => String(u?.family || '').toLowerCase() === 'relayvsr'
+          && u?.compatible !== false && _rocmChainedRecordScale(u) === sc);
+        const vae = vaes.find(v => String(v?.family || '').toLowerCase() === 'relayvsr'
+          && _rocmChainedRecordScale(v) === sc);
+        if (ck && vae) { ready.push(model); break; }
+      }
+    } else if (model === 'seedvr2-3b') {
+      const ck = ckpts.find(u => String(u?.family || '').toLowerCase() === 'seedvr2'
+        && u?.compatible !== false && _rocmSeedVrVariantOf(u) === '3b');
+      const vae = vaes.find(v => String(v?.family || '').toLowerCase() === 'seedvr2');
+      if (ck && vae) ready.push(model);
+    }
+  }
+  return ready;
+}
+export function rocmVideoChainedReadyScalesByModel() {
+  const contract = rocmVideoChainedContract();
+  if (!contract) return {};
+  const m = _rocmAppStatus()?.models || {};
+  const readyModels = rocmVideoChainedReadyModels();
+  const out = {};
+  if (m.rocm_video_chained_ready_scales_by_model && typeof m.rocm_video_chained_ready_scales_by_model === 'object') {
+    for (const model of contract.models) {
+      const raw = m.rocm_video_chained_ready_scales_by_model[model];
+      out[model] = readyModels.includes(model) && Array.isArray(raw)
+        ? raw.map(Number).filter(sc => (contract.upscalers[model] || []).includes(sc))
+        : [];
+    }
+    return out;
+  }
+  const hasArrays = Array.isArray(m.available_upscalers) || Array.isArray(m.available_upscaler_vaes);
+  if (!hasArrays && Array.isArray(m.rocm_video_chained_ready_scales)) {
+    const flat = m.rocm_video_chained_ready_scales.map(Number);
+    for (const model of contract.models) {
+      out[model] = readyModels.includes(model)
+        ? (contract.upscalers[model] || []).filter(sc => flat.includes(sc))
+        : [];
+    }
+    return out;
+  }
+  if (!hasArrays) {
+    for (const model of contract.models) {
+      out[model] = readyModels.includes(model) ? (contract.upscalers[model] || []).slice() : [];
+    }
+    return out;
+  }
+  const ckpts = Array.isArray(m.available_upscalers) ? m.available_upscalers : [];
+  const vaes = Array.isArray(m.available_upscaler_vaes) ? m.available_upscaler_vaes : [];
+  for (const model of contract.models) {
+    if (!readyModels.includes(model)) { out[model] = []; continue; }
+    if (model === 'relayvsr') {
+      out[model] = (contract.upscalers.relayvsr || []).filter(sc =>
+        ckpts.some(u => String(u?.family || '').toLowerCase() === 'relayvsr'
+          && u?.compatible !== false && _rocmChainedRecordScale(u) === sc)
+        && vaes.some(v => String(v?.family || '').toLowerCase() === 'relayvsr'
+          && _rocmChainedRecordScale(v) === sc));
+    } else if (model === 'seedvr2-3b') {
+      const ck = ckpts.find(u => String(u?.family || '').toLowerCase() === 'seedvr2'
+        && u?.compatible !== false && _rocmSeedVrVariantOf(u) === '3b');
+      const vae = vaes.find(v => String(v?.family || '').toLowerCase() === 'seedvr2');
+      out[model] = ck && vae ? (contract.upscalers['seedvr2-3b'] || []).slice() : [];
+    } else {
+      out[model] = [];
+    }
+  }
+  return out;
+}
+function _rocmChainedSplitSpec(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { base: '', mods: [] };
+  const offset = text.length >= 2 && text[1] === ':' && /[A-Za-z]/.test(text[0]) ? 2 : 0;
+  const tail = text.slice(offset);
+  if (!tail.includes(':')) return { base: text, mods: [] };
+  const merged = [];
+  for (const part of tail.split(':')) {
+    if (merged.length && /=[A-Za-z]$/.test(merged[merged.length - 1]) && /^[\\/]/.test(part)) {
+      merged[merged.length - 1] = merged[merged.length - 1] + ':' + part;
+    } else {
+      merged.push(part);
+    }
+  }
+  if (merged.length === 1) return { base: text, mods: [] };
+  return { base: text.slice(0, offset) + merged[0], mods: merged.slice(1) };
+}
+export function rocmVideoChainedModelInfo(raw) {
+  const text = String(raw || '').trim();
+  const low = text.toLowerCase();
+  if (!text || low === 'off' || low === 'none') return { model: '', active: false, scale: 0, scaleConflict: false, alias7b: false };
+  const split = _rocmChainedSplitSpec(text);
+  const base = split.base;
+  const baseNorm = base.replace(/\\/g, '/');
+  const baseLow = baseNorm.toLowerCase();
+  const baseName = baseLow.split('/').pop() || baseLow;
+  let modScale = 0;
+  let scaleConflict = false;
+  for (const tok of split.mods) {
+    const t = String(tok || '').trim();
+    if (!t) continue;
+    if (!t.includes('=') && /^x[0-9]/i.test(t)) {
+      const n = Number(t.slice(1));
+      const sc = Number.isFinite(n) && Math.trunc(n) === n ? n : 0;
+      if (modScale && modScale !== sc) scaleConflict = true;
+      if (sc) modScale = sc;
+    }
+  }
+  const isSeven = (baseLow.includes('seedvr2') || baseLow.includes('seedvr2-7b') || baseLow.includes('seedvr2_7b'))
+    && (baseName.includes('7b') || baseLow.includes('seedvr2-7b') || baseLow.includes('seedvr2_7b'));
+  let model = '';
+  let active = true;
+  if (isSeven) model = 'seedvr2-7b';
+  else if (baseLow.includes('seedvr2')) model = 'seedvr2-3b';
+  else if (baseLow.includes('relayvsr')) model = 'relayvsr';
+  else if (baseNorm.includes('/') || baseLow.endsWith('.safetensors')) model = 'relayvsr';
+  else { model = 'unsupported'; active = true; }
+  let fixedScale = 0;
+  if (model === 'relayvsr') {
+    if (baseLow.includes('relayvsr-x4') || baseLow.includes('relayvsr_x4')) fixedScale = 4;
+    else if (baseLow.includes('relayvsr-x2') || baseLow.includes('relayvsr_x2')) fixedScale = 2;
+    else if (/(^|[_\-/])x4([^0-9]|$)|_4x|4x_/.test(baseName)) fixedScale = 4;
+    else if (/(^|[_\-/])x2([^0-9]|$)|_2x|2x_/.test(baseName)) fixedScale = 2;
+  } else if (model === 'seedvr2-3b') {
+    fixedScale = 2;
+  }
+  return {
+    model, active, base: baseNorm, mods: split.mods, modScale, fixedScale,
+    scaleConflict: scaleConflict || (!!modScale && !!fixedScale && modScale !== fixedScale),
+    alias7b: model === 'seedvr2-7b',
+  };
+}
+export function rocmVideoChainedBf16Allowed(model, raw = '') {
+  const contract = rocmVideoChainedContract();
+  if (!contract) return false;
+  if (model === 'seedvr2-3b') {
+    if (contract.seedvr2Weights.length && !contract.seedvr2Weights.includes('bf16')) return false;
+    if (contract.seedvr2Quant.length && !contract.seedvr2Quant.includes('bf16')) return false;
+  }
+  const m = _rocmAppStatus()?.models || {};
+  const ckpts = Array.isArray(m.available_upscalers) ? m.available_upscalers : [];
+  const info = rocmVideoChainedModelInfo(raw || model);
+  const scale = info.modScale || info.fixedScale || (Number(state.video?.upscalerScale) || 2);
+  let rec = null;
+  if (model === 'relayvsr') {
+    rec = ckpts.find(u => String(u?.family || '').toLowerCase() === 'relayvsr'
+      && u?.compatible !== false && _rocmChainedRecordScale(u) === scale)
+      || ckpts.find(u => String(u?.family || '').toLowerCase() === 'relayvsr' && u?.compatible !== false);
+  } else if (model === 'seedvr2-3b') {
+    rec = ckpts.find(u => String(u?.family || '').toLowerCase() === 'seedvr2'
+      && u?.compatible !== false && _rocmSeedVrVariantOf(u) === '3b');
+  }
+  if (!rec) return true;
+  const prec = String(rec.precision || '').toLowerCase();
+  if (prec === 'int8') return false;
+  if (prec === 'bf16' || prec === 'fp16') return true;
+  return rec.supports_bf16_optout === true;
+}
+export function rocmVideoChainedSetupError(rawUpscaler, rawScale, rawQuant, opts = {}) {
+  if (!rocmImageEngine()) return '';
+  const info = rocmVideoChainedModelInfo(rawUpscaler);
+  if (!info.active) return '';
+  if (!rocmT2V()) return '当前 ROCm 引擎不支持标准视频生成，像素超分不可用。';
+  const vu = _rocmAppStatus()?.env?.doctor?.capabilities?.video_upscale;
+  if (!vu || typeof vu !== 'object' || vu.chained !== true) {
+    return '当前 ROCm 引擎未声明串联像素超分能力（capabilities.video_upscale.chained），请更新引擎或关闭像素超分。';
+  }
+  const contract = _rocmChainedContractFromVu(vu);
+  if (!contract) {
+    return '当前 ROCm 引擎未声明可用的串联超分模型/倍率（chained_models / chained_upscalers），请更新引擎。';
+  }
+  if (!rocmVideoChainedForSubmode()) {
+    return rocmVideoChainedReason() || '当前 ROCm 视频子模式不支持串联像素超分；仅支持标准 T2V / FL2VA / Ref2VA 视频生成。';
+  }
+  if (info.model === 'seedvr2-7b') {
+    return 'ROCm 串联像素超分不支持 SeedVR2 7B Sharp（seedvr2-7b），请改用 SeedVR2 3B 或 RelayVSR。';
+  }
+  if (info.model === 'unsupported' || !contract.models.includes(info.model)) {
+    return `当前 ROCm 引擎未声明该串联超分模型：${String(rawUpscaler || '')}；可用：${contract.models.join('、') || '无'}。`;
+  }
+  const label = info.model === 'seedvr2-3b' ? 'SeedVR2 3B' : 'RelayVSR';
+  if (info.scaleConflict) return `${label} 倍率修饰符与所选模型/别名不一致。`;
+  let scale = info.modScale || info.fixedScale || Math.round(_rocmChainedNum(rawScale) || 2);
+  if (![2, 4].includes(scale)) return `ROCm 串联超分仅支持 2× 或 4× 倍率，当前倍率：${rawScale}。`;
+  if (info.model === 'seedvr2-3b' && scale !== 2) {
+    return 'ROCm 串联超分 SeedVR2 3B 仅支持 2× 倍率，请设为 2×。';
+  }
+  const declaredScales = contract.upscalers[info.model] || [];
+  if (!declaredScales.includes(scale)) {
+    return `当前 ROCm 引擎未声明 ${label} ×${scale} 串联超分倍率（可用：${declaredScales.join('、') || '无'}）。`;
+  }
+  const readyModels = rocmVideoChainedReadyModels();
+  if (!readyModels.includes(info.model)) {
+    if (info.model === 'seedvr2-3b') return '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。';
+    return '缺少 RelayVSR 主权重或配套 Flash VAE，未下载前不可用。';
+  }
+  const readyScales = rocmVideoChainedReadyScalesByModel()[info.model] || [];
+  if (!readyScales.includes(scale)) {
+    return `缺少 ${label} ×${scale} 主权重或配套 VAE，未下载前不可用。`;
+  }
+  const q = String(rawQuant || 'int8').trim().toLowerCase() || 'int8';
+  if (!['auto', 'int8', 'bf16'].includes(q)) {
+    return `ROCm 串联超分不支持权重精度 ${q}；可用：auto、int8、bf16。`;
+  }
+  if (q === 'bf16' && !rocmVideoChainedBf16Allowed(info.model, rawUpscaler)) {
+    return '预压制 INT8 超分权重不支持 BF16，请使用 INT8。';
+  }
+  if (!opts.ignoreLatent) {
+    const luRaw = String(state.video?.latentUpscaler || 'off').trim().toLowerCase();
+    if (luRaw && luRaw !== 'off' && luRaw !== 'none') {
+      return '像素超分（--upscaler）与潜空间二采（--latent-upscaler）互斥，请关闭其中一个。';
+    }
+  }
+  return '';
+}
+export function syncRocmVideoChainedUpscaleGate() {
+  if (typeof document === 'undefined' || !document.getElementById) return;
+  const active = rocmImageEngine();
+  const t2v = rocmT2V();
+  const contract = active ? rocmVideoChainedContract() : null;
+  const allowed = !!(active && t2v && contract && rocmVideoChainedForSubmode());
+  document.documentElement?.classList?.toggle('rocm-chained-upscale', allowed);
+  if (typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('#proRail .rail-btn[data-step="pv-6"]').forEach(btn => btn.classList?.toggle('hidden', !allowed));
+  }
+  let pHint = document.getElementById('pvChainedUpscaleHint');
+  if (!pHint && active && document.getElementById('pv-6')) {
+    const stack = document.querySelector('#pv-6 .stack');
+    if (stack && typeof stack.insertAdjacentHTML === 'function') {
+      stack.insertAdjacentHTML('beforeend', '<div id="pvChainedUpscaleHint" class="sub" style="margin-top:-2px;"></div>');
+      pHint = document.getElementById('pvChainedUpscaleHint');
+    }
+  }
+  let bHint = document.getElementById('bVidChainedUpscaleHint');
+  if (!bHint && active) {
+    const bSel = document.getElementById('bVidUpscaler');
+    if (bSel && typeof bSel.insertAdjacentHTML === 'function') {
+      bSel.insertAdjacentHTML('afterend', '<div id="bVidChainedUpscaleHint" class="sub" style="margin-top:4px;"></div>');
+      bHint = document.getElementById('bVidChainedUpscaleHint');
+    }
+  }
+  const readyModels = allowed ? rocmVideoChainedReadyModels() : [];
+  const readyScales = allowed ? rocmVideoChainedReadyScalesByModel() : {};
+  const reason = active && t2v && !allowed ? (rocmVideoChainedReason() || '当前 ROCm 视频子模式不支持串联像素超分') : '';
+  const noReady = !!(allowed && readyModels.length === 0);
+  const hintText = !active ? ''
+    : (!t2v ? rocmVideoChainedReason()
+      : !allowed ? reason
+        : noReady ? '缺少 RelayVSR / SeedVR2 3B 超分权重或配套 VAE，请在「模型管家」下载超分模型包。'
+          : (() => {
+              const st = state.video || {};
+              if (!String(st.upscaler || 'off').trim() || ['off', 'none'].includes(String(st.upscaler).trim().toLowerCase())) {
+                return contract?.deviceValidated
+                  ? 'ROCm 串联超分：生成视频后同一次渲染完成像素超分并保留生成音频（已实机验证）。'
+                  : 'ROCm 串联超分：生成视频后同一次渲染完成像素超分并保留生成音频（未实机验证）。';
+              }
+              return rocmVideoChainedSetupError(st.upscaler, st.upscalerScale, st.upscalerQuant, { ignoreLatent: true });
+            })());
+  for (const el of [pHint, bHint]) {
+    if (!el) continue;
+    el.textContent = hintText || '';
+    if (el.style) el.style.color = hintText && (noReady || allowed) ? 'var(--amber)' : '';
+    el.classList?.toggle('hidden', !hintText);
+  }
+  const pixelAllowed = active && t2v && allowed && !noReady;
+  const blockTitle = active && t2v && !allowed ? reason
+    : (noReady ? '缺少 RelayVSR / SeedVR2 3B 超分权重或配套 VAE，请在「模型管家」下载超分模型包。' : '');
+  const seg = document.getElementById('pvUpModeSeg');
+  if (seg && typeof seg.querySelector === 'function') {
+    const pxBtn = seg.querySelector('[data-val="pixel"]') || null;
+    if (pxBtn) {
+      pxBtn.disabled = active && t2v ? !pixelAllowed : false;
+      if (pxBtn.disabled && blockTitle) pxBtn.title = _rocmI18nText(blockTitle);
+      else pxBtn.removeAttribute?.('title');
+    }
+  }
+  const toggle = document.getElementById('pvUpToggle');
+  if (toggle) toggle.disabled = active && t2v ? !pixelAllowed : false;
+  const opts = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('#pvUpscaler option, #bVidUpscaler option')] : [];
+  for (const opt of opts) {
+    if (!active) {
+      opt.disabled = false;
+      opt.removeAttribute?.('title');
+      continue;
+    }
+    const val = String(opt.value || '');
+    let dis = false;
+    let tip = '';
+    if (val === 'off') {
+      dis = false;
+    } else if (val === 'seedvr2-7b' || (val.toLowerCase().includes('seedvr2') && val.toLowerCase().includes('7b'))) {
+      dis = true;
+      tip = 'ROCm 串联像素超分不支持 SeedVR2 7B Sharp（seedvr2-7b），请改用 SeedVR2 3B 或 RelayVSR。';
+    } else if (!t2v || !allowed) {
+      dis = true;
+      tip = reason || '当前 ROCm 视频子模式不支持串联像素超分';
+    } else {
+      const info = rocmVideoChainedModelInfo(val);
+      if (info.model === 'unsupported' || !contract.models.includes(info.model)) {
+        dis = true;
+        tip = `当前 ROCm 引擎未声明该串联超分模型：${val}；可用：${contract.models.join('、') || '无'}。`;
+      } else if (!readyModels.includes(info.model)) {
+        dis = true;
+        tip = info.model === 'seedvr2-3b'
+          ? '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。'
+          : '缺少 RelayVSR 主权重或配套 Flash VAE，未下载前不可用。';
+      } else {
+        const sc = info.fixedScale || info.modScale || 2;
+        const modelScales = readyScales[info.model] || [];
+        if (!modelScales.includes(sc)) {
+          dis = true;
+          tip = `缺少 ${info.model === 'seedvr2-3b' ? 'SeedVR2 3B' : 'RelayVSR'} ×${sc} 主权重或配套 VAE，未下载前不可用。`;
+        }
+      }
+    }
+    opt.disabled = dis;
+    if (dis && tip) opt.title = _rocmI18nText(tip);
+    else opt.removeAttribute?.('title');
+  }
+  const scaleSel = document.getElementById('pvUpScale');
+  if (scaleSel && scaleSel.options) {
+    const st = state.video || {};
+    const info = active ? rocmVideoChainedModelInfo(st.upscaler) : { model: '' };
+    for (const opt of scaleSel.options) {
+      if (!active || !allowed) { opt.disabled = false; opt.removeAttribute?.('title'); continue; }
+      const sc = Number(opt.value);
+      if (!info.model || info.model === 'seedvr2-7b') { opt.disabled = true; continue; }
+      const scales = readyScales[info.model] || [];
+      const dis = !scales.includes(sc);
+      opt.disabled = dis;
+      if (dis) opt.title = _rocmI18nText(`缺少 ${info.model === 'seedvr2-3b' ? 'SeedVR2 3B' : 'RelayVSR'} ×${sc} 主权重或配套 VAE，未下载前不可用。`);
+      else opt.removeAttribute?.('title');
+    }
+    if (active && allowed && info.model === 'seedvr2-3b' && Number(st.upscalerScale) !== 2) {
+      if (state.video) state.video.upscalerScale = 2;
+      scaleSel.value = '2';
+    }
+  }
+  const quantSel = document.getElementById('pvUpQuant');
+  if (quantSel && quantSel.options) {
+    const st = state.video || {};
+    const info = active ? rocmVideoChainedModelInfo(st.upscaler) : { model: '' };
+    for (const opt of quantSel.options) {
+      if (!active || !allowed) { opt.disabled = false; opt.removeAttribute?.('title'); continue; }
+      if (opt.value === 'bf16') {
+        const ok = !!info.model && info.model !== 'seedvr2-7b' && rocmVideoChainedBf16Allowed(info.model, st.upscaler);
+        opt.disabled = !ok;
+        if (!ok) opt.title = _rocmI18nText('预压制 INT8 超分权重不支持 BF16，请使用 INT8。');
+        else opt.removeAttribute?.('title');
+      } else {
+        opt.disabled = false;
+        opt.removeAttribute?.('title');
+      }
+    }
+  }
+  if (active) {
+    const st = state.video || {};
+    for (const [id, val] of [['pvUpscaler', st.upscaler || 'off'], ['bVidUpscaler', st.upscaler || 'off']]) {
+      const el = document.getElementById(id);
+      if (el && document.activeElement !== el && [...(el.options || [])].some(o => o.value === val)) el.value = val;
+    }
+  }
+}
 export function rocmSwapAllowedAttention() {
   const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
   const allowed = ['bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled'];
@@ -999,11 +1517,13 @@ export function setRocmVideoControls(initial) {
   }
   if (!active && rocmAcceleration.mode === 'off') {
     syncRocmVideoInpaintGate();
+    syncRocmVideoChainedUpscaleGate();
     for (const prefix of ['b', 'p']) document.getElementById(prefix + 'vRocmAccelBox')?.classList?.add('hidden');
     return;
   }
   syncRocmAcceleration();
   syncRocmVideoInpaintGate();
+  syncRocmVideoChainedUpscaleGate();
   if (!active) return;
   if (initial) {
     // Avoid the upstream 36k-token default on the first short-clip render.
@@ -1019,6 +1539,7 @@ export function setRocmVideoControls(initial) {
     }
   }
   syncRocmVideoInpaintGate();
+  syncRocmVideoChainedUpscaleGate();
   for (const id of ['bVidSubmodeHint', 'pVidSubmodeHint']) {
     const el = document.getElementById(id);
     if (el) el.textContent = rocmVideoHint(state.video.submode || 'standard');
@@ -1855,6 +2376,22 @@ Object.assign(globalThis, {
   rocmLatentUpscalerResolved,
   ROCM_LATENT_UPSCALER_MODES,
   syncRocmVideoLatentUpscalerGate,
+  ROCM_CHAINED_MODEL_SCALES,
+  ROCM_CHAINED_ROUTES,
+  rocmVideoChainedContract,
+  rocmVideoChained,
+  rocmVideoChainedModels,
+  rocmVideoChainedScales,
+  rocmVideoChainedDeviceValidated,
+  rocmVideoChainedRouteForSubmode,
+  rocmVideoChainedForSubmode,
+  rocmVideoChainedReason,
+  rocmVideoChainedReadyModels,
+  rocmVideoChainedReadyScalesByModel,
+  rocmVideoChainedModelInfo,
+  rocmVideoChainedBf16Allowed,
+  rocmVideoChainedSetupError,
+  syncRocmVideoChainedUpscaleGate,
   rocmSwapAllowedAttention,
   ROCM_SWAP_ENGINE_ORDER,
   ROCM_SWAP_ENGINE_LABELS,

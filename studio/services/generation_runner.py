@@ -1198,7 +1198,7 @@ def _worker_gen_video(
         out_path,
         base_out_size,
         str(eff.get("upscaler") or ""),
-        float(getattr(req, "upscaler_scale", 2.0) or 2.0),
+        float(eff.get("upscaler_scale") or eff.get("scale") or getattr(req, "upscaler_scale", 2.0) or 2.0),
         str(eff.get("upscaler_family") or ""),
         latent_upscaler_spec=str(eff.get("latent_upscaler") or ""),
         latent_scale=float(eff.get("latent_upscaler_scale") or 2.0),
@@ -1232,6 +1232,14 @@ def _worker_gen_video(
                           lora_mode=eff.get('lora_mode', 'none'), lora_strength=eff.get('lora_strength'),
                           rocm_workflow=eff.get("rocm_workflow", "T2V"), visual_inputs=eff.get("visual_inputs", 0),
                           reference_videos=eff.get("reference_videos", 0))
+        if eff.get("chained") or str(eff.get("upscaler_family") or "") in ("relayvsr", "seedvr2"):
+            meta_extra.update(
+                chained=bool(eff.get("chained")),
+                upscaler_spec=str(eff.get("upscaler_spec") or eff.get("spec") or eff.get("upscaler") or ""),
+                upscaler_scale=float(eff.get("upscaler_scale") or eff.get("scale") or 2.0),
+                chained_device_validated=bool(eff.get("chained_device_validated")),
+                output_size=str(eff.get("output_size") or ""),
+            )
         if is_rocm_inpaint:
             meta_extra.update(video_submode="inpaint", delivered_frames=int(eff.get("frames") or 0),
                               sampling_frames=int(eff.get("padded_frames") or 0),

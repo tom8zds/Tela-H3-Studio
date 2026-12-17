@@ -767,6 +767,17 @@ _READINESS_CONFLICTS = {
     "vae_dec_fp16_requires_0522", "vae_dec_fp16_missing_weights",
     "text_w4a16_requires_0522", "text_int4_missing_prebuilt_0522",
     "attn_fp8_requires_ada",
+    "upscaler_prequant_no_bf16",
+    "rocm_video_post",
+    "rocm_video_chained_model", "rocm_video_chained_scale",
+    "rocm_video_chained_route", "rocm_video_chained_modifier",
+    "rocm_video_chained_quant", "rocm_video_chained_detail",
+    "rocm_video_chained_interval", "rocm_video_chained_color_fix",
+    "rocm_video_chained_tile", "rocm_video_chained_batch",
+    "rocm_video_chained_overlap", "rocm_video_chained_tile_overlap",
+    "rocm_video_chained_noise", "rocm_video_chained_seed",
+    "rocm_video_chained_latent_mutex",
+    "rocm_video_upscale_unsupported_field", "rocm_video_upscale_seedvr2",
 }
 
 

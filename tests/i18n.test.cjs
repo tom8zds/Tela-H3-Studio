@@ -2065,3 +2065,38 @@ test('ROCm SeedVR2 still-image messages translate in en and stay symmetric acros
     assert.notEqual(zhTw[zh],zh);
   }
 });
+
+test('ROCm chained upscale messages translate in en and stay symmetric across zh-CN/zh-TW',async()=>{
+  const f=await fixture('en');
+  const en=JSON.parse(read('studio/static/locales/en.json'));
+  const zhCn=JSON.parse(read('studio/static/locales/zh-CN.json'));
+  const zhTw=JSON.parse(read('studio/static/locales/zh-TW.json'));
+  const expected={
+    '当前 ROCm 引擎未声明串联像素超分能力（video_upscale.chained），请更新引擎或关闭 --upscaler。':
+      'The current ROCm engine does not declare chained pixel upscaling (video_upscale.chained); update the engine or disable --upscaler.',
+    '当前 ROCm 引擎未声明可用的串联超分模型/倍率（chained_models / chained_upscalers），请更新引擎。':
+      'The current ROCm engine does not declare an available chained upscaling model/scale (chained_models / chained_upscalers); update the engine.',
+    'ROCm 串联超分仅支持 RelayVSR ×2/×4 与 SeedVR2 3B ×2，不支持 SeedVR2 7B Sharp（seedvr2-7b）；请改用 SeedVR2 3B 或 RelayVSR。':
+      'ROCm chained upscaling only supports RelayVSR ×2/×4 and SeedVR2 3B ×2, not SeedVR2 7B Sharp (seedvr2-7b); switch to SeedVR2 3B or RelayVSR.',
+    '像素超分（--upscaler）与潜空间二采（--latent-upscaler）互斥，请关闭其中一个。':
+      'Pixel upscaling (--upscaler) and latent upscaling (--latent-upscaler) are mutually exclusive; disable one of them.',
+    'ROCm 视频暂不支持全图调色，请关闭。':
+      'ROCm video does not yet support global color matching; disable it.',
+    '预压制 INT8 超分权重不支持 BF16，请使用 INT8。':
+      'Pre-quantized INT8 upscaling weights do not support BF16; use INT8.',
+    '缺少 RelayVSR 主权重或配套 Flash VAE，未下载前不可用。':
+      'RelayVSR main weights or matching Flash VAE are missing; unavailable until downloaded.',
+    '已关闭像素超分：潜空间二采与像素超分互斥':
+      'Pixel upscaling disabled: latent upscaling and pixel upscaling are mutually exclusive',
+  };
+  for(const [zh,translated] of Object.entries(expected)){
+    assert.equal(en[zh],translated);
+    assert.ok(Object.hasOwn(zhCn,zh),zh);
+    assert.ok(Object.hasOwn(zhTw,zh),zh);
+    assert.equal(f.i18n.text(zh),translated,zh);
+    assert.equal(zhCn[zh],zh);
+    assert.notEqual(zhTw[zh],zh);
+  }
+  assert.equal(f.i18n.text('串联超分'),'chained upscaling');
+  assert.equal(f.i18n.text('像素超分与潜空间二采互斥'),'pixel upscaling and latent upscaling are mutually exclusive');
+});

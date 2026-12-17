@@ -27,6 +27,12 @@ import {
   rocmVideoLatentUpscalerForSubmode,
   rocmVideoLatentUpscalerReason,
   syncRocmVideoLatentUpscalerGate,
+  rocmVideoChained,
+  rocmVideoChainedForSubmode,
+  rocmVideoChainedReason,
+  rocmVideoChainedReadyModels,
+  rocmVideoChainedSetupError,
+  syncRocmVideoChainedUpscaleGate,
 } from '../core/store-schema.js';
 import {
   esc,
@@ -908,7 +914,8 @@ export function renderProRail() {
       ['02', '提示词', '32 kHz · AAC', 'pv-2'],
       ['03', '画幅', '24 fps', 'pv-3'],
       ['04', '采样', 'Euler · CFG', 'pv-4'],
-      ...(rocmVideoLatentUpscaler() ? [['05', '潜空间二采', '3D-Conv · LMS · SelfLift', 'pv-5']] : [])
+      ...(rocmVideoLatentUpscaler() ? [['05', '潜空间二采', '3D-Conv · LMS · SelfLift', 'pv-5']] : []),
+      ...(rocmVideoChained() ? [['06', '像素超分', 'RelayVSR · SeedVR2', 'pv-6']] : [])
     ] : [
       ['01', '流派与底座', '配方 · DiT · LoRA', 'pv-1'],
       ['02', '素材与剧本', '参考 · AI写词 · 音轨', 'pv-2'],
@@ -943,6 +950,7 @@ export function renderProRail() {
   syncRailFromDom();
   updateStepSummaries();
   syncRocmVideoLatentUpscalerGate();
+  syncRocmVideoChainedUpscaleGate();
   syncLayoutStickyOffsets();
 }
 
@@ -1259,6 +1267,14 @@ export function _refreshChainedUpscaleUi(kind) {
     image: { bLuRes: '', bLuBindHint: '', bRes: 'bImgUpRes', luSeg: '', luBadge: '', luBindHint: '', luBody: '', toggle: 'piUpToggle', seg: '', badge: 'piUpResBadge', chainBanner: '', body: 'piUpBody', scale: 'piUpScale', relay: 'piUpRelayOpts', seed: 'piUpSeedOpts' }
   }[kind];
   if (!cfgMap) return;
+  if (kind === 'video' && rocmImageEngine()) {
+    const upLow = String(st.upscaler || '').trim().toLowerCase();
+    if (upLow.includes('seedvr2') && !upLow.includes('7b') && Number(st.upscalerScale) !== 2) {
+      st.upscalerScale = 2;
+      const scEl = document.getElementById('pvUpScale');
+      if (scEl) scEl.value = '2';
+    }
+  }
   const pipe = _calcPipelineSizeInfo(kind);
 
   // Latent Upscaler (Stage 2) controls & badges
@@ -1332,6 +1348,7 @@ export function _refreshChainedUpscaleUi(kind) {
     sEl.disabled = false;
   }
   updateStepSummaries();
+  if (kind === 'video') syncRocmVideoChainedUpscaleGate();
 }
 
 export function setLatentUpscaleEnabled(kind, enabled) {
@@ -1352,6 +1369,15 @@ export function setLatentUpscaleEnabled(kind, enabled) {
       const hasLms = lus.some(u => u.variant === 'lms_v01' || String(u.filename || '').toLowerCase().includes('lms'));
       nextLu = has3d ? '3d_conv_v1' : (hasLms ? 'lms_v01' : (lus[0]?.filename || '3d_conv_v1'));
     }
+    if (kind === 'video' && rocmImageEngine()) {
+      const upLow = String(st.upscaler || 'off').trim().toLowerCase();
+      if (upLow && upLow !== 'off' && upLow !== 'none') {
+        syncChainedUpscale(kind, 'upscaler', 'off');
+        const msg = '已关闭像素超分：潜空间二采与像素超分互斥';
+        const i18n = _spGetI18n();
+        toast(i18n && typeof i18n.text === 'function' ? i18n.text(msg) : msg);
+      }
+    }
     syncLatentUpscale(kind, 'latentUpscaler', nextLu);
   } else {
     syncLatentUpscale(kind, 'latentUpscaler', 'off');
@@ -1361,11 +1387,36 @@ export function setLatentUpscaleEnabled(kind, enabled) {
 export function setChainedUpscaleMode(kind, mode) {
   const st = state[kind];
   if (!st) return;
+  const i18n = _spGetI18n();
+  const tr = msg => (i18n && typeof i18n.text === 'function' ? i18n.text(msg) : msg);
   if (mode === 'latent') {
     setLatentUpscaleEnabled(kind, true);
     return;
   }
   if (mode === 'pixel') {
+    if (kind === 'video' && rocmImageEngine()) {
+      if (!rocmVideoChainedForSubmode()) {
+        syncChainedUpscale(kind, 'upscaler', 'off');
+        toast(tr(rocmVideoChainedReason() || '当前 ROCm 视频子模式不支持串联像素超分；仅支持标准 T2V / FL2VA / Ref2VA 视频生成。'));
+        return;
+      }
+      const readyModels = rocmVideoChainedReadyModels();
+      if (!readyModels.length) {
+        toast(tr('缺少 RelayVSR / SeedVR2 3B 超分权重或配套 VAE，请在「模型管家」下载超分模型包。'));
+        return;
+      }
+      const luLow = String(st.latentUpscaler || 'off').trim().toLowerCase();
+      if (luLow && luLow !== 'off' && luLow !== 'none') {
+        syncLatentUpscale(kind, 'latentUpscaler', 'off');
+        toast(tr('已关闭潜空间二采：像素超分与潜空间二采互斥'));
+      }
+      const next = (st.upscaler && st.upscaler !== 'off') ? st.upscaler : (st.lastUpscaler || 'relayvsr');
+      const preferred = rocmVideoChainedSetupError(next, st.upscalerScale, st.upscalerQuant, { ignoreLatent: true })
+        ? (readyModels.includes('relayvsr') ? 'relayvsr' : readyModels[0])
+        : next;
+      syncChainedUpscale(kind, 'upscaler', preferred);
+      return;
+    }
     const next = (st.upscaler && st.upscaler !== 'off') ? st.upscaler : (st.lastUpscaler || 'relayvsr');
     syncChainedUpscale(kind, 'upscaler', next);
   } else {
@@ -1569,8 +1620,7 @@ export function toggleChainedUpscale(kind, enabled) {
   if (!st) return;
   if (enabled) {
     if (kind === 'video' || kind === 'swap') st.upscaleMode = 'pixel';
-    const next = (st.upscaler && st.upscaler !== 'off') ? st.upscaler : (st.lastUpscaler || 'relayvsr');
-    syncChainedUpscale(kind, 'upscaler', next);
+    setChainedUpscaleMode(kind, 'pixel');
   } else {
     if ((kind === 'video' || kind === 'swap') && st.upscaleMode === 'pixel') st.upscaleMode = 'off';
     syncChainedUpscale(kind, 'upscaler', 'off');
@@ -1581,7 +1631,24 @@ export function syncChainedUpscale(kind, field, val) {
   const st = state[kind];
   if (!st) return;
   if (field === 'upscaler') {
-    const v = String(val || 'off');
+    let v = String(val || 'off');
+    const vLow = v.trim().toLowerCase();
+    if (kind === 'video' && rocmImageEngine() && vLow && vLow !== 'off' && vLow !== 'none') {
+      if (!rocmVideoChainedForSubmode()) {
+        const msg = rocmVideoChainedReason() || '当前 ROCm 视频子模式不支持串联像素超分；仅支持标准 T2V / FL2VA / Ref2VA 视频生成。';
+        const i18n = _spGetI18n();
+        toast(i18n && typeof i18n.text === 'function' ? i18n.text(msg) : msg);
+        v = 'off';
+      } else {
+        const luLow = String(st.latentUpscaler || 'off').trim().toLowerCase();
+        if (luLow && luLow !== 'off' && luLow !== 'none') {
+          syncLatentUpscale(kind, 'latentUpscaler', 'off');
+          const msg = '已关闭潜空间二采：像素超分与潜空间二采互斥';
+          const i18n = _spGetI18n();
+          toast(i18n && typeof i18n.text === 'function' ? i18n.text(msg) : msg);
+        }
+      }
+    }
     if (v !== 'off') {
       st.lastUpscaler = v;
       if (kind === 'video' || kind === 'swap') st.upscaleMode = 'pixel';
