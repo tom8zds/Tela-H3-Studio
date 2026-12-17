@@ -469,9 +469,11 @@ class RocmVideoTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index('--preview') + 1], expected)
                     self.assertEqual(p['effective']['preview'], expected)
                     self.assertFalse(any('taeh3' in str(x).lower() or ':fps=' in str(x) for x in cmd))
-                    render = studio.compile_video_plan(
-                        studio.VideoGenReq(prompt='一只猫', aspect='custom', size='256x256', seconds=1, seed=12345),
-                        self.cfg, self.doc, is_preview=False)
+                    with patch.object(studio, 'scan_models_directory', return_value=self.scan), \
+                         patch.object(studio, 'find_tool', return_value='ffmpeg'):
+                        render = studio.compile_video_plan(
+                            studio.VideoGenReq(prompt='一只猫', aspect='custom', size='256x256', seconds=1, seed=12345),
+                            self.cfg, self.doc, is_preview=False)
                     self.assertEqual(render['cmd'][render['cmd'].index('--preview') + 1], expected)
 
     def test_video_job_releases_the_image_session_first(self):
