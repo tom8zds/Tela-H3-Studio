@@ -33,6 +33,8 @@ import {
 import {
   renderUpscaleDrops, syncImgField, syncInpaintField, syncUpscaleField,
   rocmVideoUpscaleCapability, rocmUpscaleReadyScales, setRocmUpscaleControls,
+  rocmSeedVr2ImageSupported, rocmSeedVr2ImageReady, rocmSeedVr2ImageFormats,
+  rocmUpscaleInputIsImage, rocmUpscaleIsImagePath, rocmUpscaleImageExt,
 } from './image-upscale.js';
 import {
   _shotBaseName, aiVideoPrompt, applyFieldHighlights, clearVidDub, clearVidExtend, drawSig,
@@ -596,22 +598,24 @@ function _pqBuildUpscalePayload() {
   const u = state.upscale;
   const isRelay = !String(u.upscaler || '').toLowerCase().includes('seedvr2');
   const rocmRelay = rocmImageEngine() && isRelay;
+  const rocmImage = rocmImageEngine() && rocmUpscaleInputIsImage();
+  const rocmSeedImage = rocmImage && !isRelay;
   const quant = String(u.quant || 'int8').toLowerCase();
   return {
     input_path: u.inputPath || '',
     upscaler: u.upscaler || 'relayvsr',
     scale: Number(u.scale) || 2,
     quant: rocmRelay && !['int8', 'bf16'].includes(quant) ? 'int8' : (u.quant || 'int8'),
-    detail: Number.isFinite(Number(u.detail)) ? Number(u.detail) : 1.0,
-    interval: Math.round(numOr(u.interval, 15)),
+    detail: rocmSeedImage ? 1.0 : (Number.isFinite(Number(u.detail)) ? Number(u.detail) : 1.0),
+    interval: rocmSeedImage ? 15 : Math.round(numOr(u.interval, 15)),
     color_fix: rocmRelay ? 'lab' : (u.colorFix || 'lab'),
-    batch_size: rocmRelay ? 0 : Math.round(numOr(u.batchSize, 0)),
-    overlap: rocmRelay ? 2 : Math.round(numOr(u.overlap, 2)),
+    batch_size: (rocmRelay || rocmSeedImage) ? 0 : Math.round(numOr(u.batchSize, 0)),
+    overlap: (rocmRelay || rocmSeedImage) ? 2 : Math.round(numOr(u.overlap, 2)),
     tile: rocmRelay ? 0 : Math.round(numOr(u.tile, 0)),
     tile_overlap: rocmRelay ? 64 : Math.round(numOr(u.tileOverlap, 64)),
     noise: rocmRelay ? 1.0 : Math.max(0, Math.min(2, numOr(u.noise, 1.0))),
-    crf: isPro ? Math.round(numOr(document.getElementById('puCrf')?.value, 16)) : 16,
-    pix_fmt: isPro ? (document.getElementById('puPixFmt')?.value || 'yuv420p') : 'yuv420p',
+    crf: rocmImage ? 16 : (isPro ? Math.round(numOr(document.getElementById('puCrf')?.value, 16)) : 16),
+    pix_fmt: rocmImage ? 'yuv420p' : (isPro ? (document.getElementById('puPixFmt')?.value || 'yuv420p') : 'yuv420p'),
     seed: isPro ? Math.round(numOr(document.getElementById('puSeed')?.value, -1)) : -1,
     out_name: u.outName || '',
     batch_count: Number(u.batchCount) || 1,
@@ -827,10 +831,31 @@ function _pqValidateUpscale() {
   if (!u.inputPath) return '请先选择或拖入要超分的视频或图片文件';
   if (rocmImageEngine()) {
     if (!rocmVideoUpscaleCapability()) return '当前 ROCm 引擎不支持独立视频超分（需要声明 video_upscale 的 RelayVSR 或 SeedVR2 独立超分能力）';
-    if (!/\.(mp4|mov|mkv|webm|avi)$/i.test(String(u.inputPath || '').trim())) {
+    const low = String(u.upscaler || '').toLowerCase();
+    const rawInput = String(u.inputPath || '').trim();
+    const imageInput = rocmUpscaleIsImagePath(rawInput) || rocmUpscaleInputIsImage();
+    if (imageInput) {
+      const isSeed = low.includes('seedvr2');
+      const seedImageSupported = rocmSeedVr2ImageSupported();
+      const relayImageMsg = 'ROCm RelayVSR 独立超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），不支持图片；图片超分请改用 SeedVR2 3B 或 CUDA 版。';
+      if (!isSeed && !seedImageSupported) return relayImageMsg;
+      if (isSeed && low.includes('7b')) return 'ROCm 独立图像超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。';
+      if (!seedImageSupported) return '当前 ROCm 引擎仅支持视频输入的超分（未声明 SeedVR2 3B 静态图像超分能力 seedvr2_image）；图片请更新引擎或使用 CUDA 版。';
+      const ext = rocmUpscaleImageExt(rawInput);
+      const formats = rocmSeedVr2ImageFormats();
+      if (ext && !formats.includes(ext)) {
+        return `当前 ROCm 引擎不支持该图像格式（.${ext}）；SeedVR2 3B 图像超分仅支持 ${formats.map(f => f.toUpperCase()).join(' / ')}。`;
+      }
+      if (!rocmSeedVr2ImageReady()) return '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用。';
+      if (!isSeed) return relayImageMsg;
+      if (Number(u.scale || 2) !== 2) return 'ROCm SeedVR2 3B 仅支持 2× 超分倍率，请设为 2×。';
+      const q = String(u.quant || 'int8').toLowerCase();
+      if (q === 'bf16' && !rocmSeedVr2Bf16Allowed()) return '预压制 INT8 的 SeedVR2 权重不支持 BF16，请使用 INT8。';
+      return '';
+    }
+    if (!/\.(mp4|mov|mkv|webm|avi)$/i.test(rawInput)) {
       return 'ROCm 独立视频超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），图片及其他文件请使用 CUDA 版超分。';
     }
-    const low = String(u.upscaler || '').toLowerCase();
     if (low.includes('seedvr2')) {
       if (low.includes('7b')) return 'ROCm 独立视频超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。';
       if (!rocmSeedVr2Supported()) return '当前 ROCm 引擎未声明 SeedVR2 3B 独立视频超分能力（video_upscale.seedvr2 / seedvr2_models / seedvr2_scales），请更新引擎或改用 RelayVSR。';

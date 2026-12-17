@@ -5415,5 +5415,17 @@
   "改用视频输入": "改用視頻輸入",
   "重新选择视频输入": "重新選擇視頻輸入",
   "更换输出路径": "更換輸出路徑",
-  "移除重复倍率": "移除重複倍率"
+  "移除重复倍率": "移除重複倍率",
+  "ROCm 独立超分仅支持 SeedVR2 3B，不支持 7B Sharp": "ROCm 獨立超分僅支援 SeedVR2 3B，不支援 7B Sharp",
+  "ROCm 独立超分仅支持 SeedVR2 3B": "ROCm 獨立超分僅支援 SeedVR2 3B",
+  "ROCm 独立图像超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。": "ROCm 獨立圖像超分僅支援 SeedVR2 3B，不支援 SeedVR2 7B Sharp；請改用 SeedVR2 3B。",
+  "当前 ROCm 引擎未声明 SeedVR2 3B 静态图像超分能力（seedvr2_image）": "當前 ROCm 引擎未宣告 SeedVR2 3B 靜態圖像超分能力（seedvr2_image）",
+  "当前输入图像格式不支持 SeedVR2 3B 图像超分（仅支持 PNG / JPG / JPEG / WebP）": "當前輸入圖像格式不支援 SeedVR2 3B 圖像超分（僅支援 PNG / JPG / JPEG / WebP）",
+  "ROCm 图像超分仅支持 SeedVR2 3B，RelayVSR 不支持图片输入": "ROCm 圖像超分僅支援 SeedVR2 3B，RelayVSR 不支援圖片輸入",
+  "SeedVR2 单帧图像超分不使用视频编码或时序参数": "SeedVR2 單幀圖像超分不使用視頻編碼或時序參數",
+  "当前 ROCm 引擎仅支持视频输入的超分（未声明 SeedVR2 3B 静态图像超分能力 seedvr2_image）；图片请更新引擎或使用 CUDA 版。": "當前 ROCm 引擎僅支援視頻輸入的超分（未宣告 SeedVR2 3B 靜態圖像超分能力 seedvr2_image）；圖片請更新引擎或使用 CUDA 版。",
+  "ROCm RelayVSR 独立超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），不支持图片；图片超分请改用 SeedVR2 3B 或 CUDA 版。": "ROCm RelayVSR 獨立超分僅支援視頻輸入（MP4 / MOV / MKV / WEBM / AVI），不支援圖片；圖片超分請改用 SeedVR2 3B 或 CUDA 版。",
+  "当前 ROCm 引擎仅支持视频输入的超分（未声明 SeedVR2 3B 静态图像超分 video_upscale.seedvr2_image）；请更新引擎或改用 CUDA 版超分。": "當前 ROCm 引擎僅支援視頻輸入的超分（未宣告 SeedVR2 3B 靜態圖像超分 video_upscale.seedvr2_image）；請更新引擎或改用 CUDA 版超分。",
+  "当前 ROCm 引擎不支持图像格式": "當前 ROCm 引擎不支援圖像格式",
+  "当前 ROCm 引擎不支持该图像格式": "當前 ROCm 引擎不支援該圖像格式"
 }

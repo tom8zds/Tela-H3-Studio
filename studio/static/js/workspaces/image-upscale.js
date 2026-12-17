@@ -306,6 +306,44 @@ export function rocmUpscaleSeedVr2Contract(vu) {
   };
 }
 
+const _ROCM_SEEDVR2_IMAGE_FORMATS = ['png', 'jpg', 'jpeg', 'webp'];
+const _ROCM_SEEDVR2_IMAGE_MODIFIERS = ['x2', 'vae', 'quant', 'color-fix', 'tile', 'tile-overlap', 'noise', 'seed'];
+const _ROCM_IMAGE_INPUT_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'gif', 'ppm', 'pgm', 'pbm', 'avif'];
+
+export function rocmUpscaleSeedVr2ImageContract(vu) {
+  if (!rocmUpscaleSeedVr2Contract(vu)) return null;
+  if (!vu || vu.seedvr2_image !== true) return null;
+  const formats = [];
+  for (const raw of (Array.isArray(vu.seedvr2_image_formats) ? vu.seedvr2_image_formats : [])) {
+    if (typeof raw !== 'string') continue;
+    const fmt = raw.trim().toLowerCase().replace(/^\./, '');
+    if (_ROCM_SEEDVR2_IMAGE_FORMATS.includes(fmt) && !formats.includes(fmt)) formats.push(fmt);
+  }
+  if (!formats.length) return null;
+  const modes = [];
+  for (const raw of (Array.isArray(vu.seedvr2_image_modes) ? vu.seedvr2_image_modes : [])) {
+    if (typeof raw === 'boolean') continue;
+    if (raw === 2 || raw === '2') { if (!modes.includes(2)) modes.push(2); continue; }
+    if (typeof raw === 'string' && raw.trim().toLowerCase() === 'x2' && !modes.includes(2)) modes.push(2);
+  }
+  if (!modes.includes(2)) return null;
+  const modifiers = [];
+  for (const raw of (Array.isArray(vu.seedvr2_image_modifiers) ? vu.seedvr2_image_modifiers : [])) {
+    if (typeof raw !== 'string') continue;
+    const mod = raw.trim().toLowerCase().replace(/_/g, '-');
+    if (_ROCM_SEEDVR2_IMAGE_MODIFIERS.includes(mod) && !modifiers.includes(mod)) modifiers.push(mod);
+  }
+  if (!modifiers.length) modifiers.push(..._ROCM_SEEDVR2_IMAGE_MODIFIERS);
+  return {
+    formats,
+    modes,
+    modifiers,
+    device_validated: vu.seedvr2_image_device_validated === true,
+    single_frame: vu.seedvr2_image_single_frame !== false,
+    cli: String(vu.seedvr2_image_cli || ''),
+  };
+}
+
 export function rocmVideoUpscaleCapability() {
   if (!rocmImageEngine()) return null;
   const vu = _iuUpscaleAppStatus()?.env?.doctor?.capabilities?.video_upscale;
@@ -361,6 +399,46 @@ export function rocmSeedVr2Bf16Allowed() {
   if (prec === 'int8') return false;
   if (prec === 'bf16' || prec === 'fp16') return true;
   return rec.supports_bf16_optout === true;
+}
+export function rocmSeedVr2ImageSupported() {
+  return !!rocmUpscaleSeedVr2ImageContract(rocmVideoUpscaleCapability());
+}
+export function rocmSeedVr2ImageFormats() {
+  const contract = rocmUpscaleSeedVr2ImageContract(rocmVideoUpscaleCapability());
+  return contract ? [...contract.formats] : [];
+}
+export function rocmSeedVr2ImageReady() {
+  const contract = rocmUpscaleSeedVr2ImageContract(rocmVideoUpscaleCapability());
+  if (!contract || !contract.modes.includes(2)) return false;
+  const m = _iuUpscaleAppStatus()?.models || {};
+  if (Array.isArray(m.available_upscalers) || Array.isArray(m.available_upscaler_vaes)) {
+    const st = _rocmSeedVr2AssetStatus();
+    return st.ckpts.length > 0 && st.vaes.length > 0;
+  }
+  if (typeof m.rocm_seedvr2_image_ready === 'boolean') return m.rocm_seedvr2_image_ready;
+  if (typeof m.ready_for_seedvr2_3b_image === 'boolean') return m.ready_for_seedvr2_3b_image;
+  return rocmSeedVr2Ready();
+}
+export function rocmUpscaleImageExt(path) {
+  const s = String(path || '').trim();
+  if (!s) return '';
+  const m = s.match(/\.([A-Za-z0-9]+)$/);
+  if (!m) return '';
+  const ext = m[1].toLowerCase();
+  return _ROCM_IMAGE_INPUT_EXTS.includes(ext) ? ext : '';
+}
+export function rocmUpscaleIsImagePath(path) {
+  const s = String(path || '').trim();
+  if (!s) return false;
+  if (/\.(mp4|mov|mkv|webm|avi)$/i.test(s)) return false;
+  return !!rocmUpscaleImageExt(s);
+}
+export function rocmUpscaleInputIsImage() {
+  const u = state?.upscale || {};
+  const mediaType = String(u.inputMediaType || '').trim().toLowerCase();
+  if (mediaType === 'image') return true;
+  if (mediaType === 'video') return false;
+  return rocmUpscaleIsImagePath(u.inputPath) || rocmUpscaleIsImagePath(u.inputName);
 }
 function _rocmUpscaleCapScales(vu) {
   const out = [];
@@ -435,40 +513,54 @@ export function setRocmUpscaleControls(initial) {
   const seedContract = vu ? rocmUpscaleSeedVr2Contract(vu) : null;
   const seedSupported = !!seedContract;
   const seedReady = seedSupported && rocmSeedVr2Ready();
+  const seedImageContract = vu ? rocmUpscaleSeedVr2ImageContract(vu) : null;
+  const seedImageSupported = !!seedImageContract;
+  const seedImageReady = seedImageSupported && rocmSeedVr2ImageReady();
   const sup = vu ? rocmUpscaleSupportedScales() : [];
   const ready = vu ? rocmUpscaleReadyScales() : [];
   const x4Ready = ready.includes(4);
   const u = state.upscale;
+  const inputIsImage = active && rocmUpscaleInputIsImage();
+  const inputExt = rocmUpscaleImageExt(u.inputPath || u.inputName || '');
+  const seedImageFormatOk = seedImageSupported && (!inputExt || seedImageContract.formats.includes(inputExt));
+  const seedImageUsable = seedImageSupported && seedImageReady && seedImageFormatOk;
   const engineIds = ['bUpEngine', 'puEngine'];
   const scaleIds = ['bUpScale', 'puScale'];
   const quantIds = ['bUpQuant', 'puQuant'];
+  const videoOnlyIds = ['puBatch', 'puOverlap', 'puCrf', 'puPixFmt'];
   if (!active) {
-    for (const id of [...engineIds, ...scaleIds, ...quantIds]) {
-      const sel = document.getElementById(id);
-      if (!sel) continue;
-      _rocmUpscaleRestoreOrig(sel);
-      for (const opt of [...(sel.options || [])]) _rocmUpscaleRestoreOrig(opt);
+    for (const id of [...engineIds, ...scaleIds, ...quantIds, ...videoOnlyIds]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      _rocmUpscaleRestoreOrig(el);
+      for (const opt of [...(el.options || [])]) _rocmUpscaleRestoreOrig(opt);
     }
     return;
   }
   if (vu) {
     let target = String(u.upscaler || 'relayvsr').trim().toLowerCase();
-    if (target === 'relayvsr-x2' || target === 'relayvsr_x2') target = 'relayvsr';
-    if (target === 'seedvr2' || target === 'seedvr2_3b') target = 'seedvr2-3b';
-    if (target.includes('seedvr2')) {
-      if (!(target === 'seedvr2-3b' && seedSupported && seedReady)) {
+    if (inputIsImage) {
+      target = seedImageUsable ? 'seedvr2-3b' : 'relayvsr';
+      u.upscaler = target;
+      u.scale = 2;
+    } else {
+      if (target === 'relayvsr-x2' || target === 'relayvsr_x2') target = 'relayvsr';
+      if (target === 'seedvr2' || target === 'seedvr2_3b') target = 'seedvr2-3b';
+      if (target.includes('seedvr2')) {
+        if (!(target === 'seedvr2-3b' && seedSupported && seedReady)) {
+          target = relaySupported ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
+        }
+      } else if (!['relayvsr', 'relayvsr-x4'].includes(target)) {
         target = relaySupported ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
       }
-    } else if (!['relayvsr', 'relayvsr-x4'].includes(target)) {
-      target = relaySupported ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
+      if (target === 'relayvsr-x4' && (!relaySupported || !x4Ready)) target = sup.includes(2) ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
+      if (target === 'relayvsr' && !relaySupported) target = seedReady ? 'seedvr2-3b' : 'relayvsr';
+      if (target === 'relayvsr' && relaySupported && !sup.includes(2) && x4Ready) target = 'relayvsr-x4';
+      if (target === 'seedvr2-3b' && !(seedSupported && seedReady)) target = 'relayvsr';
+      u.upscaler = target;
+      u.scale = target === 'seedvr2-3b' ? 2 : (target === 'relayvsr-x4' ? 4 : 2);
     }
-    if (target === 'relayvsr-x4' && (!relaySupported || !x4Ready)) target = sup.includes(2) ? 'relayvsr' : (seedReady ? 'seedvr2-3b' : 'relayvsr');
-    if (target === 'relayvsr' && !relaySupported) target = seedReady ? 'seedvr2-3b' : 'relayvsr';
-    if (target === 'relayvsr' && relaySupported && !sup.includes(2) && x4Ready) target = 'relayvsr-x4';
-    if (target === 'seedvr2-3b' && !(seedSupported && seedReady)) target = 'relayvsr';
-    u.upscaler = target;
     const isSeed = target === 'seedvr2-3b';
-    u.scale = isSeed ? 2 : (target === 'relayvsr-x4' ? 4 : 2);
     const allowedQuant = isSeed
       ? (seedContract?.quant?.length ? seedContract.quant : ['auto', 'int8', 'bf16'])
       : (Array.isArray(vu.quant) ? vu.quant.map(v => String(v).toLowerCase()) : ['auto', 'int8', 'bf16']);
@@ -496,6 +588,23 @@ export function setRocmUpscaleControls(initial) {
       if (!vu) {
         dis = true;
         title = '当前 ROCm 引擎不支持独立视频超分';
+      } else if (inputIsImage) {
+        if (v.includes('7b')) {
+          dis = true;
+          title = seedSupported
+            ? 'ROCm 独立超分仅支持 SeedVR2 3B，不支持 7B Sharp'
+            : 'ROCm 独立超分仅支持 SeedVR2 3B';
+        } else if (v.includes('seedvr2')) {
+          dis = !seedImageUsable;
+          if (dis) {
+            if (!seedImageSupported) title = '当前 ROCm 引擎未声明 SeedVR2 3B 静态图像超分能力（seedvr2_image）';
+            else if (!seedImageFormatOk) title = '当前输入图像格式不支持 SeedVR2 3B 图像超分（仅支持 PNG / JPG / JPEG / WebP）';
+            else title = '缺少 SeedVR2 3B 主权重或 EMA VAE，未下载前不可用';
+          }
+        } else if (v === 'relayvsr-x4' || v === 'relayvsr' || v === 'relayvsr-x2') {
+          dis = true;
+          title = 'ROCm 图像超分仅支持 SeedVR2 3B，RelayVSR 不支持图片输入';
+        }
       } else if (v.includes('7b')) {
         dis = true;
         title = seedSupported
@@ -563,6 +672,17 @@ export function setRocmUpscaleControls(initial) {
     sel.value = String(u.scale);
     sel.disabled = true;
   }
+  for (const id of videoOnlyIds) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    _rocmUpscaleSaveOrig(el);
+    if (inputIsImage) {
+      el.disabled = true;
+      el.title = 'SeedVR2 单帧图像超分不使用视频编码或时序参数';
+    } else {
+      _rocmUpscaleRestoreOrig(el);
+    }
+  }
   const isRelay = !String(u.upscaler || '').toLowerCase().includes('seedvr2');
   document.getElementById('bUpRelayRow')?.classList?.toggle('hidden', !isRelay);
   document.getElementById('bUpSeedRow')?.classList?.toggle('hidden', isRelay);
@@ -581,6 +701,7 @@ export function renderUpscaleDrops() {
     const el = document.getElementById(id);
     if (el) { el.innerHTML = html; el.classList.toggle('filled', !!u.inputUrl); }
   });
+  if (rocmImageEngine() && typeof setRocmUpscaleControls === 'function') setRocmUpscaleControls(false);
   updateStepSummaries();
 }
 
@@ -612,9 +733,16 @@ if (typeof globalThis !== 'undefined') {
     rocmVideoUpscaleCapability,
     rocmUpscaleRelaySupported,
     rocmUpscaleSeedVr2Contract,
+    rocmUpscaleSeedVr2ImageContract,
     rocmSeedVr2Supported,
     rocmSeedVr2Ready,
     rocmSeedVr2Bf16Allowed,
+    rocmSeedVr2ImageSupported,
+    rocmSeedVr2ImageReady,
+    rocmSeedVr2ImageFormats,
+    rocmUpscaleImageExt,
+    rocmUpscaleIsImagePath,
+    rocmUpscaleInputIsImage,
     rocmUpscaleSupportedScales,
     rocmUpscaleReadyScales,
     rocmUpscaleBf16Allowed,
