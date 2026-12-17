@@ -2036,3 +2036,32 @@ test('ROCm SeedVR2 messages translate in en and stay symmetric across zh-CN/zh-T
     assert.notEqual(zhTw[zh],zh);
   }
 });
+
+test('ROCm SeedVR2 still-image messages translate in en and stay symmetric across zh-CN/zh-TW',async()=>{
+  const f=await fixture('en');
+  const en=JSON.parse(read('studio/static/locales/en.json'));
+  const zhCn=JSON.parse(read('studio/static/locales/zh-CN.json'));
+  const zhTw=JSON.parse(read('studio/static/locales/zh-TW.json'));
+  const expected={
+    'ROCm 图像超分仅支持 SeedVR2 3B，RelayVSR 不支持图片输入':
+      'ROCm image upscaling only supports SeedVR2 3B; RelayVSR does not support image input',
+    'ROCm RelayVSR 独立超分仅支持视频输入（MP4 / MOV / MKV / WEBM / AVI），不支持图片；图片超分请改用 SeedVR2 3B 或 CUDA 版。':
+      'ROCm RelayVSR standalone upscaling only supports video input (MP4 / MOV / MKV / WEBM / AVI), not images; use SeedVR2 3B or CUDA for image upscaling.',
+    '当前 ROCm 引擎未声明 SeedVR2 3B 静态图像超分能力（seedvr2_image）':
+      'The current ROCm engine does not declare SeedVR2 3B still-image upscaling (seedvr2_image)',
+    '当前输入图像格式不支持 SeedVR2 3B 图像超分（仅支持 PNG / JPG / JPEG / WebP）':
+      'The current input image format is not supported for SeedVR2 3B image upscaling (PNG / JPG / JPEG / WebP only)',
+    'ROCm 独立图像超分仅支持 SeedVR2 3B，不支持 SeedVR2 7B Sharp；请改用 SeedVR2 3B。':
+      'ROCm standalone image upscaling only supports SeedVR2 3B, not SeedVR2 7B Sharp; switch to SeedVR2 3B.',
+    'SeedVR2 单帧图像超分不使用视频编码或时序参数':
+      'SeedVR2 single-frame image upscaling does not use video encoding or temporal parameters',
+  };
+  for(const [zh,translated] of Object.entries(expected)){
+    assert.equal(en[zh],translated);
+    assert.ok(Object.hasOwn(zhCn,zh),zh);
+    assert.ok(Object.hasOwn(zhTw,zh),zh);
+    assert.equal(f.i18n.text(zh),translated,zh);
+    assert.equal(zhCn[zh],zh);
+    assert.notEqual(zhTw[zh],zh);
+  }
+});

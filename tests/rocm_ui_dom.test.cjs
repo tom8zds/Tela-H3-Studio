@@ -2870,4 +2870,315 @@ if (!CHROME) {
     } finally { await h2.close(); }
   });
 
+  test('ROCm SeedVR2 3B still images gate options, payloads and validation by input type', async () => {
+    const seedVu = {
+      available: true, target: 'video', models: ['relayvsr', 'seedvr2-3b'],
+      aliases: ['relayvsr', 'relayvsr-x2', 'relayvsr-x4', 'seedvr2', 'seedvr2-3b'],
+      scales: [2, 4], weights: ['int8_convrot', 'bf16'], quant: ['auto', 'int8', 'bf16'],
+      standalone: true, chained: false, image: false, seedvr2: true,
+      seedvr2_models: ['seedvr2-3b'], seedvr2_scales: [2],
+      seedvr2_weights: ['int8_convrot', 'bf16'], seedvr2_quant: ['auto', 'int8', 'bf16'],
+      seedvr2_color_fix: ['lab', 'wavelet', 'adain', 'off'], seedvr2_device_validated: false,
+      seedvr2_image: true,
+      seedvr2_image_formats: ['png', 'jpg', 'jpeg', 'webp'],
+      seedvr2_image_modes: ['x2'],
+      seedvr2_image_modifiers: ['x2', 'vae', 'quant', 'color-fix', 'tile', 'tile-overlap', 'noise', 'seed'],
+      seedvr2_image_single_frame: true, seedvr2_image_no_audio: true,
+      seedvr2_image_cli: 'tela render -i face.png --upscaler seedvr2-3b -o face_2x.png',
+      seedvr2_image_device_validated: false,
+      preserve_fps: true, preserve_audio: true, audio_codec: 'aac', output_format: 'mp4',
+      pix_fmt: ['yuv420p', 'yuv444p'], vram_budget: true, device_validated: false,
+      cli: 'tela render -i VIDEO --upscaler seedvr2-3b -o NEW.mp4',
+    };
+    const relayCkpt = {
+      filename: 'relayvsr_x2_lightx2v_int8_convrot.safetensors', family: 'relayvsr',
+      scale_factor: 2, precision: 'int8', compatible: true,
+    };
+    const relayVae = {
+      filename: 'relayvsr_flash_vae_x2_fp32.safetensors', family: 'relayvsr', upscale_factor: 2,
+    };
+    const seedCkpt = {
+      filename: 'seedvr2_3b_int8_convrot.safetensors', family: 'seedvr2', variant: '3b',
+      scale_factor: 2, precision: 'int8', supports_bf16_optout: false, compatible: true,
+    };
+    const seedVae = {
+      filename: 'seedvr2_ema_vae_fp16.safetensors', family: 'seedvr2', upscale_factor: 2,
+    };
+    const status = rocmStatus();
+    status.env.doctor.capabilities.video_upscale = seedVu;
+    status.models.available_upscalers = [relayCkpt, seedCkpt];
+    status.models.available_upscaler_vaes = [relayVae, seedVae];
+    status.models.rocm_upscale_supported_scales = [2, 4];
+    status.models.rocm_upscale_ready_scales = [2];
+    status.models.rocm_seedvr2_supported = true;
+    status.models.rocm_seedvr2_ready = true;
+    status.models.ready_for_seedvr2_3b = true;
+    status.models.rocm_seedvr2_image_supported = true;
+    status.models.rocm_seedvr2_image_ready = true;
+    status.models.ready_for_seedvr2_3b_image = true;
+    status.models.ready_for_seedvr2_7b = false;
+    const h = await startHarness(status);
+    try {
+      const noticeOpen = await h.eval(`(() => {
+        const b = document.getElementById('btnAckOfficialNotice');
+        if (!b) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`);
+      if (noticeOpen) {
+        await h.click('#btnAckOfficialNotice');
+        await h.eval('new Promise(r => setTimeout(r, 150))');
+      }
+      await h.eval('loadStatus()');
+      const res = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        const scope = globalThis;
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'relayvsr';
+        state.upscale.scale = 4;
+        state.upscale.quant = 'int8';
+        state.upscale.colorFix = 'wavelet';
+        state.upscale.batchSize = 5;
+        state.upscale.overlap = 0;
+        state.upscale.tile = 512;
+        state.upscale.tileOverlap = 64;
+        state.upscale.noise = 0.5;
+        setRocmUpscaleControls(false);
+        const engSnap = id => {
+          const el = document.getElementById(id);
+          return {
+            disabled: el.disabled, value: el.value,
+            opts: [...el.options].map(o => ({ v: o.value, d: o.disabled, t: o.title })),
+          };
+        };
+        const controlSnap = id => {
+          const el = document.getElementById(id);
+          return el ? { disabled: el.disabled, title: el.title, value: el.value } : null;
+        };
+        const out = {
+          helpers: {
+            imageSupported: rocmSeedVr2ImageSupported(),
+            imageReady: rocmSeedVr2ImageReady(),
+            imageFormats: rocmSeedVr2ImageFormats(),
+            inputIsImage: rocmUpscaleInputIsImage(),
+            pngImage: rocmUpscaleIsImagePath('/mock/face.png'),
+            videoImage: rocmUpscaleIsImagePath('/mock/clip.mp4'),
+            capImage: !!rocmUpscaleSeedVr2ImageContract(rocmVideoUpscaleCapability()),
+          },
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant },
+          bEngine: engSnap('bUpEngine'), pEngine: engSnap('puEngine'),
+          bQuant: engSnap('bUpQuant'),
+          bScale: { disabled: document.getElementById('bUpScale').disabled, value: document.getElementById('bUpScale').value },
+          pScale: { disabled: document.getElementById('puScale').disabled, value: document.getElementById('puScale').value },
+          rows: {
+            bRelayHidden: document.getElementById('bUpRelayRow').classList.contains('hidden'),
+            bSeedHidden: document.getElementById('bUpSeedRow').classList.contains('hidden'),
+            pRelayHidden: document.getElementById('puRelayOptsRow').classList.contains('hidden'),
+            pSeedHidden: document.getElementById('puSeedOptsRow').classList.contains('hidden'),
+          },
+          videoOnly: {
+            batch: controlSnap('puBatch'), overlap: controlSnap('puOverlap'),
+            crf: controlSnap('puCrf'), pix: controlSnap('puPixFmt'),
+          },
+          payload: buildTaskPayload(true),
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+        state.upscale.upscaler = 'seedvr2-7b';
+        out.validate7b = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.upscaler = 'relayvsr';
+        out.validateRelay = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.inputPath = '/mock/face.bmp';
+        state.upscale.inputName = 'face.bmp';
+        out.validateBmp = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        setRocmUpscaleControls(false);
+        out.bmp = {
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          opts: [...document.getElementById('puEngine').options].map(o => ({ v: o.value, d: o.disabled, t: o.title })),
+        };
+        state.upscale.inputPath = '/mock/face.jpg';
+        state.upscale.inputName = 'face.jpg';
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.scale = 2;
+        state.upscale.batchSize = 5;
+        setRocmUpscaleControls(false);
+        out.jpg = {
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+          payload: buildTaskPayload(true),
+        };
+        state.upscale.inputPath = '/mock/clip with space.mp4';
+        state.upscale.inputName = 'clip with space.mp4';
+        state.upscale.inputMediaType = 'video';
+        state.upscale.upscaler = 'seedvr2-3b';
+        state.upscale.scale = 2;
+        state.upscale.batchSize = 5;
+        state.upscale.overlap = 0;
+        state.upscale.colorFix = 'wavelet';
+        setRocmUpscaleControls(false);
+        out.video = {
+          state: { upscaler: state.upscale.upscaler, scale: state.upscale.scale },
+          opts: [...document.getElementById('puEngine').options].map(o => ({ v: o.value, d: o.disabled, t: o.title })),
+          rows: {
+            pRelayHidden: document.getElementById('puRelayOptsRow').classList.contains('hidden'),
+            pSeedHidden: document.getElementById('puSeedOptsRow').classList.contains('hidden'),
+          },
+          videoOnly: {
+            batch: controlSnap('puBatch'), overlap: controlSnap('puOverlap'),
+            crf: controlSnap('puCrf'), pix: controlSnap('puPixFmt'),
+          },
+          payload: buildTaskPayload(true),
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+        return out;
+      })()`);
+      assert.deepEqual(res.helpers, {
+        imageSupported: true, imageReady: true,
+        imageFormats: ['png', 'jpg', 'jpeg', 'webp'],
+        inputIsImage: true, pngImage: true, videoImage: false, capImage: true,
+      });
+      assert.deepEqual(res.state, { upscaler: 'seedvr2-3b', scale: 2, quant: 'int8' });
+      const pOpts = Object.fromEntries(res.pEngine.opts.map(o => [o.v, o]));
+      assert.equal(pOpts.relayvsr.d, true);
+      assert.match(pOpts.relayvsr.t, /仅支持 SeedVR2 3B.*RelayVSR 不支持图片输入/);
+      assert.equal(pOpts['seedvr2-3b'].d, false);
+      assert.equal(pOpts['seedvr2-7b'].d, true);
+      assert.match(pOpts['seedvr2-7b'].t, /7B Sharp/);
+      const bOpts = Object.fromEntries(res.bEngine.opts.map(o => [o.v, o]));
+      assert.equal(bOpts.relayvsr.d, true);
+      assert.equal(bOpts['seedvr2-3b'].d, false);
+      assert.equal(bOpts['seedvr2-7b'].d, true);
+      assert.deepEqual(res.bQuant.opts.find(o => o.v === 'bf16').d, true);
+      assert.deepEqual(res.bScale, { disabled: true, value: '2' });
+      assert.deepEqual(res.pScale, { disabled: true, value: '2' });
+      assert.deepEqual(res.rows, { bRelayHidden: true, bSeedHidden: false, pRelayHidden: true, pSeedHidden: false });
+      for (const key of ['batch', 'overlap', 'crf', 'pix']) {
+        assert.equal(res.videoOnly[key].disabled, true, key);
+        assert.match(res.videoOnly[key].title, /单帧图像超分不使用视频编码或时序参数/, key);
+      }
+      assert.equal(res.payload.upscaler, 'seedvr2-3b');
+      assert.equal(res.payload.scale, 2);
+      assert.equal(res.payload.color_fix, 'wavelet');
+      assert.equal(res.payload.detail, 1.0);
+      assert.equal(res.payload.interval, 15);
+      assert.equal(res.payload.batch_size, 0);
+      assert.equal(res.payload.overlap, 2);
+      assert.equal(res.payload.tile, 512);
+      assert.equal(res.payload.tile_overlap, 64);
+      assert.equal(res.payload.noise, 0.5);
+      assert.equal(res.payload.crf, 16);
+      assert.equal(res.payload.pix_fmt, 'yuv420p');
+      assert.equal(res.validate, '');
+      assert.match(res.validate7b, /仅支持 SeedVR2 3B/);
+      assert.match(res.validateRelay, /仅支持视频输入/);
+      assert.equal(res.jpg.validate, '');
+      assert.deepEqual(res.jpg.state, { upscaler: 'seedvr2-3b', scale: 2 });
+      assert.equal(res.jpg.payload.batch_size, 0);
+      assert.equal(res.jpg.payload.overlap, 2);
+      assert.match(res.validateBmp, /图像格式/);
+      assert.deepEqual(res.bmp.state, { upscaler: 'relayvsr', scale: 2 });
+      const bmpSeed = res.bmp.opts.find(o => o.v === 'seedvr2-3b');
+      assert.equal(bmpSeed.d, true);
+      assert.match(bmpSeed.t, /图像格式不支持/);
+      assert.deepEqual(res.video.state, { upscaler: 'seedvr2-3b', scale: 2 });
+      assert.equal(res.video.opts.find(o => o.v === 'relayvsr').d, false);
+      assert.equal(res.video.opts.find(o => o.v === 'seedvr2-3b').d, false);
+      assert.deepEqual(res.video.rows, { pRelayHidden: true, pSeedHidden: false });
+      for (const key of ['batch', 'overlap', 'crf', 'pix']) {
+        assert.equal(res.video.videoOnly[key].disabled, false, key);
+      }
+      assert.equal(res.video.payload.color_fix, 'wavelet');
+      assert.equal(res.video.payload.batch_size, 5);
+      assert.equal(res.video.payload.overlap, 0);
+      assert.equal(res.video.validate, '');
+
+      // Missing EMA VAE disables still-image SeedVR2 with a readable reason.
+      status.models.available_upscaler_vaes = [relayVae];
+      status.models.rocm_seedvr2_ready = false;
+      status.models.ready_for_seedvr2_3b = false;
+      status.models.rocm_seedvr2_image_ready = false;
+      status.models.ready_for_seedvr2_3b_image = false;
+      await h.eval('loadStatus()');
+      const missing = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'seedvr2-3b';
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'seedvr2-3b');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant };
+        const validateCoerced = FRONTEND_TASK_REGISTRY.upscale.validateSubmit();
+        state.upscale.upscaler = 'seedvr2-3b';
+        return {
+          ready: rocmSeedVr2ImageReady(),
+          optDisabled: opt.disabled, optTitle: opt.title, coerced, validateCoerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.equal(missing.ready, false);
+      assert.equal(missing.optDisabled, true);
+      assert.match(missing.optTitle, /缺少 SeedVR2 3B 主权重或 EMA VAE/);
+      assert.equal(missing.coerced.upscaler, 'relayvsr');
+      assert.match(missing.validateCoerced, /缺少 SeedVR2 3B 主权重或 EMA VAE/);
+      assert.match(missing.validate, /缺少 SeedVR2 3B 主权重或 EMA VAE/);
+
+      // Engine without seedvr2_image keeps image inputs closed for SeedVR2.
+      status.models.available_upscaler_vaes = [relayVae, seedVae];
+      status.models.rocm_seedvr2_ready = true;
+      status.models.ready_for_seedvr2_3b = true;
+      status.env.doctor.capabilities.video_upscale = { ...seedVu, seedvr2_image: false };
+      await h.eval('loadStatus()');
+      const noImageCap = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.png';
+        state.upscale.inputName = 'face.png';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'seedvr2-3b';
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'seedvr2-3b');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale, quant: state.upscale.quant };
+        state.upscale.upscaler = 'seedvr2-3b';
+        return {
+          supported: rocmSeedVr2ImageSupported(),
+          optDisabled: opt.disabled, optTitle: opt.title, coerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.equal(noImageCap.supported, false);
+      assert.equal(noImageCap.optDisabled, true);
+      assert.match(noImageCap.optTitle, /seedvr2_image/);
+      assert.equal(noImageCap.coerced.upscaler, 'relayvsr');
+      assert.match(noImageCap.validate, /仅支持视频输入/);
+
+      // Format subset: PNG-only capability disables JPG inputs with a readable title.
+      status.env.doctor.capabilities.video_upscale = { ...seedVu, seedvr2_image_formats: ['png'] };
+      await h.eval('loadStatus()');
+      const pngOnly = await h.eval(`(() => {
+        setTask('upscale'); setMode('pro', false);
+        state.upscale.inputPath = '/mock/face.jpg';
+        state.upscale.inputName = 'face.jpg';
+        state.upscale.inputMediaType = 'image';
+        state.upscale.upscaler = 'seedvr2-3b';
+        setRocmUpscaleControls(false);
+        const opt = [...document.getElementById('puEngine').options].find(o => o.value === 'seedvr2-3b');
+        const coerced = { upscaler: state.upscale.upscaler, scale: state.upscale.scale };
+        state.upscale.upscaler = 'seedvr2-3b';
+        return {
+          formats: rocmSeedVr2ImageFormats(),
+          optDisabled: opt.disabled, optTitle: opt.title, coerced,
+          validate: FRONTEND_TASK_REGISTRY.upscale.validateSubmit(),
+        };
+      })()`);
+      assert.deepEqual(pngOnly.formats, ['png']);
+      assert.equal(pngOnly.optDisabled, true);
+      assert.match(pngOnly.optTitle, /图像格式不支持/);
+      assert.deepEqual(pngOnly.coerced, { upscaler: 'relayvsr', scale: 2 });
+      assert.match(pngOnly.validate, /图像格式/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
 }
