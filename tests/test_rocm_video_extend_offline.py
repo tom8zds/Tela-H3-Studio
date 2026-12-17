@@ -71,6 +71,7 @@ if args[:1] != ["render"]:
 args = args[1:]
 
 EXT_ALLOWED = {"--models", "--checkpoint", "--text-encoder", "--video-vae", "--audio-vae",
+    "--tokenizer",
     "--size", "--frames", "--audio", "--sampler", "--steps", "--shift", "--cfg",
     "--seed", "--crf", "--pix-fmt", "--ffmpeg", "--ffprobe", "--prompt",
     "--prompt-neg", "--quant", "--extend", "--preview", "--vram-budget",
@@ -281,7 +282,10 @@ class RocmVideoExtendOfflineTests(unittest.TestCase):
         for name, target in (("ffmpeg", self.ffmpeg), ("ffprobe", self.ffprobe)):
             (self.bin_dir / name).symlink_to(target)
         self.models_dir = self.root / "models with space"
-        self.models_dir.mkdir(parents=True)
+        self.tok_dir = self.models_dir / "text_encoders" / "qwen25_tokenizer"
+        self.tok_dir.mkdir(parents=True)
+        (self.tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+        (self.tok_dir / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
         self.cfg_file = self.root / "studio_config.json"
         self.cfg_file.write_text(json.dumps({
             "models_dir": str(self.models_dir), "comfyui_fallback": False, "gpu_device": 0,
@@ -517,6 +521,8 @@ class RocmVideoExtendOfflineTests(unittest.TestCase):
             self.assertEqual(flags["--seed"], "42")
             self.assertEqual(flags["--crf"], "18")
             self.assertEqual(flags["--prompt"], "@prompt.txt")
+            self.assertEqual(flags["--tokenizer"], str(self.tok_dir))
+            self.assertIn(" ", flags["--tokenizer"])
             for forbidden in ("--dub", "--first-frame", "--last-frame", "--ref", "--lora",
                               "--video-preset", "--step-cache", "--knots"):
                 self.assertNotIn(forbidden, preview["cmd_display"])
@@ -582,6 +588,7 @@ class RocmVideoExtendOfflineTests(unittest.TestCase):
             self.assertEqual(len(caps), 1)
             cap0 = caps[0]
             self.assertEqual(cap0["parsed"]["--extend"], f"{up['path']}:22:at=-3")
+            self.assertEqual(cap0["parsed"]["--tokenizer"], str(self.tok_dir))
             self.assertEqual(cap0["extend"]["prefix_frames"], 48)
             self.assertEqual(cap0["extend"]["context_frames"], 22)
             self.assertEqual(cap0["extend"]["delivery_frames"], 24)

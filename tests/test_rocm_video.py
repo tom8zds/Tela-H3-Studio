@@ -1,5 +1,6 @@
 """Studio's ROCm video plan must match the narrower native CLI."""
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -11,6 +12,12 @@ from studio import app as studio
 
 class RocmVideoTests(unittest.TestCase):
     def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='rocm video unit-')
+        self.addCleanup(self._tmp.cleanup)
+        self.tok_dir = Path(self._tmp.name) / '模型 目录' / 'text_encoders' / 'qwen25_tokenizer'
+        self.tok_dir.mkdir(parents=True)
+        (self.tok_dir / 'vocab.json').write_text('{}', encoding='utf-8')
+        (self.tok_dir / 'merges.txt').write_text('#version: 0.2\n', encoding='utf-8')
         self.doc = dict(backend='rocm', hip_device_ok=True, gpu_count=1, gpu_device=0, vram_total_gb=16,
                         capabilities=dict(video=True, text_to_video=True, video_audio=True))
         self.scan = dict(available_dit=[
@@ -19,7 +26,8 @@ class RocmVideoTests(unittest.TestCase):
             dict(filename='fl2va', role='fl2va', precision='int4', rocm_video_int4=True, abs_path='extra/视频.safetensors')],
             available_text_encoders=[dict(filename='wrong',precision='w4a8'),dict(filename='int8',precision='int8')],
             catalog=[dict(id='video_vae_int8',installed=True,abs_path='vae/video.safetensors'),
-                     dict(id='audio_vae_fp32',installed=True,abs_path='extra/audio.safetensors')])
+                     dict(id='audio_vae_fp32',installed=True,abs_path='extra/audio.safetensors')],
+            qwen_tokenizer_dir=str(self.tok_dir))
         self.cfg = dict(models_dir='models',text_quant='auto',comfyui_fallback=False)
 
     def plan(self, **kwargs):
@@ -32,8 +40,10 @@ class RocmVideoTests(unittest.TestCase):
         p = self.plan()
         self.assertTrue(p['ok'],p['conflicts'])
         cmd = p['cmd']
+        self.assertIn(' ', cmd[cmd.index('--tokenizer') + 1])
         for flag,value in [('--checkpoint','extra/视频.safetensors'),('--text-encoder','int8'),
                            ('--audio-vae','extra/audio.safetensors'),('--video-vae','vae/video.safetensors'),
+                           ('--tokenizer',str(self.tok_dir)),
                            ('--frames','24'),('--seed','12345'),('--shift','6/3'),('--steps','25'),
                            ('--sampler','euler'),('--audio','generate'),('--size','256x256')]:
             self.assertEqual(cmd[cmd.index(flag)+1],value)
@@ -42,6 +52,43 @@ class RocmVideoTests(unittest.TestCase):
         studio._rocm_image_status(self.scan,self.doc['capabilities'])
         self.assertTrue(self.scan['ready_for_video'])
         self.assertFalse(self.scan['ready_for_image'])
+
+    def test_missing_tokenizer_blocks_with_readable_conflict_and_empty_cmd(self):
+        scan = dict(self.scan)
+        scan.pop('qwen_tokenizer_dir')
+        empty_models = Path(self._tmp.name) / 'empty models 目录'
+        empty_models.mkdir()
+        cfg = dict(self.cfg, models_dir=str(empty_models))
+        data = dict(prompt='一只猫', aspect='custom', size='256x256', seconds=1, seed=12345)
+        with patch.dict(os.environ, {'TELA_TOKENIZER': ''}, clear=False), \
+             patch.object(studio, 'scan_models_directory', return_value=scan), \
+             patch.object(studio, 'find_tool', return_value='ffmpeg'):
+            p = studio.compile_video_plan(studio.VideoGenReq(**data), cfg, self.doc, is_preview=True)
+        self.assertFalse(p['ok'])
+        self.assertEqual(p['cmd'], [])
+        self.assertEqual(p['cmd_display'], '')
+        self.assertIn('rocm_video_tokenizer', [c['id'] for c in p['conflicts']])
+        msg = ' '.join(c['message'] for c in p['conflicts'])
+        self.assertIn('models/text_encoders/qwen25_tokenizer', msg)
+        self.assertIn('TELA_TOKENIZER', msg)
+
+    def test_tokenizer_resolves_from_models_root_with_spaces(self):
+        scan = dict(self.scan)
+        scan.pop('qwen_tokenizer_dir')
+        models = Path(self._tmp.name) / 'models root 目录'
+        tok = models / 'text_encoders' / 'qwen25_tokenizer'
+        tok.mkdir(parents=True)
+        (tok / 'vocab.json').write_text('{}', encoding='utf-8')
+        (tok / 'merges.txt').write_text('#version: 0.2\n', encoding='utf-8')
+        cfg = dict(self.cfg, models_dir=str(models))
+        data = dict(prompt='一只猫', aspect='custom', size='256x256', seconds=1, seed=12345)
+        with patch.dict(os.environ, {'TELA_TOKENIZER': ''}, clear=False), \
+             patch.object(studio, 'scan_models_directory', return_value=scan), \
+             patch.object(studio, 'find_tool', return_value='ffmpeg'):
+            p = studio.compile_video_plan(studio.VideoGenReq(**data), cfg, self.doc, is_preview=True)
+        self.assertTrue(p['ok'], p['conflicts'])
+        self.assertEqual(p['cmd'][p['cmd'].index('--tokenizer') + 1], str(tok))
+        self.assertIn(' ', p['cmd'][p['cmd'].index('--tokenizer') + 1])
 
     def test_tea_requires_capability_and_sends_studio_threshold(self):
         self.assertFalse(self.plan(step_cache='tea')['ok'])

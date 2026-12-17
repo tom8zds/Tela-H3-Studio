@@ -6,6 +6,7 @@ Synthetic prefixes are generated with the local FFmpeg/ffprobe binaries.
 import copy
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +35,7 @@ VE = {
 # Flags the Rust `tela render --extend` parser accepts for extend jobs.
 EXTEND_ALLOWED_FLAGS = {
     "--models", "--checkpoint", "--text-encoder", "--video-vae", "--audio-vae",
+    "--tokenizer",
     "--size", "--frames", "--audio", "--sampler", "--steps", "--shift", "--cfg",
     "--seed", "--crf", "--pix-fmt", "--ffmpeg", "--ffprobe", "--prompt",
     "--prompt-neg", "--quant", "--extend", "--preview", "--vram-budget",
@@ -116,6 +118,10 @@ class RocmVideoExtendTests(unittest.TestCase):
                 video_extend=copy.deepcopy(VE),
             ),
         )
+        self.tok_dir = self.root / "模型 目录" / "text_encoders" / "qwen25_tokenizer"
+        self.tok_dir.mkdir(parents=True)
+        (self.tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+        (self.tok_dir / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
         self.scan = dict(
             available_dit=[
                 dict(filename="ref2va", role="ref2va", precision="int4", rocm_video_int4=True),
@@ -126,6 +132,7 @@ class RocmVideoExtendTests(unittest.TestCase):
                                      dict(filename="int8 te", precision="int8")],
             catalog=[dict(id="video_vae_int8", installed=True, abs_path="vae/video_int8.safetensors"),
                      dict(id="audio_vae_fp32", installed=True, abs_path="vae/audio_fp32.safetensors")],
+            qwen_tokenizer_dir=str(self.tok_dir),
         )
         self.cfg = dict(models_dir="models", text_quant="auto", comfyui_fallback=False)
 
@@ -261,6 +268,8 @@ class RocmVideoExtendTests(unittest.TestCase):
         self.assertEqual(flags["--text-encoder"], "int8 te")
         self.assertEqual(flags["--video-vae"], "vae/video_int8.safetensors")
         self.assertEqual(flags["--audio-vae"], "vae/audio_fp32.safetensors")
+        self.assertEqual(flags["--tokenizer"], str(self.tok_dir))
+        self.assertIn(" ", flags["--tokenizer"])
         self.assertEqual(flags["-o"], "outputs/videos/extend out.mp4")
         self.assertEqual(flags["--extend"], str(self.audio_clip))
         for forbidden in EXTEND_FORBIDDEN_FLAGS | {"--video-preset", "--step-cache"}:
@@ -329,6 +338,27 @@ class RocmVideoExtendTests(unittest.TestCase):
             self.assertFalse(p["ok"], bad_path)
             self.assertEqual(p["cmd"], [])
             self.assertTrue(any(c["id"].startswith("rocm_video_extend_clip") for c in p["conflicts"]), p["conflicts"])
+
+    def test_missing_tokenizer_blocks_with_readable_conflict_and_empty_cmd(self):
+        old_scan, old_cfg = self.scan, self.cfg
+        empty_models = self.root / "empty models 目录"
+        empty_models.mkdir()
+        scan = copy.deepcopy(old_scan)
+        scan.pop("qwen_tokenizer_dir", None)
+        try:
+            self.scan = scan
+            self.cfg = dict(old_cfg, models_dir=str(empty_models))
+            with patch.dict(os.environ, {"TELA_TOKENIZER": ""}, clear=False):
+                p = self.plan(extend_no_audio=True)
+        finally:
+            self.scan, self.cfg = old_scan, old_cfg
+        self.assertFalse(p["ok"])
+        self.assertEqual(p["cmd"], [])
+        self.assertEqual(p["cmd_display"], "")
+        self.assertIn("rocm_video_extend_tokenizer", self._ids(p))
+        msg = " ".join(c["message"] for c in p["conflicts"])
+        self.assertIn("models/text_encoders/qwen25_tokenizer", msg)
+        self.assertIn("TELA_TOKENIZER", msg)
 
     def test_context_frames_auto_explicit_and_at_boundaries(self):
         # P=48, N=24 -> G=39; auto K=min(P,G) aligned down to 5+17k = 39.

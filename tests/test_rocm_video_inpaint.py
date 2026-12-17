@@ -1,5 +1,6 @@
 """Offline unit tests for Studio's ROCm Video Inpaint compiler, capability gate and worker."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,8 +31,13 @@ class RocmVideoInpaintCompilerTests(unittest.TestCase):
         self.out = self.root / "output clip with space.mp4"
         for p in (self.canvas, self.mask, self.mask_video):
             p.write_bytes(b"placeholder")
+        self.models_dir = self.root / "models with space"
+        self.tok_dir = self.models_dir / "text_encoders" / "qwen25_tokenizer"
+        self.tok_dir.mkdir(parents=True)
+        (self.tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+        (self.tok_dir / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
         self.cfg = {
-            "models_dir": str(self.root / "models with space"),
+            "models_dir": str(self.models_dir),
             "text_quant": "auto",
             "comfyui_fallback": False,
             "ram_budget_mode": "off",
@@ -101,14 +107,14 @@ class RocmVideoInpaintCompilerTests(unittest.TestCase):
         data.update(overrides)
         return studio.VideoGenReq(**data)
 
-    def _plan(self, preview=False, doc=None, scan=None, req_overrides=None, **kwargs):
+    def _plan(self, preview=False, doc=None, scan=None, req_overrides=None, cfg=None, **kwargs):
         req = self._req(**(req_overrides or {}))
         out = "outputs/videos/preview.mp4" if preview else str(self.out)
         with patch.object(studio, "scan_models_directory", return_value=scan or self.scan), \
              patch.object(studio, "find_tool", side_effect=lambda name: f"/tools with space/{name}"), \
              patch.object(studio, "probe_media_file", side_effect=self._probe):
             return studio.compile_video_plan(
-                req, self.cfg, doc or self.doc, out_path_str=out, is_preview=preview, **kwargs)
+                req, cfg or self.cfg, doc or self.doc, out_path_str=out, is_preview=preview, **kwargs)
 
     def test_valid_plan_uses_engine_whitelist_and_preserves_spaces(self):
         plan = self._plan(req_overrides={
@@ -122,6 +128,7 @@ class RocmVideoInpaintCompilerTests(unittest.TestCase):
             ("--text-encoder", str(self.root / "models with space/text_encoders/qwen int8.safetensors")),
             ("--video-vae", str(self.root / "models with space/vae/video vae.safetensors")),
             ("--audio-vae", str(self.root / "models with space/vae/audio vae.safetensors")),
+            ("--tokenizer", str(self.tok_dir)),
             ("--canvas", str(self.canvas)),
             ("--mask", f"{self.mask}:invert:grow=4:feather=8"),
             ("--denoise", "0.72"), ("--diff-diffusion", "off"), ("--audio", "forced"),
@@ -138,6 +145,7 @@ class RocmVideoInpaintCompilerTests(unittest.TestCase):
                        "--window-frames", "--spill-dir", "--gpu-limit"):
             self.assertNotIn(banned, cmd)
         self.assertEqual(plan["effective"]["frames"], 24)
+        self.assertIn(" ", cmd[cmd.index("--tokenizer") + 1])
         self.assertEqual(plan["effective"]["padded_frames"], 39)
         self.assertEqual(plan["effective"]["rocm_workflow"], "Video Inpaint")
         self.assertFalse(plan["effective"]["device_validated"])
@@ -145,6 +153,22 @@ class RocmVideoInpaintCompilerTests(unittest.TestCase):
         for i, tok in enumerate(cmd):
             if tok.startswith("--") and i:
                 self.assertFalse(cmd[i + 1].startswith("--") if i + 1 < len(cmd) else False, tok)
+
+    def test_missing_tokenizer_blocks_with_readable_conflict_and_empty_cmd(self):
+        scan = json.loads(json.dumps(self.scan))
+        scan.pop("qwen_tokenizer_dir", None)
+        empty_models = self.root / "empty models 目录"
+        empty_models.mkdir()
+        cfg = dict(self.cfg, models_dir=str(empty_models))
+        with patch.dict(os.environ, {"TELA_TOKENIZER": ""}, clear=False):
+            p = self._plan(scan=scan, cfg=cfg)
+        self.assertFalse(p["ok"])
+        self.assertEqual(p["cmd"], [])
+        self.assertEqual(p["cmd_display"], "")
+        self.assertIn("rocm_video_inpaint_tokenizer", [c["id"] for c in p["conflicts"]])
+        msg = " ".join(c["message"] for c in p["conflicts"])
+        self.assertIn("models/text_encoders/qwen25_tokenizer", msg)
+        self.assertIn("TELA_TOKENIZER", msg)
 
     def test_grid_and_canvas_clamping(self):
         for seconds, expected_n, expected_g in [(1.0, 24, 39), (0.5, 12, 22)]:

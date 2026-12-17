@@ -370,6 +370,8 @@ class RocmVideoInpaintOfflineTests(unittest.TestCase):
             "diffusion_models/minimax-h3-fl2va-int4.safetensors",
             "diffusion_models/minimax-h3-ref2va-int4.safetensors",
             "text_encoders/qwen3vl_int8.safetensors",
+            "text_encoders/qwen25_tokenizer/vocab.json",
+            "text_encoders/qwen25_tokenizer/merges.txt",
             "vae/minimax_h3_video_vae_int8_convrot.safetensors",
             "vae/minimax_h3_audio_vae_fp32.safetensors",
         ):
@@ -646,6 +648,7 @@ class RocmVideoInpaintOfflineTests(unittest.TestCase):
             ("--canvas", canvas["path"]),
             ("--mask", f"{mask['path']}:invert:grow=4:feather=8"),
             ("--denoise", "0.72"), ("--diff-diffusion", "off"), ("--audio", "forced"),
+            ("--tokenizer", str(self.models_dir / "text_encoders" / "qwen25_tokenizer")),
             ("--size", "256x256"), ("--frames", "24"), ("--steps", "25"),
             ("--shift", "6/3"), ("--cfg", "1"), ("--seed", "42"),
             ("--sampler", "euler"), ("--crf", "18"), ("--pix-fmt", "yuv444p"),
@@ -660,6 +663,7 @@ class RocmVideoInpaintOfflineTests(unittest.TestCase):
             self.assertNotIn(banned, argv)
         self.assertIn(" ", canvas["path"])
         self.assertIn(" ", mask["path"])
+        self.assertIn(" ", argv[argv.index("--tokenizer") + 1])
         self.assertEqual(preview["effective"]["frames"], 24)
         self.assertEqual(preview["effective"]["padded_frames"], 39)
         self.assertFalse(preview["effective"]["device_validated"])
@@ -697,6 +701,8 @@ class RocmVideoInpaintOfflineTests(unittest.TestCase):
         self.assertEqual(cap["parsed"]["--mask"], f"{mask['path']}:invert:grow=4:feather=8")
         self.assertEqual(cap["parsed"]["--audio"], "forced")
         self.assertEqual(cap["parsed"]["--diff-diffusion"], "off")
+        self.assertEqual(cap["parsed"]["--tokenizer"],
+                         str(self.models_dir / "text_encoders" / "qwen25_tokenizer"))
         self.assertEqual(cap["out"], str(out_file))
         self.assertEqual(cap["prompt_text"], payload["prompt"])
         self.assertEqual(cap["mask"], {"path": mask["path"], "invert": True, "grow": 4,
