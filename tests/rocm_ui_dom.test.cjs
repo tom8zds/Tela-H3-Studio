@@ -1646,6 +1646,244 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+  test('ROCm video extend is gated on capabilities.video_extend and submits sanitized payloads', async () => {
+    const ve = {
+      supported: true, cli: 'render --extend', spec: '<path>[:<frames>][:at=<idx>][:no-audio]',
+      default_enabled: false, soft: false, rejected_modifiers: [':soft'],
+      at_range: '[-frames, frames]', minimum_prefix_frames: 5, continuous_context: true,
+      audio_context_modes: ['generate', 'generate+no-audio', 'none'], device_validated: false,
+    };
+    const status = rocmStatus();
+    status.env.doctor.capabilities.video_extend = { ...ve };
+    const h = await startHarness(status);
+    try {
+      const res = await h.eval(`(() => {
+        setTask('video');
+        setMode('pro', false);
+        const file = 'nested/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors';
+        const btn = (id) => {
+          const el = document.querySelector('#bVidSubSeg .seg-item[data-val="' + id + '"]');
+          return { disabled: el.disabled, title: el.title };
+        };
+        const pbtn = (id) => {
+          const el = document.querySelector('#pVidSubSeg .seg-item[data-val="' + id + '"]');
+          return { disabled: el.disabled, title: el.title };
+        };
+        const out = {
+          cap: !!rocmVideoExtendCapability(),
+          reason: rocmVideoExtendReason(),
+          btns: { extend: btn('extend'), inpaint: btn('inpaint'), shots: btn('shots'), dub: btn('dub'), standard: btn('standard') },
+          pbtns: { extend: pbtn('extend'), standard: pbtn('standard') },
+        };
+        // Selecting extend while a turbo route is active resets acceleration to native sampling.
+        state.video.submode = 'standard';
+        selectRocmAcceleration('tea', false);
+        out.turboBefore = rocmAcceleration.mode;
+        state.video.extendPath = '/mock/前续 clip:take 1.mp4';
+        state.video.extendUrl = '/mock/ext.mp4';
+        state.video.extendName = '前续 clip:take 1.mp4';
+        state.video.extendFrames = 22;
+        state.video.extendNoAudio = true;
+        state.video.extendSoft = true;
+        document.getElementById('bvExtSoft').checked = true;
+        setVidSubmode('extend');
+        setRocmVideoControls(false);
+        out.turboAfter = rocmAcceleration.mode;
+        out.accelHidden = document.getElementById('pvRocmAccelBox').classList.contains('hidden');
+        const softB = document.getElementById('bvExtSoft'), softP = document.getElementById('pvExtSoft');
+        out.soft = {
+          bDisabled: softB.disabled, pDisabled: softP.disabled, bChecked: softB.checked,
+          bTitle: softB.title, pTitle: softP.title, state: state.video.extendSoft,
+        };
+        out.hint = document.getElementById('bVidSubmodeHint').textContent;
+        out.pHint = document.getElementById('pVidSubmodeHint').textContent;
+        out.box = {
+          bExtHidden: document.getElementById('bv-ext-box').classList.contains('hidden'),
+          pExtHidden: document.getElementById('pv-ext-box').classList.contains('hidden'),
+        };
+        state.video.prompt = 'continue the cat';
+        setMode('beginner', false);
+        out.payloadBeginner = buildTaskPayload(true);
+        out.validateBeginner = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        out.previewNoClip = (() => {
+          const prev = state.video.extendPath;
+          state.video.extendPath = '';
+          const p = buildTaskPayload(false);
+          state.video.extendPath = prev;
+          return p;
+        })();
+        setMode('pro', false);
+        syncExtendField('at', '-3');
+        syncExtendField('frames', '22');
+        out.atValue = document.getElementById('pvExtAt').value;
+        out.payloadPro = buildTaskPayload(true);
+        state.video.extendSoft = true;
+        out.validateSoft = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.extendSoft = false;
+        out.validateOk = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.audioMode = 'none';
+        out.payloadNone = buildTaskPayload(true);
+        state.video.audioMode = 'generate';
+        out.payloadGenerate = buildTaskPayload(true);
+        // Restore payload while a legacy/invalid submode payload is loaded for extension.
+        out.payloadExtra = buildTaskPayload(true);
+        return out;
+      })()`);
+      assert.equal(res.cap, true);
+      assert.equal(res.reason, '');
+      assert.deepEqual(res.btns.extend, { disabled: false, title: '' });
+      assert.deepEqual(res.pbtns.extend, { disabled: false, title: '' });
+      assert.equal(res.btns.standard.disabled, false);
+      assert.equal(res.btns.inpaint.disabled, true);
+      assert.equal(res.btns.shots.disabled, true);
+      assert.equal(res.btns.dub.disabled, true);
+      assert.equal(res.turboBefore, 'tea');
+      assert.equal(res.turboAfter, 'off');
+      assert.equal(res.accelHidden, true);
+      assert.deepEqual(res.soft, {
+        bDisabled: true, pDisabled: true, bChecked: false,
+        bTitle: '当前 ROCm 引擎拒绝 :soft 软引导',
+        pTitle: '当前 ROCm 引擎拒绝 :soft 软引导', state: false,
+      });
+      assert.equal(res.hint, 'EXTEND · 仅交付新采样片段，未实机验证。');
+      assert.equal(res.pHint, res.hint);
+      assert.deepEqual(res.box, { bExtHidden: false, pExtHidden: false });
+      const pb = res.payloadBeginner;
+      assert.equal(pb.video_submode, 'extend');
+      assert.equal(pb.extend_clip, '/mock/前续 clip:take 1.mp4');
+      assert.equal(pb.extend_frames, 22);
+      assert.equal(pb.extend_at, null);
+      assert.equal(pb.extend_no_audio, true);
+      assert.equal(pb.extend_soft, false);
+      assert.equal(pb.lora, 'none');
+      assert.equal(pb.lora_mode, 'auto');
+      assert.equal(pb.step_cache, 'off');
+      assert.equal(pb.step_cache_thresh, null);
+      assert.equal(pb.rocm_video_preset, '');
+      assert.equal(pb.rocm_lightx_sol, false);
+      assert.equal(pb.rocm_lora_wmma, false);
+      assert.equal(pb.sampler, 'euler');
+      assert.equal(pb.knots, '');
+      assert.equal(pb.spark_mode, 'off');
+      assert.equal(pb.window_mode, 'off');
+      assert.equal(pb.audio_mode, 'generate');
+      assert.equal(res.validateBeginner, '');
+      assert.equal(res.previewNoClip.extend_clip, '<extend_clip>');
+      assert.equal(res.atValue, '-3');
+      assert.equal(res.payloadPro.extend_at, -3);
+      assert.equal(res.payloadPro.extend_frames, 22);
+      assert.equal(res.payloadPro.extend_clip, '/mock/前续 clip:take 1.mp4');
+      assert.match(res.validateSoft, /:soft/);
+      assert.equal(res.validateOk, '');
+      assert.equal(res.payloadNone.audio_mode, 'none');
+      assert.equal(res.payloadGenerate.audio_mode, 'generate');
+      assert.equal(res.payloadExtra.lora, 'none');
+
+      // Missing capability (old engine), unavailable contract and non-gfx1100 all disable
+      // the mode with readable reasons and block submit before any command is built.
+      delete h.state.status.env.doctor.capabilities.video_extend;
+      await h.eval('loadStatus()');
+      const noCap = await h.eval(`(() => {
+        setTask('video');
+        setMode('beginner', false);
+        state.video.extendPath = '/mock/前续 clip:take 1.mp4';
+        state.video.prompt = 'continue';
+        state.video.submode = 'extend';
+        setRocmVideoControls(false);
+        const el = document.querySelector('#bVidSubSeg .seg-item[data-val="extend"]');
+        return {
+          cap: !!rocmVideoExtendCapability(),
+          reason: rocmVideoExtendReason(),
+          disabled: el.disabled,
+          title: el.title,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          standardDisabled: document.querySelector('#bVidSubSeg .seg-item[data-val="standard"]').disabled,
+          payload: buildTaskPayload(true),
+        };
+      })()`);
+      assert.equal(noCap.cap, false);
+      assert.match(noCap.reason, /capabilities\.video_extend/);
+      assert.equal(noCap.disabled, true);
+      assert.match(noCap.title, /capabilities\.video_extend/);
+      assert.match(noCap.validate, /capabilities\.video_extend/);
+      assert.equal(noCap.standardDisabled, false);
+      assert.equal(noCap.payload.extend_clip, '/mock/前续 clip:take 1.mp4');
+
+      h.state.status.env.doctor.capabilities.video_extend = { ...ve, supported: false };
+      await h.eval('loadStatus()');
+      const unavailable = await h.eval(`(() => {
+        setTask('video');
+        setRocmVideoControls(false);
+        const el = document.querySelector('#pVidSubSeg .seg-item[data-val="extend"]');
+        return { cap: !!rocmVideoExtendCapability(), reason: rocmVideoExtendReason(), disabled: el.disabled, title: el.title };
+      })()`);
+      assert.equal(unavailable.cap, false);
+      assert.match(unavailable.reason, /supported/);
+      assert.equal(unavailable.disabled, true);
+      assert.match(unavailable.title, /supported/);
+
+      h.state.status.env.doctor.capabilities.video_extend = { ...ve };
+      h.state.status.env.doctor.gpu_arch = 'gfx1030';
+      await h.eval('loadStatus()');
+      const wrongArch = await h.eval(`(() => {
+        setTask('video');
+        setRocmVideoControls(false);
+        const el = document.querySelector('#bVidSubSeg .seg-item[data-val="extend"]');
+        return { cap: !!rocmVideoExtendCapability(), reason: rocmVideoExtendReason(), disabled: el.disabled, title: el.title };
+      })()`);
+      assert.equal(wrongArch.cap, false);
+      assert.match(wrongArch.reason, /gfx1100/);
+      assert.equal(wrongArch.disabled, true);
+      assert.match(wrongArch.title, /gfx1100/);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+
+    // CUDA keeps upstream extend controls untouched (no ROCm capability gate or payload sanitizing).
+    const cuda = cudaStatus();
+    const h2 = await startHarness(cuda);
+    try {
+      const res = await h2.eval(`(() => {
+        setTask('video');
+        setMode('beginner', false);
+        const btn = document.querySelector('#bVidSubSeg .seg-item[data-val="extend"]');
+        const out = {
+          cap: rocmVideoExtendCapability(),
+          reason: rocmVideoExtendReason(),
+          disabled: btn.disabled,
+          title: btn.title,
+          bSoftDisabled: document.getElementById('bvExtSoft').disabled,
+          pSoftDisabled: document.getElementById('pvExtSoft').disabled,
+        };
+        state.video.extendPath = '/cuda/clip with space.mp4';
+        state.video.extendFrames = 22;
+        state.video.extendNoAudio = true;
+        state.video.extendSoft = false;
+        setVidSubmode('extend');
+        state.video.lora = 'style.safetensors';
+        state.video.prompt = 'continue';
+        out.payload = buildTaskPayload(true);
+        out.hint = document.getElementById('bVidSubmodeHint').textContent;
+        out.validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        return out;
+      })()`);
+      assert.equal(res.cap, null);
+      assert.equal(res.reason, '');
+      assert.equal(res.disabled, false);
+      assert.equal(res.title, '');
+      assert.equal(res.bSoftDisabled, false);
+      assert.equal(res.pSoftDisabled, false);
+      assert.match(res.hint, /软引导/);
+      assert.equal(res.payload.video_submode, 'extend');
+      assert.equal(res.payload.extend_clip, '/cuda/clip with space.mp4');
+      assert.equal(res.payload.extend_frames, 22);
+      assert.equal(res.payload.extend_no_audio, true);
+      assert.equal(res.payload.lora, 'style.safetensors');
+      assert.equal(res.payload.rocm_video_preset, undefined);
+      assert.equal(res.validate, '');
+      assert.equal(h2.exceptions.length, 0, JSON.stringify(h2.exceptions));
+    } finally { await h2.close(); }
+  });
+
 
 
   test('ROCm video inpaint enables gfx1100 capability, prepares payload and submits through page flow', async () => {
