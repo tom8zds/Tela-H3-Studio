@@ -56,6 +56,8 @@ from studio.compilers.rocm_pipelines import (
     _rocm_video_env,
     _rocm_workflow_supported,
     _rocm_video_frames,
+    _rocm_video_extend_frames,
+    _rocm_video_extend_size,
 )
 from studio import rocm_session
 from studio.compilers.specs_features import (
@@ -844,14 +846,21 @@ def _worker_gen_video(
     run_req, actual_seed, orig_seed = _prepare_worker_seed(req, requested_seed)
 
     is_rocm_video = doc.get("backend") == "rocm"
-    target_size = _rocm_output_size(req) if is_rocm_video else resolve_video_size(req.aspect, req.mp, req.size)
-    frames = _rocm_video_frames(req.seconds) if is_rocm_video else seconds_to_h3_frames(req.seconds)
+    submode = (req.video_submode or "standard").strip().lower()
+    extend_p = (getattr(req, "extend_clip", "") or "").strip()
+    is_extend = (submode == "extend") or bool(extend_p)
+    is_rocm_extend = is_rocm_video and is_extend
+    if is_rocm_extend:
+        target_size = _rocm_video_extend_size(req)[0] or _rocm_output_size(req)
+        frames = _rocm_video_extend_frames(float(req.seconds))
+    else:
+        target_size = _rocm_output_size(req) if is_rocm_video else resolve_video_size(req.aspect, req.mp, req.size)
+        frames = _rocm_video_frames(req.seconds) if is_rocm_video else seconds_to_h3_frames(req.seconds)
     sec_tag = f"{req.seconds:g}"
     ts = datetime.datetime.now().strftime("%m%d_%H%M%S")
     auto_name = f"vid_{ts}_{sec_tag}s_{target_size}.mp4"
     out_path, out_rel, out_url = _resolve_worker_output_target("videos", req.out_name, auto_name, ".mp4")
 
-    submode = (req.video_submode or "standard").strip().lower()
     dub_p = (getattr(req, "dub_video", "") or "").strip()
     is_dub = (submode == "dub") or bool(dub_p)
     items = [x.strip() for x in req.ref_items if x.strip()]
@@ -887,7 +896,7 @@ def _worker_gen_video(
             eff_req = eff_req.model_copy(update={"audio_mode": "generate"})
             if tasks is not None:
                 tasks.log("提示：重绘底板无音轨，已自动切换为 AI 同步音频 (generate)。")
-    elif req.audio_mode == "forced":
+    elif req.audio_mode == "forced" and not is_rocm_extend:
         cand_vids = [_split_ref_item_spec(p)[0] for p in items if _is_video_path(p)]
         cand_auds = [_split_ref_item_spec(p)[0] for p in items if _is_audio_path(p)]
         if len(cand_auds) >= 2:
@@ -1115,6 +1124,12 @@ def _worker_gen_video(
                 except OSError:
                     pass
     if rc != 0 or not out_path.is_file():
+        if is_rocm_extend:
+            try:
+                if out_path.is_file():
+                    out_path.unlink()
+            except OSError:
+                pass
         err = tasks.last_tela_error() if tasks is not None else ""
         raise RuntimeError(f"视频生成失败：{err or '请点击上方日志查看详情'}")
 
@@ -1200,6 +1215,8 @@ def _worker_gen_video(
                               denoise=float(eff.get("denoise") or 0.0),
                               diff_diffusion=str(eff.get("diff_diffusion") or "auto"),
                               inpaint_device_validated=bool(eff.get("device_validated")))
+        if isinstance(eff.get("extend"), dict):
+            meta_extra["extend"] = eff["extend"]
     if submode == "shots" and norm_shots:
         total_sec = 0.0
         total_frames = 0
@@ -2152,6 +2169,10 @@ def _render_task_base_title(kind: str, req: Any, doc: dict[str, Any] | None = No
         if vsub == "dub" or (getattr(req, "dub_video", "") or "").strip():
             return "无损音频配音 (Dub)"
         if vsub == "extend" or (getattr(req, "extend_clip", "") or "").strip():
+            if (doc or {}).get("backend") == "rocm":
+                seconds = float(getattr(req, "seconds", 0) or 0)
+                frames = int(max(0.0, seconds) * 24 + 0.5) if seconds == seconds and abs(seconds) != float("inf") else 0
+                return f"视频无缝续写 (ROCm · {frames} 帧{step_tag})"
             frames = seconds_to_h3_frames(req.seconds)
             return f"视频无缝续写 ({req.seconds:g}秒 · {frames}帧{step_tag})"
         frames = seconds_to_h3_frames(req.seconds)

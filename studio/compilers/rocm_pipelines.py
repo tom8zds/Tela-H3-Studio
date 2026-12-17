@@ -9,10 +9,12 @@ import studio.app or studio.compilers.pipelines.
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
 
 from studio.catalog.definitions import MODEL_CATALOG
@@ -172,6 +174,281 @@ def _rocm_output_size(req: 'VideoGenReq') -> str:
     # Browser presets submit an empty size. API users may supply only size,
     # leaving the Pydantic defaults for aspect and mp in place.
     return (_parse_custom_size(req.size, min_side=256, max_side=2560) if req.size else '') or resolve_video_size(req.aspect, req.mp, req.size)
+
+
+_ROCM_VIDEO_EXTEND_CLI = 'render --extend'
+_ROCM_VIDEO_EXTEND_EXTS = ('.mp4', '.mov', '.mkv', '.webm', '.avi')
+_ROCM_VIDEO_EXTEND_MIN_PREFIX = 5
+_ROCM_VIDEO_EXTEND_AT_RE = re.compile(r'-?[0-9]+')
+
+
+def _rocm_video_extend_frames(seconds: float) -> int:
+    """Delivery frame count N for `--extend`; the engine accepts any N >= 2."""
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > 600:
+        raise ValueError('视频续写时长需大于 0 且不超过 600 秒')
+    return math.floor(seconds * 24 + 0.5)
+
+
+def _rocm_video_extend_grid_frames(frames: int) -> int:
+    """Internal sampling grid G = 5 + 17k covering the delivered frame count."""
+    n = max(0, int(frames or 0))
+    if n <= 5:
+        return 5
+    return 5 + 17 * ((n - 5 + 16) // 17)
+
+
+def _rocm_extend_clip_latent_frames(frames: int) -> int:
+    """Latent frame count for a `Clip` of K frames (tela-core video_encoder::Clip)."""
+    k = max(1, int(frames or 0))
+    if k == 1:
+        return 1
+    return ((k + 16) // 17) * 5 - 3
+
+
+def _rocm_extend_context_rows(w: int, h: int, frames: int) -> int:
+    return (w // 32) * (h // 32) * _rocm_extend_clip_latent_frames(frames)
+
+
+def _rocm_extend_audio_samples_until(frame: int) -> int:
+    """32 kHz mono sample boundary at a 24 fps frame edge (tela-core video_extend)."""
+    return (max(0, int(frame)) * 32000 + 12) // 24
+
+
+def _rocm_video_extend_size(req: 'VideoGenReq') -> tuple[str, int, int]:
+    """Resolve the extend target size; returns ('', w, h) when invalid.
+
+    The engine accepts 32-multiple sides from 64 to 4096. Studio presets stay
+    untouched; explicit custom sizes are validated instead of clamped.
+    """
+    size_raw = (req.size or '').strip()
+    if size_raw:
+        m = re.fullmatch(r'([0-9]{2,5})\s*[x×*]\s*([0-9]{2,5})', size_raw.lower())
+        if not m:
+            return '', 0, 0
+        w, h = int(m.group(1)), int(m.group(2))
+    else:
+        asp = (req.aspect or '').strip().lower()
+        mp = (req.mp or '').strip().lower()
+        if asp == 'custom' or mp == 'custom':
+            return '', 0, 0
+        size = resolve_video_size(req.aspect, req.mp, req.size)
+        try:
+            w, h = (int(x) for x in size.split('x'))
+        except ValueError:
+            return '', 0, 0
+    if not (64 <= w <= 4096 and 64 <= h <= 4096 and w % 32 == 0 and h % 32 == 0):
+        return '', w, h
+    return f'{w}x{h}', w, h
+
+
+def _rocm_video_extend_capability(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return `capabilities.video_extend` only for a declared gfx1100 ROCm contract.
+
+    `default_enabled=false` means the workflow stays opt-in rather than disabled;
+    `device_validated` is preserved verbatim and never promoted to true here.
+    """
+    if not isinstance(doc, dict) or doc.get('backend') != 'rocm':
+        return None
+    caps = doc.get('capabilities')
+    if not isinstance(caps, dict):
+        return None
+    ve = caps.get('video_extend')
+    if not isinstance(ve, dict) or ve.get('supported') is not True:
+        return None
+    cli = ve.get('cli')
+    if cli is not None and cli != _ROCM_VIDEO_EXTEND_CLI:
+        return None
+    if str(doc.get('gpu_arch') or '').split(':')[0] != 'gfx1100':
+        return None
+    return ve
+
+
+def _rocm_video_extend_reason(doc: dict[str, Any] | None) -> str:
+    if not isinstance(doc, dict) or doc.get('backend') != 'rocm':
+        return '当前不是 ROCm 引擎，无法使用视频续写。'
+    caps = doc.get('capabilities') if isinstance(doc.get('capabilities'), dict) else {}
+    ve = caps.get('video_extend')
+    if not isinstance(ve, dict):
+        return '当前 ROCm 引擎未声明视频续写能力（capabilities.video_extend），请更新引擎。'
+    if ve.get('supported') is not True:
+        return '当前 ROCm 引擎声明视频续写不可用（video_extend.supported 不为 true）。'
+    cli = ve.get('cli')
+    if cli is not None and cli != _ROCM_VIDEO_EXTEND_CLI:
+        return f'当前 ROCm 引擎的 video_extend.cli 不受支持：{cli}。'
+    arch = str(doc.get('gpu_arch') or '').split(':')[0]
+    if arch != 'gfx1100':
+        return f'ROCm 视频续写仅支持 gfx1100，当前设备：{arch or "未知"}。'
+    return ''
+
+
+def _rocm_video_extend_soft_supported(ve: dict[str, Any] | None) -> bool:
+    if not isinstance(ve, dict) or ve.get('soft') is not True:
+        return False
+    rejected = ve.get('rejected_modifiers')
+    return not (isinstance(rejected, list) and ':soft' in rejected)
+
+
+def _rocm_extend_has_video_ext(path: str) -> bool:
+    name = str(path or '').replace('\\', '/').rsplit('/', 1)[-1]
+    return Path(name).suffix.lower() in _ROCM_VIDEO_EXTEND_EXTS
+
+
+def _rocm_extend_is_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _rocm_extend_parse_spec(raw: str) -> dict[str, Any]:
+    """Mirror tela-core `ExtendSpec::parse` so Studio can round-trip paths safely."""
+    if not raw:
+        raise ValueError('missing --extend path')
+    path = raw
+    frames: int | None = None
+    at: int | None = None
+    no_audio = False
+    soft = False
+    while ':' in path:
+        head, tail = path.rsplit(':', 1)
+        if tail == 'soft':
+            if soft:
+                raise ValueError('duplicate --extend :soft')
+            soft = True
+            path = head
+        elif tail == 'no-audio':
+            if no_audio:
+                raise ValueError('duplicate --extend :no-audio')
+            no_audio = True
+            path = head
+        elif tail.startswith('at='):
+            if at is not None:
+                raise ValueError('duplicate --extend :at')
+            value = tail[3:]
+            if not value:
+                raise ValueError('invalid --extend :at=<idx>')
+            if not _ROCM_VIDEO_EXTEND_AT_RE.fullmatch(value):
+                raise ValueError(f'invalid --extend :at=<idx> value {value!r}')
+            at = int(value)
+            path = head
+        elif _rocm_extend_is_digits(tail):
+            if frames is not None:
+                raise ValueError('duplicate --extend frame count')
+            frames = int(tail)
+            path = head
+        elif tail.startswith('-') and _rocm_extend_is_digits(tail[1:]):
+            raise ValueError('--extend anchor frame count must be non-negative')
+        elif tail == '':
+            raise ValueError("empty --extend modifier after ':'")
+        elif _rocm_extend_has_video_ext(head):
+            raise ValueError(f'unsupported --extend modifier :{tail}')
+        else:
+            break
+    path = path.strip()
+    if not path:
+        raise ValueError('empty --extend path')
+    return {'path': path, 'frames': frames or 0, 'at': at,
+            'no_audio': no_audio, 'soft': soft}
+
+
+def _rocm_video_extend_spec(path: str, *, frames: int = 0, at: int | None = None,
+                            no_audio: bool = False) -> str:
+    spec = path
+    if frames > 0:
+        spec += f':{frames}'
+    if at is not None:
+        spec += f':at={int(at)}'
+    if no_audio:
+        spec += ':no-audio'
+    return spec
+
+
+def _rocm_extend_prefix_frames(meta: dict[str, Any]) -> int:
+    nb = int(meta.get('nb_frames') or 0)
+    dur = float(meta.get('duration') or 0.0)
+    fps = float(meta.get('fps') or 24.0)
+    if nb > 0 and abs(fps - 24.0) <= 0.01:
+        return nb
+    if dur > 0:
+        return int(round(dur * 24.0))
+    if nb > 0 and fps > 0:
+        return int(round(nb / fps * 24.0))
+    return 0
+
+
+def _rocm_extend_probe_streams(ffprobe_bin: str, path: Path) -> dict[str, Any]:
+    """Stream timing/audio details used by the extend preflight; empty on failure."""
+    out: dict[str, Any] = {}
+    if not ffprobe_bin:
+        return out
+    try:
+        proc = subprocess.run(
+            [str(ffprobe_bin), '-v', 'error', '-print_format', 'json', '-show_format',
+             '-show_streams', str(path)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+        )
+    except Exception:
+        return out
+    if proc.returncode != 0:
+        return out
+    try:
+        data = json.loads(proc.stdout or '{}')
+    except Exception:
+        return out
+    streams = data.get('streams') if isinstance(data, dict) else None
+    if not isinstance(streams, list):
+        return out
+    video = next((s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'video'), None)
+    audio = next((s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'audio'), None)
+    fmt = data.get('format') if isinstance(data.get('format'), dict) else {}
+
+    def _num(stream: dict[str, Any] | None, keys: tuple[str, ...]) -> float | None:
+        if not isinstance(stream, dict):
+            return None
+        for key in keys:
+            raw = stream.get(key)
+            if raw is None or raw == '':
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                return val
+        return None
+
+    if video is not None:
+        out['video_start'] = _num(video, ('start_time',))
+    if audio is not None:
+        out['has_audio'] = True
+        out['audio_start'] = _num(audio, ('start_time',))
+        out['audio_duration'] = _num(audio, ('duration',))
+        if out['audio_duration'] is None:
+            out['audio_duration'] = _num(fmt, ('duration',))
+        try:
+            out['audio_channels'] = int(audio.get('channels'))
+        except (TypeError, ValueError):
+            pass
+        try:
+            out['audio_rate'] = int(audio.get('sample_rate'))
+        except (TypeError, ValueError):
+            pass
+    else:
+        out['has_audio'] = False
+    return out
+
+
+def _rocm_video_extend_error_plan(conflicts: list[dict[str, Any]], eff: dict[str, Any],
+                                  summary: str) -> dict[str, Any]:
+    return {
+        'ok': False,
+        'cmd': [],
+        'cmd_display': '',
+        'effective': eff,
+        'vram_plan': {'summary': summary or 'ROCm · EXTEND', 'level': 'err'},
+        'conflicts': conflicts,
+        'model_conflicts': [],
+        'has_errors': bool(conflicts),
+        'has_hard_errors': bool(conflicts),
+        'has_warnings': False,
+    }
 
 
 # The catalog's alternate Pika HD export is distilled for eight steps.
@@ -1334,6 +1611,8 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
     canvas_p = (getattr(req, 'canvas_path', '') or '').strip()
     if submode == 'inpaint' or (canvas_p and submode not in ('extend', 'dub')):
         return _compile_rocm_video_inpaint(req, cfg, doc, output, prompt, negative, preview)
+    if submode == 'extend' or (getattr(req, 'extend_clip', '') or '').strip():
+        return _compile_rocm_video_extend(req, cfg, doc, output, prompt, negative, preview)
     conflicts = []
     def require(ok, cid, detail):
         if not ok:
@@ -1571,6 +1850,406 @@ def _compile_rocm_video(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, 
                 vram_plan={'summary':summary,'level':'err' if conflicts else 'ok','vram_budget':budget},
                 conflicts=conflicts,model_conflicts=[],has_errors=bool(conflicts),has_hard_errors=bool(conflicts),has_warnings=False)
 
+
+
+def _compile_rocm_video_extend(req: 'VideoGenReq', cfg: dict[str, Any], doc: dict[str, Any],
+                               output: str, prompt: str, negative: str, preview: bool) -> dict[str, Any]:
+    """Compile `tela render --extend <path>[:<frames>][:at=<idx>][:no-audio]` for gfx1100.
+
+    Rejects unsupported modifiers, mutual exclusions and capability gaps with
+    readable conflicts and never emits a partial command on rejection.
+    """
+    conflicts: list[dict[str, Any]] = []
+
+    def require(ok: Any, cid: str, detail: str, layer: str = 'L0') -> None:
+        if not ok:
+            _add_conflict(conflicts, cid=cid, layer=layer, severity='error', hard=True, message=detail)
+
+    doc = doc if isinstance(doc, dict) else {}
+    caps = doc.get('capabilities') if isinstance(doc.get('capabilities'), dict) else {}
+    ve = _rocm_video_extend_capability(doc)
+    gate_reason = _rocm_video_extend_reason(doc)
+    if ve is None:
+        require(False, 'rocm_video_extend_capability', gate_reason)
+    soft_allowed = _rocm_video_extend_soft_supported(ve)
+
+    require(doc.get('hip_device_ok') is not False, 'rocm_device_missing', '未找到所选 HIP 设备。')
+    require(caps.get('video') and caps.get('text_to_video'), 'rocm_video_missing',
+            '请更新支持文生视频的 ROCm 引擎。')
+    ffmpeg = app_attr('find_tool', _find_tool)('ffmpeg')
+    ffprobe = app_attr('find_tool', _find_tool)('ffprobe')
+    require(bool(ffmpeg), 'rocm_video_ffmpeg', '请安装包含 libx264 与 AAC 的 FFmpeg。')
+    require(bool(ffprobe), 'rocm_video_ffprobe', '前续视频片段预检需要 ffprobe。')
+
+    subs = (req.video_submode or 'standard').strip().lower()
+    if subs not in ('', 'standard', 'extend'):
+        require(False, 'rocm_video_extend_submode',
+                '视频续写模式不能与其他视频子模式混用，请切换到视频续写或清除其他子模式输入。')
+    if (req.dub_video or '').strip() or subs == 'dub':
+        require(False, 'rocm_video_extend_dub_mutex',
+                '`--extend` 视频续写与 `--dub` 无损配音互斥，不能同时使用。')
+    if ((req.first_frame or '').strip() or (req.last_frame or '').strip()
+            or (req.ref_image or '').strip() or any(str(x or '').strip() for x in req.ref_items)
+            or bool(getattr(req, 'refmods', None))):
+        require(False, 'rocm_video_extend_input_mutex',
+                '`--extend` 视频续写与首尾帧（FL2VA）、参考图/视频（--ref）及 RefMod 互斥，请移除这些输入。')
+    if ((req.canvas_path or '').strip() or (req.mask_path or '').strip()
+            or bool(getattr(req, 'facefix', False)) or subs == 'inpaint'):
+        require(False, 'rocm_video_extend_inpaint_mutex',
+                '`--extend` 视频续写与局部重绘（--canvas/--mask）互斥，请关闭局部重绘。')
+    if (getattr(req, 'shots', None) or []) or subs == 'shots':
+        require(False, 'rocm_video_extend_shots_mutex', '`--extend` 视频续写不支持故事板连拍。')
+    if ((req.lora or '').strip().lower() not in ('', 'auto', 'none')
+            or bool(getattr(req, 'rocm_lightx_sol', False)) or bool(getattr(req, 'rocm_lora_wmma', False))):
+        require(False, 'rocm_video_extend_lora_mutex',
+                '`--extend` 视频续写不支持 --lora 加速模型或 SOL/WMMA 快档，请选择原生采样。')
+    if ((getattr(req, 'lora2', '') or '').strip() not in ('', 'none')
+            or bool(getattr(req, 'extra_loras', None)) or (getattr(req, 'dwd_adapter', '') or '').strip() not in ('', 'none')
+            or bool(getattr(req, 'dials', None)) or (getattr(req, 'controlnet', 'off') or 'off').strip().lower() not in ('', 'off')
+            or (getattr(req, 'control_media', '') or '').strip()):
+        require(False, 'rocm_video_extend_adapter_mutex',
+                '`--extend` 视频续写不支持额外 LoRA、DWD、ControlNet、Dial 或控制素材。')
+    if (req.rocm_video_preset or '').strip():
+        require(False, 'rocm_video_extend_preset_mutex',
+                '`--extend` 视频续写不支持视频预设（--video-preset），请选择原生采样。')
+    cache = (req.step_cache or 'off').strip().lower() or 'off'
+    if cache != 'off' or req.step_cache_thresh is not None or req.step_cache_alpha is not None:
+        require(False, 'rocm_video_extend_step_cache_mutex',
+                '`--extend` 视频续写要求步间缓存为关闭（--step-cache off）。')
+    if ((getattr(req, 'upscaler', 'off') or 'off').strip().lower() not in ('', 'off', 'none')
+            or (getattr(req, 'latent_upscaler', 'off') or 'off').strip().lower() not in ('', 'off', 'none')
+            or (getattr(req, 'color_match', 'off') or 'off').strip().lower() not in ('', 'off')):
+        require(False, 'rocm_video_extend_post_mutex',
+                '`--extend` 视频续写不支持串联超分、潜空间二采或全图调色。')
+    soft_requested = bool(getattr(req, 'extend_soft', False))
+    if soft_requested:
+        require(False, 'rocm_video_extend_soft',
+                '当前 ROCm 引擎拒绝 --extend :soft 软引导（未实现软掩码语义）；请关闭软引导。')
+
+    audio_mode = (req.audio_mode or 'generate').strip().lower()
+    if audio_mode not in ('none', 'generate', 'auto') or (getattr(req, 'audio_file', '') or '').strip():
+        require(False, 'rocm_video_extend_audio',
+                '视频续写音频仅支持生成（generate）或静音（none），不支持外挂音频或 forced 模式。')
+    audio = 'none' if audio_mode == 'none' else 'generate'
+    no_audio_flag = bool(getattr(req, 'extend_no_audio', False))
+    audio_context = audio == 'generate' and not no_audio_flag
+    require(audio == 'none' or caps.get('video_audio'), 'rocm_video_audio_missing', '当前引擎只支持静音视频。')
+
+    clip_raw = (req.extend_clip or '').strip()
+    placeholder = clip_raw in ('', '<extend_clip>')
+    clip_path: Path | None = None
+    probe_ok = False
+    if not clip_raw:
+        require(False, 'rocm_video_extend_clip', '视频续写模式必须上传前续视频片段（--extend）。')
+    elif placeholder:
+        if not preview:
+            require(False, 'rocm_video_extend_clip', '视频续写模式必须上传前续视频片段（--extend）。')
+    else:
+        clip_path = Path(clip_raw)
+        require(not clip_raw.startswith('--'), 'rocm_video_extend_clip',
+                '前续视频片段路径不能以 -- 开头。')
+        require(clip_path.suffix.lower() in _ROCM_VIDEO_EXTEND_EXTS, 'rocm_video_extend_clip_format',
+                '前续视频片段须为本地 MP4 / MOV / MKV / WebM / AVI 视频。')
+        if clip_path.suffix.lower() in _ROCM_VIDEO_EXTEND_EXTS:
+            require(clip_path.is_file(), 'rocm_video_extend_clip_missing',
+                    f'找不到前续视频片段：{clip_raw}')
+            probe_ok = clip_path.is_file()
+
+    prefix_frames = 0
+    source_has_audio = False
+    stream_info: dict[str, Any] = {}
+    if probe_ok and clip_path is not None:
+        meta = app_attr('probe_media_file', _probe_media_file)(clip_path)
+        meta = meta if isinstance(meta, dict) else {}
+        if not meta.get('probed'):
+            require(False, 'rocm_video_extend_clip_probe', '无法读取前续视频片段（ffprobe 失败）。')
+        else:
+            prefix_frames = _rocm_extend_prefix_frames(meta)
+            source_has_audio = bool(meta.get('has_audio'))
+            require(prefix_frames >= _ROCM_VIDEO_EXTEND_MIN_PREFIX, 'rocm_video_extend_prefix',
+                    f'前续视频片段至少需要 5 帧连续画面（当前约 {prefix_frames} 帧）。')
+            stream_info = _rocm_extend_probe_streams(str(ffprobe or ''), clip_path)
+            if 'has_audio' in stream_info:
+                source_has_audio = bool(stream_info.get('has_audio'))
+
+    try:
+        frames = _rocm_video_extend_frames(float(req.seconds))
+    except ValueError as exc:
+        require(False, 'rocm_video_extend_frames', str(exc))
+        frames = 0
+    if frames and frames < 2:
+        require(False, 'rocm_video_extend_frames', f'视频续写交付帧数至少为 2 帧（当前 {frames} 帧）。')
+    grid_frames = _rocm_video_extend_grid_frames(frames) if frames > 0 else 5
+
+    raw_k = getattr(req, 'extend_frames', 0)
+    if isinstance(raw_k, bool) or not isinstance(raw_k, int):
+        try:
+            raw_k = int(raw_k or 0)
+        except (TypeError, ValueError):
+            raw_k = -1
+    context_frames = 0
+    if raw_k < 0:
+        require(False, 'rocm_video_extend_frames', '锚定帧数不能为负数。')
+    elif raw_k == 0:
+        if probed_source := (probe_ok and prefix_frames > 0):
+            available = min(prefix_frames, grid_frames)
+            if available < _ROCM_VIDEO_EXTEND_MIN_PREFIX:
+                require(False, 'rocm_video_extend_frames',
+                        '前续视频片段或目标帧数不足，无法自动选择 5 帧上下文。')
+            else:
+                context_frames = 5 + ((available - 5) // 17) * 17
+        elif frames > 0:
+            context_frames = grid_frames
+    elif raw_k < _ROCM_VIDEO_EXTEND_MIN_PREFIX:
+        require(False, 'rocm_video_extend_frames',
+                f'显式锚定帧数须为 0（自动）或至少 5 帧（当前 {raw_k} 帧）。')
+        context_frames = raw_k
+    else:
+        context_frames = raw_k
+        if probe_ok and prefix_frames > 0:
+            require(raw_k <= prefix_frames, 'rocm_video_extend_frames',
+                    f'锚定帧数 {raw_k} 超过前续视频片段按 24 fps 解码的前缀帧数 {prefix_frames} 帧。')
+
+    at_val = getattr(req, 'extend_at', None)
+    if at_val is not None:
+        if isinstance(at_val, bool) or not isinstance(at_val, int):
+            try:
+                if isinstance(at_val, float) and not at_val.is_integer():
+                    raise ValueError
+                at_val = int(at_val)
+            except (TypeError, ValueError):
+                require(False, 'rocm_video_extend_at', f'接缝位置 :at 须为整数（当前 {at_val!r}）。')
+                at_val = None
+    if at_val is not None and frames > 0 and not (-frames <= at_val <= frames):
+        require(False, 'rocm_video_extend_at', f'接缝位置 :at 须在 [-N, N] 范围内（当前 N={frames}，at={at_val}）。')
+
+    if audio_context and probe_ok:
+        require(source_has_audio, 'rocm_video_extend_audio_missing',
+                '当前前续视频片段没有音轨；请勾选 :no-audio 跳过原声参考，或将音频模式设为静音（--audio none）。')
+        if source_has_audio:
+            require(bool(stream_info), 'rocm_video_extend_clip_probe',
+                    '无法读取前续视频片段音频流信息（ffprobe 失败）。')
+            v_start = stream_info.get('video_start')
+            a_start = stream_info.get('audio_start')
+            require(v_start is not None and a_start is not None, 'rocm_video_extend_audio_sync',
+                    '前续视频片段缺少音画起始时间戳，无法校验 1 ms 同步限制；请重新封装或使用 :no-audio。')
+            if v_start is not None and a_start is not None:
+                delta = abs(float(v_start) - float(a_start))
+                require(delta <= 0.001, 'rocm_video_extend_audio_sync',
+                        f'前续视频片段音画起点相差 {delta * 1000:.2f} ms，超过 1 ms 同步限制；请对齐音轨或使用 :no-audio。')
+            channels = stream_info.get('audio_channels')
+            require(channels in (1, 2), 'rocm_video_extend_audio_format',
+                    f'前续视频片段音频须为单声道或双声道（当前 {channels} 声道），请转码或使用 :no-audio。')
+            rate = stream_info.get('audio_rate')
+            require(isinstance(rate, int) and 0 < rate <= 1_000_000, 'rocm_video_extend_audio_format',
+                    f'前续视频片段音频采样率无效（{rate}），请转码或使用 :no-audio。')
+            a_dur = stream_info.get('audio_duration')
+            if isinstance(a_dur, (int, float)) and math.isfinite(a_dur) and a_dur > 0 and prefix_frames > 0:
+                need_sec = prefix_frames / 24.0
+                require(float(a_dur) + 0.005 >= need_sec, 'rocm_video_extend_audio_short',
+                        f'前续视频片段音轨时长 {float(a_dur):.3f}s 短于前缀 {need_sec:.3f}s，无法覆盖上下文音频；'
+                        '请改用 :no-audio 或 --audio none。')
+        if prefix_frames > 0 and context_frames > 0:
+            window = (_rocm_extend_audio_samples_until(prefix_frames)
+                      - _rocm_extend_audio_samples_until(max(0, prefix_frames - context_frames)))
+            if window // 800 <= 0:
+                require(False, 'rocm_video_extend_audio_short',
+                        '前续视频片段音频上下文不足 800 采样（一个 25 ms 编码步）；请改用 :no-audio 或 --audio none。')
+
+    size, w, h = _rocm_video_extend_size(req)
+    if not size:
+        require(False, 'rocm_video_extend_size',
+                '自定义尺寸需填写宽和高（WxH，64–4096，32 的倍数）。' if w <= 0 and h <= 0
+                else f'视频续写尺寸须为 32 的倍数且在 64–4096 之间（当前 {w}x{h}）。')
+
+    rows = 0
+    if w > 0 and h > 0 and frames > 0:
+        rows = ((grid_frames - 5) // 17 * 5 + 2) * (w // 32) * (h // 32) + 2 * ((grid_frames * 5 + 1) // 3)
+        require(rows <= 65023, 'rocm_video_rows', '视频序列超过当前引擎容量，请降低尺寸或时长。')
+        context_rows = _rocm_extend_context_rows(w, h, context_frames) if context_frames > 0 else 0
+        audio_steps = 0
+        if audio_context and prefix_frames > 0 and context_frames > 0:
+            window = (_rocm_extend_audio_samples_until(prefix_frames)
+                      - _rocm_extend_audio_samples_until(max(0, prefix_frames - context_frames)))
+            audio_steps = window // 800
+        require(1 + rows + context_rows + 2 * audio_steps <= 65535, 'rocm_video_extend_rows',
+                f'续写联合序列超过引擎上限 65535 行（目标 {rows} + 上下文 {context_rows} + 音频 {2 * audio_steps}），'
+                '请降低尺寸、时长或锚定帧数。')
+
+    require(not (req.extra_args or '').strip(), 'rocm_video_extra', 'ROCm 视频请使用已支持的表单参数。')
+    require(preview or (req.prompt or '').strip(), 'rocm_video_prompt', '请输入视频提示词。')
+    cfg_val = float(req.cfg if req.cfg is not None else 1.0)
+    steps_val = int(req.steps or 0)
+    require(0 <= steps_val <= 1000 and math.isfinite(cfg_val) and cfg_val >= 1
+            and ((cfg_val > 1) == bool((req.prompt_neg or '').strip())), 'rocm_video_cfg',
+            '步数须为 1–1000 或自动。CFG 大于 1 时请填写负向提示词，CFG 为 1 时请留空。')
+    crf_val = int(req.crf if req.crf is not None else 16)
+    pix_fmt = req.pix_fmt if req.pix_fmt in ('yuv420p', 'yuv444p') else 'yuv420p'
+    require(0 <= crf_val <= 51 and req.pix_fmt in ('yuv420p', 'yuv444p'), 'rocm_video_format', '请检查 CRF 和色彩格式。')
+    shift = (req.shift or '').strip() or '6/3'
+    try:
+        sv, sa = map(float, shift.split('/'))
+        valid_shift = all(math.isfinite(v) and v > 0 for v in (sv, sa))
+    except ValueError:
+        valid_shift = False
+    require(valid_shift, 'rocm_video_shift', '请填写两项正数偏移，例如 6/3。')
+    sampler_in = (req.sampler or '').strip().lower()
+    require(sampler_in in ('', 'auto', 'euler'), 'rocm_video_sampling',
+            'ROCm 视频续写仅支持 Euler 采样器。')
+    require(not (req.knots or '').strip() and (req.spark_mode or 'auto').strip().lower() in ('auto', 'off')
+            and (req.window_mode or 'auto').strip().lower() in ('auto', 'off')
+            and '||' not in (req.prompt or ''), 'rocm_video_sampling',
+            'ROCm 视频续写请关闭自定义 Sigmas、Spark、分窗与 || 分段。')
+    require(req.dit_quant in ('auto', 'w4a8', 'int4') and req.vae_dec_quant in ('auto', 'int8')
+            and req.cuda_graph in ('off', 'auto')
+            and _normalize_text_quant(cfg.get('text_quant') or 'auto') in ('auto', 'int8'),
+            'rocm_video_precision', '请选择分组 INT4 底座、INT8 文本塔和 INT8 视频 VAE。')
+    gfx11 = str(doc.get('gpu_arch', '')).split(':')[0] == 'gfx1100'
+    advertised = caps.get('video_attention')
+    attention_modes = [v for v in ('bf16', 'bf16-wmma')
+                       if isinstance(advertised, list) and v in advertised]
+    def supports(field: str, value: str) -> bool:
+        return gfx11 and isinstance(caps.get(field), list) and value in caps[field]
+    require(not getattr(req, 'rocm_vae_ck', False) or supports('video_vae_attention', 'ck-int8'),
+            'rocm_video_vae_ck', '快速解码需要支持 CK INT8 视频 VAE 的 gfx1100 引擎。')
+    attention_modes.extend(v for v in ('ck-int8-tiled', 'ck-sol-tiled') if supports('video_attention', v))
+    attention = req.attn_quant or 'auto'
+    require(attention == 'auto' or attention in (attention_modes or ['bf16']),
+            'rocm_video_attention', '当前引擎不支持所选的视频注意力模式。')
+
+    models = str(cfg.get('models_dir') or '')
+    scan = app_attr('scan_models_directory', _scan_models_directory)(
+        Path(models) if models else None, gpu_cc=0,
+        extra_roots=app_attr('_fallback_model_roots', _fallback_model_roots)(cfg, doc),
+        tela_version=str(doc.get('tela_version', '')),
+    )
+    scan = scan if isinstance(scan, dict) else {}
+    def select(name: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+        if name in ('', 'auto'):
+            return records[0] if records else {}
+        return next((r for r in records if name in (r.get('filename'), r.get('abs_path'))), {})
+    dit = select(req.checkpoint, _rocm_video_dits(scan))
+    te = select(req.text_encoder, [x for x in scan.get('available_text_encoders', []) if x.get('precision') == 'int8'])
+    catalog = {c['id']: c for c in scan.get('catalog', []) if c.get('installed')}
+    require(bool(dit), 'rocm_video_dit', '视频续写需要已安装的 FL2VA 或 Ref2VA 分组 INT4 视频底座，建议选择自动。')
+    require(bool(te), 'rocm_video_text', '需要已安装的 Qwen3-VL INT8 文本编码器。')
+    require('video_vae_int8' in catalog, 'rocm_video_vae', '需要 INT8 ConvRot 视频 VAE。')
+    require(audio == 'none' or 'audio_vae_fp32' in catalog, 'rocm_audio_vae', '有声视频需要 FP32 音频 VAE。')
+
+    def model_spec(item: dict[str, Any]) -> str:
+        return str(item.get('abs_path') or item.get('matched_file') or item.get('filename') or 'auto')
+
+    spec_path = clip_raw or '<extend_clip>'
+    spec_frames = raw_k if raw_k > 0 else 0
+    extend_spec = _rocm_video_extend_spec(spec_path, frames=spec_frames, at=at_val, no_audio=no_audio_flag)
+    try:
+        parsed_spec = _rocm_extend_parse_spec(extend_spec)
+        safe_spec = (parsed_spec['path'] == spec_path and parsed_spec['frames'] == spec_frames
+                     and parsed_spec['at'] == at_val and parsed_spec['no_audio'] == no_audio_flag
+                     and not parsed_spec['soft'])
+    except ValueError:
+        safe_spec = False
+    if not safe_spec:
+        require(False, 'rocm_video_extend_clip',
+                f'前续视频片段路径包含无法安全解析的冒号修饰符，请重命名后再续写：{clip_raw}。')
+
+    steps = steps_val or 25
+    eff_at = 0 if at_val is None else int(at_val)
+    context_end = eff_at if eff_at >= 0 else (frames + eff_at)
+    extend_meta: dict[str, Any] = {
+        'spec': extend_spec,
+        'path': clip_raw,
+        'prefix_frames': prefix_frames,
+        'known_prefix_frames': prefix_frames,
+        'known_prefix_source_range': [0, prefix_frames] if probe_ok else [],
+        'context_frames': context_frames,
+        'context_source_range': [max(0, prefix_frames - context_frames), prefix_frames]
+                               if probe_ok and context_frames > 0 else [],
+        'context_timeline_range': [context_end - context_frames, context_end]
+                                  if frames > 0 and context_frames > 0 else [],
+        'context_end': context_end,
+        'at': at_val,
+        'delivery_frames': frames,
+        'delivery_source_range': [prefix_frames, prefix_frames + frames] if probe_ok and frames > 0 else [],
+        'sampling_frames': grid_frames,
+        'target_size': [w, h] if w > 0 and h > 0 else [],
+        'audio_context': audio_context,
+        'no_audio': no_audio_flag,
+        'source_has_audio': source_has_audio,
+        'audio_output': audio != 'none',
+        'device_validated': bool(ve.get('device_validated') is True) if isinstance(ve, dict) else False,
+        'default_enabled': bool(ve.get('default_enabled') is True) if isinstance(ve, dict) else False,
+        'soft_supported': soft_allowed,
+    }
+    eff = dict(
+        checkpoint=str(dit.get('filename') or 'auto'), ckpt_role=str(dit.get('role') or ''), ckpt_precision='int4',
+        attn_quant=(attention if attention != 'auto' else caps.get('video_attention_default', 'bf16')),
+        rocm_video_preset='', rocm_lightx_sol=False, rocm_vae_ck=bool(getattr(req, 'rocm_vae_ck', False)),
+        rocm_lora_wmma=False, step_cache_alpha=None, lora='none', lora_strength=None, lora_mode='none',
+        step_cache='off', step_cache_thresh=None, video_submode='extend', rocm_workflow='EXTEND',
+        visual_inputs=0, reference_videos=0, size=size, frames=frames, padded_frames=grid_frames,
+        steps=steps, sampler='euler', knots='', audio_arg=audio, cfg=cfg_val, shift=shift,
+        use_window=False, vram_budget='', gpu_device=int(doc.get('gpu_device') or 0),
+        gpu_count=int(doc.get('gpu_count') or 1),
+        extend_spec=extend_spec, extend_clip=clip_raw, extend_frames=raw_k,
+        extend_context_frames=context_frames, extend_delivery_frames=frames,
+        extend_sampling_frames=grid_frames, extend_prefix_frames=prefix_frames,
+        extend_at=at_val, extend_no_audio=no_audio_flag, extend_soft=False,
+        extend_audio_context=audio_context,
+        extend_device_validated=extend_meta['device_validated'],
+        extend_default_enabled=extend_meta['default_enabled'],
+        extend_soft_supported=soft_allowed,
+        extend=extend_meta,
+    )
+    summary = (f'ROCm · EXTEND · 交付 {frames} 帧 · 采样 {grid_frames} 帧 · 上下文 {context_frames} 帧'
+               f' · 至少 {rows} 行 · Euler {steps} 步 · {audio}'
+               + (' · 实机未验证' if not extend_meta['device_validated'] else ''))
+    if conflicts:
+        eff['vram_budget'] = ''
+        return _rocm_video_extend_error_plan(conflicts, eff, summary)
+
+    cmd = [str(_tela_exe()), 'render', *app_attr('_device_cli_flags', _device_cli_flags)(doc, cfg)]
+    if models:
+        cmd += ['--models', models]
+    cmd += ['--checkpoint', model_spec(dit), '--text-encoder', model_spec(te),
+            '--video-vae', model_spec(catalog.get('video_vae_int8', {}))]
+    if audio == 'generate':
+        cmd += ['--audio-vae', model_spec(catalog.get('audio_vae_fp32', {}))]
+    cmd += ['--size', size, '--frames', str(frames), '--audio', audio, '--sampler', 'euler',
+            '--steps', str(steps), '--shift', shift, '--cfg', f'{cfg_val:g}', '--seed', str(req.seed),
+            '--crf', str(crf_val), '--pix-fmt', pix_fmt, '--ffmpeg', str(ffmpeg or 'ffmpeg'),
+            '--ffprobe', str(ffprobe or 'ffprobe'), '--prompt', prompt]
+    if cfg_val > 1:
+        cmd += ['--prompt-neg', negative or '@negative.txt']
+    if attention in attention_modes:
+        cmd += ['--quant', f'attn={attention}']
+    cmd += ['--extend', extend_spec]
+    if caps.get('video_preview'):
+        cmd += ['--preview', 'on']
+    policy = cfg.get('vram_policy', 'auto')
+    mode = cfg.get('vram_budget_mode', 'recommended')
+    budget = ''
+    if mode == 'custom' and cfg.get('vram_budget_custom_gb'):
+        budget = _format_vram_budget_gb(float(cfg['vram_budget_custom_gb']))
+    elif mode == 'low' or policy == 'low_vram':
+        budget = compute_vram_budget_presets(float(doc.get('vram_total_gb') or 0))['low_flag']
+    if budget:
+        eff['vram_budget'] = budget
+        cmd += ['--vram-budget', budget]
+    cmd += compute_ram_budget_flags(cfg, spill_dir_supported=False)
+    cmd += ['-o', output]
+    return {
+        'ok': True,
+        'cmd': cmd,
+        'cmd_display': _format_cmd_display(cmd),
+        'effective': eff,
+        'vram_plan': {'summary': summary, 'level': 'ok', 'vram_budget': budget},
+        'conflicts': conflicts,
+        'model_conflicts': [],
+        'has_errors': False,
+        'has_hard_errors': False,
+        'has_warnings': False,
+    }
 
 
 def _rocm_image_dits(scan: dict[str, Any], caps: dict[str, Any]) -> list[dict[str, Any]]:
