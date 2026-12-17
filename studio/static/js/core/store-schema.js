@@ -362,6 +362,26 @@ export function rocmT2V() {
 export function rocmVideoGuide() {
   return rocmT2V() && _rocmAppStatus()?.env?.doctor?.capabilities?.video_reference_files === true;
 }
+export function rocmVideoExtendCapability() {
+  if (!rocmImageEngine()) return null;
+  const doctor = _rocmAppStatus()?.env?.doctor;
+  const ve = doctor?.capabilities?.video_extend;
+  if (!ve || typeof ve !== 'object' || ve.supported !== true) return null;
+  if (ve.cli != null && ve.cli !== 'render --extend') return null;
+  if (String(doctor?.gpu_arch || '').split(':')[0] !== 'gfx1100') return null;
+  return ve;
+}
+export function rocmVideoExtendReason() {
+  if (!rocmImageEngine()) return '';
+  const doctor = _rocmAppStatus()?.env?.doctor;
+  const ve = doctor?.capabilities?.video_extend;
+  if (!ve || typeof ve !== 'object') return '当前 ROCm 引擎未声明视频续写能力（capabilities.video_extend），请更新引擎。';
+  if (ve.supported !== true) return '当前 ROCm 引擎声明视频续写不可用（video_extend.supported 不为 true）。';
+  if (ve.cli != null && ve.cli !== 'render --extend') return '当前 ROCm 引擎的 video_extend.cli 不受支持：' + String(ve.cli) + '。';
+  const arch = String(doctor?.gpu_arch || '').split(':')[0];
+  if (arch !== 'gfx1100') return 'ROCm 视频续写仅支持 gfx1100，当前设备：' + (arch || '未知') + '。';
+  return '';
+}
 export function rocmSwapAllowedAttention() {
   const caps = _rocmAppStatus()?.env?.doctor?.capabilities;
   const allowed = ['bf16', 'bf16-wmma', 'int8', 'ck-int8-tiled'];
@@ -533,6 +553,7 @@ export function rocmVideoHint(sub) {
     if (rocmImageEngine() && !rocmVideoInpaint()) return rocmVideoInpaintReason();
     if (rocmImageEngine()) return 'ROCm · 视频局部重绘：基于原视频底板（--canvas）与遮罩（--mask）局部替换，保留原音轨或选择 AI 生成、静音。';
   }
+  if (sub === 'extend') return 'EXTEND · 仅交付新采样片段，未实机验证。';
   if (sub === 'multiref' && rocmVideoGuide()) return 'Ref2VA · 9 张图片和 1 段视频以内。<Video 1> 仅参考画面，输出音频可选生成或静音。';
   if (sub === 'multiref') return 'Ref2VA · 1–9 张图片，按顺序使用 <Picture 1>、<Picture 2> 指定主体。';
   if (sub === 'fl2va') return 'FL2VA · 可单独上传首帧、尾帧，或同时上传两张。图片按目标画幅居中裁切。';
@@ -626,7 +647,8 @@ export function syncRocmAcceleration() {
   const a = rocmAcceleration;
   const status = _rocmAppStatus();
   const caps = status?.env?.doctor?.capabilities || {};
-  const active = rocmT2V();
+  const active = rocmT2V() && state.video.submode !== 'extend';
+  if (rocmT2V() && state.video.submode === 'extend' && a.mode !== 'off') selectRocmAcceleration('off', false);
   const tea = active && Array.isArray(caps.video_step_cache) && caps.video_step_cache.includes('tea');
   const inferRole = typeof globalThis.inferVideoTargetRoleJs === 'function' ? globalThis.inferVideoTargetRoleJs() : 'fl2va';
   const inpaintMode = active && state.video.submode === 'inpaint';
@@ -697,6 +719,9 @@ export function rocmSamplingParams() {
     return { lora: 'none', lora_mode: 'auto', lora_strength: 1, step_cache: 'off', step_cache_thresh: null };
   }
   if (!rocmT2V()) return {};
+  if (state.video.submode === 'extend') {
+    return { lora: 'none', lora_mode: 'auto', lora_strength: 1, step_cache: 'off', step_cache_thresh: null };
+  }
   const a = rocmAcceleration;
   const turbo = rocmAdapter(a.mode);
   const preset = a.mode === 'czx15' ? (a.route === 'fast' ? 'czx15-fast' : 'czx15')
@@ -831,12 +856,27 @@ export function setRocmVideoControls(initial) {
   document.documentElement?.classList?.toggle('rocm-i2v', active && caps.image_to_video === true);
   syncRocmVideoAttention(document.getElementById('pvAttnQuant'));
   const enabled = { standard: true, fl2va: caps.video_keyframes === true, multiref: caps.reference_to_video === true,
-    inpaint: rocmVideoInpaint() };
+    inpaint: rocmVideoInpaint(),
+    extend: !!rocmVideoExtendCapability() };
   const segBtns = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bVidSubSeg .seg-item,#pVidSubSeg .seg-item')] : [];
   for (const btn of segBtns) {
     btn.disabled = active && !enabled[btn.dataset?.val];
+    if (btn.dataset?.val === 'extend') btn.title = active && !enabled.extend ? rocmVideoExtendReason() : '';
     if (btn.dataset?.val === 'standard') btn.textContent = active && !caps.image_to_video ? '文生视频' : '文生 / 单图';
+  }
+  const extCap = active ? rocmVideoExtendCapability() : null;
+  const softRejected = Array.isArray(extCap?.rejected_modifiers) && extCap.rejected_modifiers.includes(':soft');
+  const softAllowed = !active || (extCap?.soft === true && !softRejected);
+  for (const id of ['bvExtSoft', 'pvExtSoft']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = !softAllowed;
+    el.title = softAllowed ? '' : '当前 ROCm 引擎拒绝 :soft 软引导';
+    if (!softAllowed && el.checked) {
+      el.checked = false;
+      if (typeof globalThis.syncExtendField === 'function') globalThis.syncExtendField('soft', false);
+    }
   }
   const boxes = typeof document.querySelectorAll === 'function'
     ? [...document.querySelectorAll('#bv-multi-box .drop,#pv-multi-box .drop')] : [];
@@ -1708,6 +1748,8 @@ Object.assign(globalThis, {
   rocmVideoInpaintReason,
   syncRocmVideoInpaintGate,
   rocmVideoGuide,
+  rocmVideoExtendCapability,
+  rocmVideoExtendReason,
   rocmSwapAllowedAttention,
   ROCM_SWAP_ENGINE_ORDER,
   ROCM_SWAP_ENGINE_LABELS,

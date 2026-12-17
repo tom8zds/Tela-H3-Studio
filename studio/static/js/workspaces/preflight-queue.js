@@ -6,6 +6,7 @@
 import {
   state, DEFAULT_STEP, SchemaMigrator, saveWorkspacePrefs,
   rocmImageEngine, rocmCanvas, rocmSamplingParams, rocmVideoInpaint, rocmVideoInpaintReason,
+  rocmVideoExtendCapability, rocmVideoExtendReason,
   setRocmVideoControls, setRocmSwapControls, ensureRocmDom,
 } from '../core/store-schema.js';
 import {
@@ -745,6 +746,12 @@ function _pqBuildVideoPayload(forSubmit = false) {
       step_cache: 'off', step_cache_thresh: null, step_cache_alpha: null,
       rocm_video_preset: '', rocm_lightx_sol: false, rocm_vae_ck: false, rocm_lora_wmma: false,
       sampler: 'euler', knots: '', spark_mode: 'off', facefix: false, refmods: [],
+    } : {}),
+    ...(rocmImageEngine() && vsub === 'extend' ? {
+      lora: 'none', lora_mode: 'auto', lora_strength: 1, step_cache: 'off', step_cache_thresh: null,
+      rocm_video_preset: '', rocm_lightx_sol: false, rocm_lora_wmma: false,
+      sampler: 'euler', knots: '', spark_mode: 'off', window_mode: 'off',
+      audio_mode: state.video.audioMode === 'none' ? 'none' : 'generate',
     } : {})
   };
 }
@@ -818,6 +825,10 @@ function _pqValidateUpscale() {
 
 function _pqValidateVideo() {
   const vsub = state.video.submode || 'standard';
+  if (rocmImageEngine() && vsub === 'extend') {
+    if (!rocmVideoExtendCapability()) return rocmVideoExtendReason();
+    if (state.video.extendSoft) return '当前 ROCm 引擎拒绝 :soft 软引导；请关闭软引导。';
+  }
   if (vsub === 'fl2va' && !state.video.firstPath && !state.video.lastPath) return '首尾帧模式请至少上传起始首帧或结束尾帧图';
   if (vsub === 'multiref' && !(state.video.multiItems || []).length && !(state.video.refmods || []).length) return '多参合拍模式请先添加至少 1 个参考素材或 RefMod';
   if (vsub === 'inpaint') {
