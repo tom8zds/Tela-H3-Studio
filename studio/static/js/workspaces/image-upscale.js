@@ -2,7 +2,7 @@
  * Tela Studio Image Gen & Standalone Native Upscaler Workspaces
  * ========================================================================== */
 
-import { state, rocmImageEngine, rocmCanvas, imageReferenceLimit } from '../core/store-schema.js';
+import { state, rocmImageEngine, rocmCanvas, rocmVideoInpaint, rocmVideoInpaintFacefix, imageReferenceLimit } from '../core/store-schema.js';
 import {
   esc,
   numOr,
@@ -141,7 +141,15 @@ export function syncInpaintField(kind, field, val) {
   else if (field === 'maskGrow') st.maskGrow = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskFeather') st.maskFeather = Math.max(0, Math.min(128, Math.round(Number(val) || 0)));
   else if (field === 'maskInvert') st.maskInvert = !!val;
-  else if (field === 'facefix') st.facefix = (kind === 'image' || kind === 'video') && rocmImageEngine() ? false : !!val;
+  else if (field === 'facefix') {
+    if (rocmImageEngine()) {
+      if (kind !== 'video') st.facefix = false;
+      else {
+        const allowed = (state.video?.submode || '') === 'inpaint' && rocmVideoInpaint() && rocmVideoInpaintFacefix();
+        st.facefix = allowed ? !!val : false;
+      }
+    } else st.facefix = !!val;
+  }
   else if (field === 'diffDiffusion') st.diffDiffusion = val || 'auto';
 
   const px = kind === 'video' ? ['bv', 'pv'] : ['bi', 'pi'];

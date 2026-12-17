@@ -6,6 +6,7 @@
 import {
   state, DEFAULT_STEP, SchemaMigrator, saveWorkspacePrefs,
   rocmImageEngine, rocmCanvas, rocmSamplingParams, rocmVideoInpaint, rocmVideoInpaintReason,
+  rocmVideoInpaintFacefix, rocmVideoInpaintFacefixReason,
   rocmVideoExtendCapability, rocmVideoExtendReason, rocmVideoDub,
   rocmVideoLatentUpscalerModes, rocmVideoLatentUpscalerForSubmode, rocmVideoLatentUpscalerSetupError,
   rocmVideoChainedForSubmode, rocmVideoChainedReason, rocmVideoChainedSetupError,
@@ -741,7 +742,8 @@ function _pqBuildVideoPayload(forSubmit = false) {
     diff_diffusion: vsub === 'inpaint'
       ? (rocmImageEngine() ? 'off' : (state.video.diffDiffusion || 'auto'))
       : 'auto',
-    facefix: vsub === 'inpaint' && !rocmImageEngine() ? !!state.video.facefix : false,
+    facefix: vsub === 'inpaint' && (!rocmImageEngine() || (rocmVideoInpaint() && rocmVideoInpaintFacefix()))
+      ? !!state.video.facefix : false,
     refmods: (vsub !== 'dub' && vsub !== 'inpaint' && (vsub !== 'shots' || isShotsRefmod)) ? _normalizeRefmodItems(state.video.refmods) : [],
     shots: cleanShots,
     shots_follow_first: state.video.shotsFollowFirst !== false,
@@ -789,7 +791,9 @@ function _pqBuildVideoPayload(forSubmit = false) {
       lora: 'none', lora_mode: 'auto', lora_strength: 1, lora2: '', extra_loras: [], dwd_adapter: '',
       step_cache: 'off', step_cache_thresh: null, step_cache_alpha: null,
       rocm_video_preset: '', rocm_lightx_sol: false, rocm_vae_ck: false, rocm_lora_wmma: false,
-      sampler: 'euler', knots: '', spark_mode: 'off', facefix: false, refmods: [],
+      sampler: 'euler', knots: '', spark_mode: 'off',
+      facefix: vsub === 'inpaint' && rocmVideoInpaint() && rocmVideoInpaintFacefix() ? !!state.video.facefix : false,
+      refmods: [],
     } : {}),
     ...(rocmImageEngine() && vsub === 'extend' ? {
       lora: 'none', lora_mode: 'auto', lora_strength: 1, step_cache: 'off', step_cache_thresh: null,
@@ -824,7 +828,7 @@ function _pqBuildImagePayload() {
     mask_feather: isImgInpaint ? (Number(state.image.maskFeather) || 0) : 0,
     denoise: isImgInpaint ? (Number(state.image.denoise) || 0.75) : 0.75,
     diff_diffusion: isImgInpaint ? (state.image.diffDiffusion || 'auto') : 'auto',
-    facefix: isImgInpaint && !rocmCanvas() ? !!state.image.facefix : false,
+    facefix: isImgInpaint && !rocmImageEngine() ? !!state.image.facefix : false,
     refmods: _normalizeRefmodItems(state.image.refmods),
     steps: isPro ? Math.round(numOr(document.getElementById('piSteps').value, 0)) : 0,
     cfg: isPro ? (Number(document.getElementById('piCfg').value) || 1.0) : 1.0,
@@ -946,8 +950,12 @@ function _pqValidateVideo() {
   if (vsub === 'multiref' && !(state.video.multiItems || []).length && !(state.video.refmods || []).length) return '多参合拍模式请先添加至少 1 个参考素材或 RefMod';
   if (vsub === 'inpaint') {
     if (rocmImageEngine() && !rocmVideoInpaint()) return rocmVideoInpaintReason() || '当前 ROCm 引擎未声明视频局部重绘能力（video_inpaint），请更新 gfx1100 引擎。';
+    if (rocmImageEngine() && state.video.facefix && !rocmVideoInpaintFacefix()) {
+      return rocmVideoInpaintFacefixReason() || '当前 ROCm 引擎未声明视频局部重绘 FaceFix 能力（video_inpaint_facefix），请更新 gfx1100 引擎。';
+    }
     if (!state.video.canvasPath || state.video.canvasPath === '<canvas_video>') return '局部重绘模式请先上传原视频底板 (--canvas)';
-    if (state.video.facefix && !state.video.maskPath) return '开启局部精修 (--facefix) 请同时上传黑白遮罩 (--mask)';
+    const maskMissing = !state.video.maskPath || ['off', 'none'].includes(String(state.video.maskPath).trim().toLowerCase());
+    if (state.video.facefix && maskMissing) return '开启局部精修 (--facefix) 请同时上传黑白遮罩 (--mask)';
   }
   if (vsub === 'extend' && !state.video.extendPath) return '视频续写模式请先上传前续视频片段 (--extend)';
   if (vsub === 'dub' && rocmImageEngine()) {

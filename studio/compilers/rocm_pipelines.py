@@ -1074,6 +1074,28 @@ def _rocm_video_inpaint_supported(caps: Any, gpu_arch: Any) -> bool:
     return isinstance(caps, dict) and caps.get("video_inpaint") is True and _rocm_video_inpaint_arch(gpu_arch) == "gfx1100"
 
 
+def _rocm_video_inpaint_facefix_supported(caps: Any, gpu_arch: Any) -> bool:
+    """FaceFix is a gfx1100 video-inpaint extension advertised by newer engines."""
+    return (_rocm_video_inpaint_supported(caps, gpu_arch)
+            and isinstance(caps, dict) and caps.get("video_inpaint_facefix") is True)
+
+
+def _rocm_video_inpaint_facefix_contract(caps: Any) -> dict[str, Any]:
+    caps = caps if isinstance(caps, dict) else {}
+    raw_mp = caps.get("video_inpaint_facefix_min_mp")
+    min_mp = _ROCM_INPAINT_FACEFIX_MIN_MP
+    if isinstance(raw_mp, (int, float)) and not isinstance(raw_mp, bool) and math.isfinite(float(raw_mp)) and float(raw_mp) > 0:
+        min_mp = float(raw_mp)
+    raw_mult = caps.get("video_inpaint_facefix_spatial_multiple")
+    multiple = raw_mult if type(raw_mult) is int and raw_mult > 0 else _ROCM_INPAINT_FACEFIX_SPATIAL_MULTIPLE
+    return {
+        "min_mp": min_mp,
+        "spatial_multiple": multiple,
+        "explicit_megapixels": caps.get("video_inpaint_facefix_explicit_megapixels") is True,
+        "device_validated": caps.get("video_inpaint_facefix_device_validated") is True,
+    }
+
+
 def _rocm_video_inpaint_capability(doc: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(doc, dict):
         return None
@@ -3775,6 +3797,8 @@ def _compile_rocm_upscale(
 _ROCM_INPAINT_MASK_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 _ROCM_INPAINT_MASK_FORMATS = ("png", "jpg", "jpeg", "webp", "video")
 _ROCM_INPAINT_AUDIO_MODES = ("auto", "canvas", "forced", "generate", "none")
+_ROCM_INPAINT_FACEFIX_MIN_MP = 0.26
+_ROCM_INPAINT_FACEFIX_SPATIAL_MULTIPLE = 32
 
 
 def _rocm_inpaint_grid_frames(delivered: int) -> int:
@@ -3802,8 +3826,11 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     """ROCm Video Inpaint compiler for `tela render --canvas VIDEO --mask ... -o NEW.mp4`.
 
     The native gfx1100 route accepts a strict whitelist: no LoRA/preset/step-cache,
-    Euler only, no extra refs/first-frame/last-frame/facefix/knots, and diff-diffusion
-    limited to auto/off. Conflicts are reported readably and offending options are
+    Euler only, no extra refs/first-frame/last-frame/knots, and diff-diffusion
+    limited to auto/off. FaceFix (`--facefix`) is allowed only when the engine
+    declares `capabilities.video_inpaint_facefix=true` and an explicit mask is
+    supplied; it uses the engine's fixed 0.26MP render rule and never forwards
+    `--megapixels`. Conflicts are reported readably and offending options are
     never forwarded to the engine.
     """
     conflicts: list[dict[str, Any]] = []
@@ -3816,10 +3843,21 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     def info(cid: str, detail: str) -> None:
         _add_conflict(conflicts, cid=cid, layer="L3", severity="info", hard=False, message=detail)
 
+    facefix_requested = bool(getattr(req, 'facefix', False))
+    raw_caps = doc.get("capabilities") if isinstance(doc, dict) else None
+    caps_dict = raw_caps if isinstance(raw_caps, dict) else {}
+    arch = _rocm_video_inpaint_arch(doc.get("gpu_arch") if isinstance(doc, dict) else "")
     caps = _rocm_video_inpaint_capability(doc)
     if caps is None:
         message = _rocm_video_inpaint_reason(doc)
         require(False, "rocm_video_inpaint_missing", message)
+        if facefix_requested:
+            if caps_dict.get("video_inpaint") is True and arch != "gfx1100":
+                require(False, "rocm_inpaint_facefix",
+                        f"视频局部重绘 FaceFix 仅支持 gfx1100 ROCm 引擎（当前架构：{arch or '未知'}）。")
+            else:
+                require(False, "rocm_inpaint_facefix",
+                        "当前 ROCm 引擎未声明视频局部重绘 FaceFix 能力（video_inpaint_facefix），请更新 gfx1100 引擎或关闭局部精修。")
         return {
             "ok": False,
             "cmd": [],
@@ -3844,9 +3882,11 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
 
     require(doc.get("hip_device_ok") is not False, "rocm_device_missing", "未找到所选 HIP 设备。")
 
-    # Explicitly unsupported inputs/options from other generation routes.
-    require(not req.facefix, "rocm_inpaint_facefix",
-            "当前 ROCm 视频局部重绘不支持 FaceFix，请关闭局部精修。")
+    facefix_supported = _rocm_video_inpaint_facefix_supported(caps_dict, arch)
+    facefix_contract = _rocm_video_inpaint_facefix_contract(caps_dict)
+    if facefix_requested:
+        require(facefix_supported, "rocm_inpaint_facefix",
+                "当前 ROCm 引擎未声明视频局部重绘 FaceFix 能力（video_inpaint_facefix），请更新 gfx1100 引擎或关闭局部精修。")
     stray_inputs = []
     if str(req.ref_image or "").strip():
         stray_inputs.append("ref_image")
@@ -3890,10 +3930,17 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     require(not str(req.knots or "").strip(), "rocm_inpaint_knots",
             "视频局部重绘使用 --steps 与 --shift 控制采样，不支持自定义 Sigmas（--knots）。")
     extra_raw = str(req.extra_args or "").strip()
+    extra_tokens = (parse_extra_cli_args(extra_raw) or extra_raw.split()) if extra_raw else []
     if extra_raw:
-        tokens = parse_extra_cli_args(extra_raw) or extra_raw.split()
         require(False, "rocm_inpaint_extra",
-                f"ROCm 视频局部重绘不支持附加 CLI 参数（{' '.join(tokens)}）；不兼容参数不会传给引擎。")
+                f"ROCm 视频局部重绘不支持附加 CLI 参数（{' '.join(extra_tokens)}）；不兼容参数不会传给引擎。")
+    if facefix_requested:
+        explicit_mp = getattr(req, "megapixels", "")
+        explicit_mp_text = str(explicit_mp).strip() if explicit_mp is not None else ""
+        if explicit_mp_text or any(t.lower() == "--megapixels" or t.lower().startswith("--megapixels=")
+                                   for t in extra_tokens):
+            require(False, "rocm_inpaint_facefix_megapixels",
+                    "ROCm 视频局部重绘 FaceFix 不支持显式 megapixels（引擎固定按 0.26MP 最小重绘网格渲染），请移除该参数。")
     require(str(req.spark_mode or "auto").strip().lower() in ("", "auto", "off")
             and req.spark_tau is None and req.spark_warmup is None and req.spark_min_rows is None,
             "rocm_inpaint_spark", "当前 ROCm 视频局部重绘不支持 Spark 参数，请保持关闭或自动。")
@@ -3968,10 +4015,14 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     mask_p = str(req.mask_path or "").strip()
     mask_spec = ""
     mask_is_video = False
+    facefix_mask_off = mask_p.lower() in ("off", "none")
+    if facefix_requested and (not mask_p or facefix_mask_off):
+        require(False, "rocm_inpaint_facefix_mask",
+                "启用 FaceFix 局部精修必须上传显式黑白遮罩 (--mask)，不支持空遮罩或 --mask off/none。")
     declared_formats = caps.get("video_inpaint_mask_formats")
     allowed_formats = ([str(x).strip().lower() for x in declared_formats if isinstance(x, str) and x.strip()]
                        if isinstance(declared_formats, list) and declared_formats else list(_ROCM_INPAINT_MASK_FORMATS))
-    if mask_p:
+    if mask_p and not (facefix_requested and facefix_mask_off):
         low_mask = mask_p.lower()
         if mask_p.startswith("--"):
             require(False, "rocm_inpaint_mask", "遮罩路径不能以 -- 开头。")
@@ -4245,6 +4296,7 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     ram_flags = compute_ram_budget_flags(cfg, spill_dir_supported=False)
 
     device_validated = caps.get("video_inpaint_device_validated") is True
+    facefix_emit = bool(facefix_requested and facefix_supported and mask_spec)
     cmd: list[str] = [str(_tela_exe()), "render", *app_attr("_device_cli_flags", _device_cli_flags)(doc, cfg)]
     if models:
         cmd += ["--models", models]
@@ -4257,6 +4309,8 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
     cmd += ["--canvas", canvas_arg or "<canvas_video>"]
     if mask_spec:
         cmd += ["--mask", mask_spec]
+    if facefix_emit:
+        cmd += ["--facefix"]
     cmd += ["--denoise", f"{denoise_val:g}", "--diff-diffusion", diff_emit,
             "--audio", audio_arg, "--prompt", prompt_val, "--size", size,
             "--frames", str(delivered), "--steps", str(steps), "--shift", shift_val,
@@ -4276,6 +4330,9 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
 
     summary = (f"ROCm · 视频局部重绘 · {delivered} 帧交付（采样网格 {grid} 帧） · Euler {steps} 步"
                f" · 音频 {audio_arg}" + ("" if device_validated else " · 设备能力声明，尚未实机验证"))
+    if facefix_requested:
+        summary += (" · FaceFix 局部精修（固定 0.26MP 最小重绘网格"
+                    + ("" if facefix_contract["device_validated"] else "，尚未实机验证") + "）")
     eff = {
         "checkpoint": str(dit.get("filename") or "auto"),
         "ckpt_role": str(dit.get("role") or ""),
@@ -4330,6 +4387,17 @@ def _compile_rocm_video_inpaint(req: 'VideoGenReq', cfg: dict[str, Any], doc: di
         "visual_inputs": 0,
         "reference_videos": 0,
     }
+    if facefix_requested:
+        eff.update({
+            "video_inpaint": True,
+            "canvas": canvas_arg or "<canvas_video>",
+            "audio": audio_arg,
+            "facefix": True,
+            "facefix_min_mp": facefix_contract["min_mp"],
+            "facefix_spatial_multiple": facefix_contract["spatial_multiple"],
+            "facefix_explicit_megapixels": False,
+            "facefix_device_validated": facefix_contract["device_validated"],
+        })
     error_conflicts = [c for c in conflicts if c.get("severity") == "error"]
     blocked = bool(error_conflicts)
     return {
@@ -6058,6 +6126,16 @@ def _rocm_image_status(scan: dict[str, Any], caps: dict[str, Any], *, gpu_arch: 
     scan["rocm_video_inpaint_audio_vae_ready"] = any(
         c.get("id") == "audio_vae_fp32" and c.get("installed") for c in scan.get("catalog", []))
     scan["rocm_video_inpaint_ready"] = bool(inpaint_supported and not inpaint_missing)
+    inpaint_facefix_supported = _rocm_video_inpaint_facefix_supported(caps, gpu_arch)
+    inpaint_facefix_contract = _rocm_video_inpaint_facefix_contract(caps)
+    inpaint_facefix_missing = list(inpaint_missing) if inpaint_facefix_supported else []
+    scan["rocm_video_inpaint_facefix_supported"] = inpaint_facefix_supported
+    scan["rocm_video_inpaint_facefix_missing"] = inpaint_facefix_missing
+    scan["rocm_video_inpaint_facefix_ready"] = bool(inpaint_facefix_supported and not inpaint_facefix_missing)
+    scan["rocm_video_inpaint_facefix_min_mp"] = inpaint_facefix_contract["min_mp"]
+    scan["rocm_video_inpaint_facefix_spatial_multiple"] = inpaint_facefix_contract["spatial_multiple"]
+    scan["rocm_video_inpaint_facefix_explicit_megapixels"] = False
+    scan["rocm_video_inpaint_facefix_device_validated"] = inpaint_facefix_contract["device_validated"]
     lu_contract = _rocm_latent_upscaler_contract(caps)
     lu_supported = bool(lu_contract and lu_contract.get("modes"))
     lu_models = scan.get("available_latent_upscalers") or []

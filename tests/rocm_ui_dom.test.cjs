@@ -1994,6 +1994,186 @@ if (!CHROME) {
     } finally { await h.close(); }
   });
 
+  test('ROCm video inpaint FaceFix enables capability, payload and submit when advertised', async () => {
+    const status = rocmStatus({ caps: {
+      video_inpaint: true, video_inpaint_device_validated: false,
+      video_inpaint_facefix: true, video_inpaint_facefix_min_mp: 0.26,
+      video_inpaint_facefix_spatial_multiple: 32,
+      video_inpaint_facefix_explicit_megapixels: false,
+      video_inpaint_facefix_device_validated: false,
+    } });
+    const h = await startHarness(status);
+    try {
+      const out = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('inpaint');
+        syncVidField('audio', 'forced', { silent: true });
+        state.video.canvasPath = '/mock/uploads/canvas clip.mp4';
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        state.video.prompt = '精修面部';
+        syncInpaintField('video', 'facefix', true);
+        const payload = buildTaskPayload(true);
+        const validate = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        const title = document.getElementById('pvFacefix').title;
+        const disabled = document.getElementById('bvFacefix').disabled || document.getElementById('pvFacefix').disabled;
+        const checked = document.getElementById('bvFacefix').checked && document.getElementById('pvFacefix').checked;
+        const stateFacefix = state.video.facefix;
+        // Missing mask keeps the readable validation message.
+        state.video.maskPath = '';
+        const missingMask = FRONTEND_TASK_REGISTRY.video.validateSubmit();
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        return {
+          supported: rocmVideoInpaint(),
+          facefixSupported: rocmVideoInpaintFacefix(),
+          facefixReason: rocmVideoInpaintFacefixReason(),
+          disabled, checked, title, stateFacefix, validate, missingMask, payload,
+        };
+      })()`);
+      assert.equal(out.supported, true);
+      assert.equal(out.facefixSupported, true);
+      assert.equal(out.facefixReason, '');
+      assert.equal(out.disabled, false);
+      assert.equal(out.checked, true);
+      assert.equal(out.stateFacefix, true);
+      assert.match(out.title, /FaceFix/);
+      assert.match(out.title, /实机验证/);
+      assert.equal(out.validate, '');
+      assert.match(out.missingMask, /--facefix/);
+      assert.equal(out.payload.video_submode, 'inpaint');
+      assert.equal(out.payload.facefix, true);
+      assert.equal(out.payload.mask_path, '/mock/uploads/mask image.png');
+
+      // Switching to another submode disables FaceFix and forces payload false.
+      const other = await h.eval(`(() => {
+        setVidSubmode('standard');
+        return {
+          disabled: document.getElementById('bvFacefix').disabled && document.getElementById('pvFacefix').disabled,
+          checked: document.getElementById('bvFacefix').checked || document.getElementById('pvFacefix').checked,
+          stateFacefix: state.video.facefix,
+          title: document.getElementById('pvFacefix').title,
+          payloadFacefix: buildTaskPayload(true).facefix,
+        };
+      })()`);
+      assert.equal(other.disabled, true);
+      assert.equal(other.checked, false);
+      assert.equal(other.stateFacefix, false);
+      assert.match(other.title, /局部重绘子模式/);
+      assert.equal(other.payloadFacefix, false);
+      await h.eval(`setVidSubmode('inpaint');
+        state.video.canvasPath = '/mock/uploads/canvas clip.mp4';
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        state.video.prompt = '精修面部';
+        syncInpaintField('video', 'facefix', true);`);
+
+      await h.eval(`renderModelReadiness({ ready: true, reasons: [] })`);
+      const before = h.state.requests.length;
+      await h.eval('submitGeneration(true)');
+      let genReq = null;
+      for (let i = 0; i < 30; i++) {
+        genReq = h.state.requests.slice(before).find(r => r.path === '/api/generate/video' && r.method === 'POST');
+        if (genReq) break;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      assert.ok(genReq, 'page submit did not reach /api/generate/video');
+      assert.equal(genReq.body.video_submode, 'inpaint');
+      assert.equal(genReq.body.facefix, true);
+      const preReq = h.state.requests.slice(before).find(r => r.path === '/api/preview-cmd' && r.method === 'POST');
+      assert.ok(preReq, 'page submit did not run fresh /api/preview-cmd');
+      assert.equal(preReq.body.params.facefix, true);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
+  test('ROCm video and image FaceFix gates reject old engines, non-gfx1100 and image inpaint', async () => {
+    const status = rocmStatus({ caps: { video_inpaint: true, inpaint: true } });
+    const h = await startHarness(status);
+    try {
+      const old = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('inpaint');
+        state.video.canvasPath = '/mock/uploads/canvas clip.mp4';
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        state.video.prompt = '精修面部';
+        syncInpaintField('video', 'facefix', true);
+        return {
+          supported: rocmVideoInpaint(),
+          facefixSupported: rocmVideoInpaintFacefix(),
+          reason: rocmVideoInpaintFacefixReason(),
+          disabled: document.getElementById('bvFacefix').disabled && document.getElementById('pvFacefix').disabled,
+          checked: document.getElementById('bvFacefix').checked || document.getElementById('pvFacefix').checked,
+          stateFacefix: state.video.facefix,
+          title: document.getElementById('pvFacefix').title,
+          validate: FRONTEND_TASK_REGISTRY.video.validateSubmit(),
+          payloadFacefix: buildTaskPayload(true).facefix,
+        };
+      })()`);
+      assert.equal(old.supported, true);
+      assert.equal(old.facefixSupported, false);
+      assert.match(old.reason, /video_inpaint_facefix/);
+      assert.equal(old.disabled, true);
+      assert.equal(old.checked, false);
+      assert.equal(old.stateFacefix, false);
+      assert.match(old.title, /video_inpaint_facefix/);
+      assert.equal(old.validate, '');
+      assert.equal(old.payloadFacefix, false);
+
+      // Image inpaint keeps FaceFix disabled and stripped from payloads on ROCm.
+      const img = await h.eval(`(() => {
+        setTask('image');
+        setImgSubmode('inpaint');
+        state.image.canvasPath = '/mock/uploads/base.png';
+        state.image.maskPath = '/mock/uploads/mask.png';
+        state.image.prompt = '修图';
+        syncInpaintField('image', 'facefix', true);
+        updateImgEngineBadge();
+        return {
+          stateFacefix: state.image.facefix,
+          disabled: document.getElementById('biFacefix').disabled && document.getElementById('piFacefix').disabled,
+          checked: document.getElementById('biFacefix').checked || document.getElementById('piFacefix').checked,
+          title: document.getElementById('biFacefix').title,
+          payloadFacefix: buildTaskPayload(true).facefix,
+        };
+      })()`);
+      assert.equal(img.stateFacefix, false);
+      assert.equal(img.disabled, true);
+      assert.equal(img.checked, false);
+      assert.match(img.title, /FaceFix/);
+      assert.equal(img.payloadFacefix, false);
+
+      // Non-gfx1100 keeps the facefix gate closed even with the capability advertised.
+      const st = h.state.status;
+      st.env.doctor.gpu_arch = 'gfx1030';
+      st.env.doctor.capabilities.video_inpaint = true;
+      st.env.doctor.capabilities.video_inpaint_facefix = true;
+      await h.eval('loadStatus()');
+      const nonGfx = await h.eval(`(() => {
+        setTask('video');
+        setVidSubmode('inpaint');
+        state.video.canvasPath = '/mock/uploads/canvas clip.mp4';
+        state.video.maskPath = '/mock/uploads/mask image.png';
+        state.video.prompt = '精修面部';
+        syncInpaintField('video', 'facefix', true);
+        return {
+          supported: rocmVideoInpaint(),
+          facefixSupported: rocmVideoInpaintFacefix(),
+          reason: rocmVideoInpaintFacefixReason(),
+          disabled: document.getElementById('bvFacefix').disabled && document.getElementById('pvFacefix').disabled,
+          stateFacefix: state.video.facefix,
+          title: document.getElementById('pvFacefix').title,
+          payloadFacefix: buildTaskPayload(true).facefix,
+        };
+      })()`);
+      assert.equal(nonGfx.supported, false);
+      assert.equal(nonGfx.facefixSupported, false);
+      assert.match(nonGfx.reason, /gfx1100/);
+      assert.equal(nonGfx.disabled, true);
+      assert.equal(nonGfx.stateFacefix, false);
+      assert.match(nonGfx.title, /gfx1100/);
+      assert.equal(nonGfx.payloadFacefix, false);
+      assert.equal(h.exceptions.length, 0, JSON.stringify(h.exceptions));
+    } finally { await h.close(); }
+  });
+
   test('ROCm video inpaint disables old engines and non-gfx1100 with readable reasons', async () => {
     const status = rocmStatus({ caps: { video_inpaint: false } });
     const h = await startHarness(status);
